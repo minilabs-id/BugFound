@@ -30,7 +30,7 @@ Verifikasi cepat tanpa kunci API:
 docker run --rm bugfound:0.1.0 --help
 ```
 
-Image memakai builder `rust:1.90-slim` dan runtime `debian:bookworm-slim`, berjalan
+Image memakai builder `rust:1.95-slim` dan runtime `debian:bookworm-slim`, berjalan
 sebagai user non-root `bugfound`, dengan binary di `/usr/local/bin/bugfound`. Image
 tidak menyimpan kunci API.
 

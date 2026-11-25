@@ -106,7 +106,7 @@ python eval/score.py --dir eval/results/example-synthetic \
 
 CI runs the Rust checks on Linux and Windows, installs `cargo-deny`, and
 enforces the `bugfound-core` domain-boundary check from ADR-001. The toolchain
-is pinned to `1.90.0` in `rust-toolchain.toml`.
+is pinned to `1.95.0` in `rust-toolchain.toml`.
 
 ## Evaluation
 

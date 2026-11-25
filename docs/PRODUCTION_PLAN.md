@@ -38,7 +38,7 @@ pwsh eval/e2e_test.ps1               # local brief -> engage -> report sections 
 ```
 
 CI runs the Rust checks on Linux and Windows, installs `cargo-deny`, and checks
-the ADR-001 boundary. The toolchain is pinned to `1.90.0`.
+the ADR-001 boundary. The toolchain is pinned to `1.95.0`.
 
 ## 3. Feature → call site → test
 

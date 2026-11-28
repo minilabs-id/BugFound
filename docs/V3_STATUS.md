@@ -53,9 +53,42 @@ marked `not_measured` were never fabricated.
 | M11 stop quality | not_measured | no `stop_reason` events are emitted yet |
 | M12 audit completeness | ok | hash-linked events |
 
-**Not measured by design:** M6 aggregate tokens/cost, M9/M10 interrupted and
-multi-run consistency beyond verdict sets. No effectiveness claim is made for
-public targets.
+**Not measured by design:** M9/M10 interrupted and multi-run consistency
+beyond verdict sets. M6 aggregate tokens are now measured by the live-provider
+readiness harness below; **cost is not** because the provider rates were not
+supplied (configured rates were 0, so computed cost is 0). No effectiveness
+claim is made for public targets.
+
+### Live-provider section (`eval/live_readiness.py`) — readiness run completed 2026-11-28
+
+`python eval/live_readiness.py --model <model> --runs N [--max-cost-usd X]` is a
+readiness harness (not an effectiveness benchmark). It runs the real CLI
+`engage` against a loopback-only fixture using a live OpenAI-compatible
+provider, reads the API key **only** from `BUGFOUND_LIVE_API_KEY` or
+`BUGFOUND_API_KEY`, enforces a cumulative dollar ceiling, and writes
+`eval/work/live-readiness/metrics.json`. Offline argument/env/cost validation:
+`python eval/live_readiness.py --self-test` (green, no network).
+
+Values below are from an actual readiness run against `https://api.ciprouter.com/v1`
+with model `gpt-6-luna` and an authorised loopback fixture. They are
+**readiness checks only**, not an effectiveness benchmark.
+
+| Metric | Value | Source |
+| --- | --- | --- |
+| Live runs completed / requested | 3 / 3 | `config.runs_completed` / `runs_requested` |
+| M6 aggregate prompt tokens | 302.303 | sum of `runs[].prompt_tokens` |
+| M6 aggregate completion tokens | 13.706 | sum of `runs[].completion_tokens` |
+| M6 aggregate total tokens | 316.009 | sum of `runs[].total_tokens` |
+| M6 cost USD (computed from rates) | 0.00 — **rates not supplied** | `cumulative_cost_usd`; `cost_per_1k_*` were 0 |
+| Exit-0 + report present per run | 3 / 3 | `runs[].passed` / `runs[].report` |
+| Ceiling stop / overall passed | no early stop / `passed=true` | `stopped_early=false`, `stop_reason=""` |
+| Key hygiene | env-only, never logged | `config.key_env_var`, `key_value_logged=false` |
+
+**Cost caveat:** the current `engage` path builds its runner with default
+`0.0` rates, so the DB's recorded `cost_usd` is `0`. The harness computes cost
+itself from `token_usage` token counts and the configured rates; those rates
+must match the operator's actual provider pricing for the dollar figure to be
+meaningful. Set `--cost-per-1k-input` / `--cost-per-1k-output` accordingly.
 
 ### Production bug found by the lab and fixed
 

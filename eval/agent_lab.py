@@ -296,13 +296,16 @@ def main() -> int:
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True, exist_ok=True)
 
-    llm_base = None
+    # The CLI now resolves its provider from [llm] config, so even the offline
+    # lab must supply a real (loopback) mock provider and a non-empty key. This
+    # stays offline: no public endpoint and no external credentials are used.
+    llm_port = free_port()
+    llm_base = f"http://127.0.0.1:{llm_port}"
     servers: list[subprocess.Popen] = []
     try:
+        target_port = free_port()
+        target_url = f"http://127.0.0.1:{target_port}/?q=probe"
         if args.live:
-            target_port = free_port()
-            llm_port = free_port()
-            target_url = f"http://127.0.0.1:{target_port}/?q=probe"
             servers.append(
                 subprocess.Popen(
                     [
@@ -314,21 +317,20 @@ def main() -> int:
                     env=minimal_env(),
                 )
             )
-            servers.append(
-                subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(ROOT / "eval" / "mock_llm.py"),
-                        "--port",
-                        str(llm_port),
-                        "--target-url",
-                        target_url,
-                    ],
-                    env=minimal_env(),
-                )
+        servers.append(
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    str(ROOT / "eval" / "mock_llm.py"),
+                    "--port",
+                    str(llm_port),
+                    "--target-url",
+                    target_url,
+                ],
+                env=minimal_env(),
             )
-            time.sleep(1)
-            llm_base = f"http://127.0.0.1:{llm_port}"
+        )
+        time.sleep(1)
 
         runs = [
             run_one(args.binary, index, fixture, args.adaptive, llm_base)

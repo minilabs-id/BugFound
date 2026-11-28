@@ -101,6 +101,9 @@ pub struct LlmCfg {
     pub timeout_ms: u64,
     pub cost_per_1k_input: f64,
     pub cost_per_1k_output: f64,
+    /// Hard cost ceiling in USD (0 = unlimited). Requires both token rates.
+    #[serde(default)]
+    pub max_cost_usd: f64,
     /// Extra models to try when the primary reports ModelNotFound.
     pub fallback_models: Vec<String>,
 }
@@ -221,6 +224,7 @@ impl Default for LlmCfg {
             timeout_ms: 60_000,
             cost_per_1k_input: 0.0,
             cost_per_1k_output: 0.0,
+            max_cost_usd: 0.0,
             fallback_models: Vec::new(),
         }
     }
@@ -466,6 +470,21 @@ impl AppConfig {
         if self.workspace.trim().is_empty() || self.agent.workspace.trim().is_empty() {
             return Err(anyhow!("workspace must not be empty"));
         }
+        // A cost ceiling is unenforceable without both token rates.
+        if self.llm.max_cost_usd < 0.0 {
+            return Err(anyhow!("llm.max_cost_usd must not be negative"));
+        }
+        if self.llm.max_cost_usd > 0.0
+            && (self.llm.cost_per_1k_input <= 0.0 || self.llm.cost_per_1k_output <= 0.0)
+        {
+            return Err(anyhow!(
+                "llm.max_cost_usd > 0 requires llm.cost_per_1k_input and \
+                 llm.cost_per_1k_output to be greater than 0 (got {} and {}); \
+                 set both rates or disable the ceiling",
+                self.llm.cost_per_1k_input,
+                self.llm.cost_per_1k_output
+            ));
+        }
         resolve_api_key(&self.llm.api_key)?;
         Ok(())
     }
@@ -533,6 +552,26 @@ pub fn resolve_api_key(raw: &str) -> Result<String> {
         ));
     }
     Ok(raw.to_string())
+}
+
+/// P1: a loopback scope entry without an explicit trust entry is the usual
+/// cause of `host_not_allowed` in a local lab. Pure so it can be unit-tested.
+pub fn loopback_trusted_targets_warning(config: &AppConfig) -> Option<String> {
+    let has_loopback = config.scope.in_scope.iter().any(|pattern| {
+        let pattern = pattern.trim().to_ascii_lowercase();
+        pattern.contains("127.0.0.1") || pattern.contains("localhost") || pattern.contains("::1")
+    });
+    if has_loopback && config.network.trusted_local_targets.is_empty() {
+        Some(
+            "scope.in_scope contains a loopback target (127.0.0.1 / localhost / ::1) \
+             but network.trusted_local_targets is empty; set network.trusted_local_targets \
+             to the explicit loopback host(s) you trust (offline lab only) or network tools \
+             will deny the target"
+                .to_string(),
+        )
+    } else {
+        None
+    }
 }
 
 // Kept byte-for-byte identical to the CLI config parity test.
@@ -854,5 +893,47 @@ admin_token_env = "BUGFOUND_OOB_TEST"
         };
         assert_eq!(pinned.admin_token(), "pinned-secret");
         std::env::remove_var(&var);
+    }
+
+    #[test]
+    fn cost_rates_required_when_ceiling_set() {
+        let cfg: AppConfig = toml::from_str("[llm]\napi_key = \"test-key\"\nmax_cost_usd = 1.0\n")
+            .expect("parse config");
+        let error = cfg.validate().expect_err("ceiling without rates must fail");
+        assert!(error.to_string().contains("max_cost_usd"), "{error}");
+        assert!(error.to_string().contains("cost_per_1k_input"), "{error}");
+
+        let cfg: AppConfig = toml::from_str(
+            "[llm]\napi_key = \"test-key\"\nmax_cost_usd = 1.0\ncost_per_1k_input = 0.1\ncost_per_1k_output = 0.2\n",
+        )
+        .expect("parse config");
+        cfg.validate()
+            .expect("ceiling with both rates must validate");
+
+        let cfg: AppConfig =
+            toml::from_str("[llm]\napi_key = \"test-key\"\n").expect("parse config");
+        cfg.validate().expect("no ceiling must validate");
+    }
+
+    #[test]
+    fn loopback_scope_warns_without_trusted_targets() {
+        let cfg: AppConfig =
+            toml::from_str("[llm]\napi_key = \"test-key\"\n[scope]\nin_scope = [\"127.0.0.1\"]\n")
+                .expect("parse config");
+        let warning = loopback_trusted_targets_warning(&cfg)
+            .expect("loopback scope must warn without a trusted target");
+        assert!(warning.contains("trusted_local_targets"), "{warning}");
+
+        let cfg: AppConfig = toml::from_str(
+            "[llm]\napi_key = \"test-key\"\n[scope]\nin_scope = [\"localhost:8080\"]\n[network]\ntrusted_local_targets = [\"localhost\"]\n",
+        )
+        .expect("parse config");
+        assert!(loopback_trusted_targets_warning(&cfg).is_none());
+
+        let cfg: AppConfig = toml::from_str(
+            "[llm]\napi_key = \"test-key\"\n[scope]\nin_scope = [\"example.com\"]\n",
+        )
+        .expect("parse config");
+        assert!(loopback_trusted_targets_warning(&cfg).is_none());
     }
 }

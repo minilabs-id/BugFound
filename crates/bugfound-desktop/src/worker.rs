@@ -88,6 +88,7 @@ fn agent_config(config: &AppConfig, mode: Mode) -> AgentConfig {
         max_estimated_tokens: budgets.max_tokens,
         cost_per_1k_input: config.llm.cost_per_1k_input,
         cost_per_1k_output: config.llm.cost_per_1k_output,
+        max_cost_usd: config.llm.max_cost_usd,
         ..Default::default()
     }
 }
@@ -209,7 +210,7 @@ pub enum ChatCommand {
         mode: Mode,
     },
     Engagement {
-        config: AppConfig,
+        config: Box<AppConfig>,
         url: String,
         cwd: String,
         options: bugfound_engagement::EngagementOptions,

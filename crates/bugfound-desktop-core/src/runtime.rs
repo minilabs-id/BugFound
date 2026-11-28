@@ -182,6 +182,24 @@ impl RuntimeHandle {
                         events,
                     } => {
                         set_busy(&worker_busy, true);
+                        // P1: fail-closed loopback tools need an explicit trust entry.
+                        if let Some(warning) =
+                            crate::config::loopback_trusted_targets_warning(&config)
+                        {
+                            let _ = events.send(RuntimeEvent::Status {
+                                state: format!("warning: {warning}"),
+                            });
+                        }
+                        let options = match engagement_options(&config) {
+                            Ok(options) => options,
+                            Err(error) => {
+                                let _ = events.send(RuntimeEvent::Error {
+                                    text: redact_error(&error),
+                                });
+                                set_busy(&worker_busy, false);
+                                continue;
+                            }
+                        };
                         let (bridge_tx, bridge_rx) =
                             mpsc::channel::<bugfound_engagement::EngagementEvent>();
                         let forward_events = events.clone();
@@ -242,7 +260,7 @@ impl RuntimeHandle {
                             &url,
                             &workspace,
                             &db_path,
-                            engagement_options(&config),
+                            options,
                             crate::config::roe_options(&config),
                             crate::config::loop_options(&config),
                             bridge_tx,
@@ -445,9 +463,25 @@ fn confined_workspace(root: &Path, candidate: &str) -> anyhow::Result<PathBuf> {
 
 /// E19: options carry no host paths; the workspace itself is taken from
 /// config via [`workspace_root`] and confined before it reaches the engine.
-fn engagement_options(config: &AppConfig) -> bugfound_engagement::EngagementOptions {
+fn engagement_options(
+    config: &AppConfig,
+) -> anyhow::Result<bugfound_engagement::EngagementOptions> {
     let budgets = config.effective_budgets();
-    bugfound_engagement::EngagementOptions {
+    // P0 parity: the engagement owns a config-only LLM client; never an
+    // environment-only key or an implicit offline provider.
+    let llm_config = LlmConfig {
+        base_url: config.llm.base_url.clone(),
+        api_key: resolve_api_key(&config.llm.api_key)?,
+        default_model: config
+            .llm
+            .default_model
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        fallback_models: config.llm.fallback_models.clone(),
+        timeout_ms: config.llm.timeout_ms,
+    };
+    Ok(bugfound_engagement::EngagementOptions {
         mode: crate::config::parse_mode(&config.agent.mode).unwrap_or(Mode::Ask),
         max_steps: budgets.max_steps,
         max_tool_calls: budgets.max_tool_calls,
@@ -462,7 +496,8 @@ fn engagement_options(config: &AppConfig) -> bugfound_engagement::EngagementOpti
         resume_from_checkpoint: config.agent.resume_from_checkpoint,
         trusted_local_targets: config.network.trusted_local_targets.clone(),
         external_commands: config.external_tools.commands.clone(),
-    }
+        llm_config: Some(llm_config),
+    })
 }
 
 fn set_busy(flag: &Arc<Mutex<bool>>, value: bool) {
@@ -596,6 +631,7 @@ fn build_runner(store: &Store, config: &AppConfig) -> anyhow::Result<Runner> {
         max_estimated_tokens,
         cost_per_1k_input: config.llm.cost_per_1k_input,
         cost_per_1k_output: config.llm.cost_per_1k_output,
+        max_cost_usd: config.llm.max_cost_usd,
         stall_limit: 0,
         ..Default::default()
     };

@@ -213,7 +213,7 @@ fn now_ms() -> u64 {
 }
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    bugfound_store::rfc3339_now()
 }
 
 fn classify(kind: &str, level: &str) -> &'static str {

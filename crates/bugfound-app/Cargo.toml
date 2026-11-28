@@ -3,7 +3,16 @@ name = "bugfound-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Tauri desktop shell for BugFound"
+authors = ["BugFound contributors"]
 build = "build.rs"
+
+[features]
+# Cargo exposes enabled *package* features to build scripts as
+# CARGO_FEATURE_*, which is what tauri-build and build.rs use to detect a
+# production/custom-protocol build. Forward it to the Tauri crate feature.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -1,14 +1,89 @@
 use bugfound_engagement::{
     cvss_base, engage_with_local_brief_tx_and_roe, engage_with_local_brief_tx_and_roe_and_loop,
-    extract_profile_from_text, normalize_scope_pattern, parse_roe, roe_classify, roe_overrides,
-    roe_unparsed_constraints, wstg_playbooks, EngagementEvent, EngagementLoopOptions,
-    EngagementOptions, EngagementRoeOptions, RoePolicyMode, RoeRestriction, RoeRestrictionKind,
+    extract_profile_from_text, normalize_scope_pattern, parse_roe, resolve_llm_config,
+    roe_classify, roe_overrides, roe_unparsed_constraints, wstg_playbooks, EngagementEvent,
+    EngagementLoopOptions, EngagementOptions, EngagementRoeOptions, RoePolicyMode, RoeRestriction,
+    RoeRestrictionKind,
 };
 use bugfound_policy::{ActionRequest, Decision, Mode, PolicyConfig, PolicyEngine};
 use bugfound_store::{AuthorizationAck, Store};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[test]
+fn llm_config_is_base_source_with_env_overrides() {
+    use bugfound_llm::LlmConfig;
+    use std::collections::HashMap;
+
+    let base = LlmConfig {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        api_key: "k".into(),
+        default_model: Some("m".into()),
+        fallback_models: vec!["base-fallback".into()],
+        timeout_ms: 1234,
+    };
+
+    // No environment: the operator config is used verbatim.
+    let none: HashMap<&str, &str> = HashMap::new();
+    let resolved = resolve_llm_config(Some(&base), |key| {
+        none.get(key).map(|value| value.to_string())
+    })
+    .expect("configured key must produce a client config");
+    assert_eq!(resolved.base_url, "http://127.0.0.1:1/v1");
+    assert_eq!(resolved.api_key, "k");
+    assert_eq!(resolved.default_model.as_deref(), Some("m"));
+    assert_eq!(resolved.fallback_models, vec!["base-fallback"]);
+    assert_eq!(resolved.timeout_ms, 1234);
+
+    // Explicit env values win, and only for the fields that are set.
+    let env = [
+        ("BUGFOUND_API_KEY", "env-key"),
+        ("BUGFOUND_BASE_URL", "http://env.example/v1"),
+        ("BUGFOUND_MODEL", "env-model"),
+        ("BUGFOUND_FALLBACK_MODELS", " a , b ,, c "),
+    ];
+    let resolved = resolve_llm_config(Some(&base), |key| {
+        env.iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.to_string())
+    })
+    .expect("env key must produce a client config");
+    assert_eq!(resolved.api_key, "env-key");
+    assert_eq!(resolved.base_url, "http://env.example/v1");
+    assert_eq!(resolved.default_model.as_deref(), Some("env-model"));
+    assert_eq!(resolved.fallback_models, vec!["a", "b", "c"]);
+    assert_eq!(resolved.timeout_ms, 1234, "timeout is config-only");
+
+    // A partial override leaves every other field from the base config.
+    let partial = [("BUGFOUND_MODEL", "only-model")];
+    let resolved = resolve_llm_config(Some(&base), |key| {
+        partial
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.to_string())
+    })
+    .expect("configured key must survive a partial env override");
+    assert_eq!(resolved.api_key, "k");
+    assert_eq!(resolved.base_url, "http://127.0.0.1:1/v1");
+    assert_eq!(resolved.default_model.as_deref(), Some("only-model"));
+
+    // No config and no key keeps the offline path (None => OfflineLlm).
+    let none: HashMap<&str, &str> = HashMap::new();
+    assert!(resolve_llm_config(None, |key| none.get(key).map(|v| v.to_string())).is_none());
+
+    // Env-only (no builder config) still works, preserving legacy behaviour.
+    let env_only = [("BUGFOUND_API_KEY", "env-only-key")];
+    let resolved = resolve_llm_config(None, |key| {
+        env_only
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.to_string())
+    })
+    .expect("env-only key must produce a client config");
+    assert_eq!(resolved.api_key, "env-only-key");
+    assert_eq!(resolved.base_url, "https://api.openai.com");
+}
 
 #[test]
 fn heuristic_extracts_scope_from_local_html() {

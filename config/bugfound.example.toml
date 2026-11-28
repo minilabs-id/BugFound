@@ -14,6 +14,9 @@ timeout_ms = 60000
 # Optional cost tracking (USD per 1K tokens)
 cost_per_1k_input = 0.0
 cost_per_1k_output = 0.0
+# Optional hard ceiling on estimated LLM spend for a run, in USD.
+# 0 = unlimited (default); a value > 0 requires both cost_per_1k_* rates above.
+# max_cost_usd = 5.0
 
 [agent]
 # "ask" = require approval for risky tools, "full_auto" = allow within policy

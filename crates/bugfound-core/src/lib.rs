@@ -1,9 +1,10 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use bugfound_kernel_traits::{digest_goal_and_context, Domain, KernelDomain};
 use bugfound_llm::{ChatMessage, Llm};
 use bugfound_policy::{ActionRequest, Decision, Mode, PolicyConfig, PolicyEngine};
-use bugfound_store::{redact, Approval, Store};
+use bugfound_store::{format_rfc3339, redact, Approval, Store};
 use bugfound_tools::ToolRegistry;
+use jiff::{SignedDuration, Timestamp};
 use regex::{NoExpand, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2035,6 +2036,59 @@ impl Runner {
         )
     }
 
+    /// Maximum number of registry names listed in an unknown-tool error.
+    const UNKNOWN_TOOL_MAX_NAMES: usize = 32;
+    /// Maximum length of the `available=[...]` listing in an unknown-tool error.
+    const UNKNOWN_TOOL_MAX_LIST_LEN: usize = 1024;
+
+    /// Build the structured, operator-legible result for a tool name that is
+    /// not in the registry. Only the (redacted) requested name and the sorted
+    /// registry names appear here — the untrusted call arguments are never
+    /// included, and nothing is executed by producing this value.
+    fn unknown_tool_result(&self, name: &str) -> bugfound_tools::ToolResult {
+        let mut available: Vec<String> = self
+            .tools
+            .specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        available.sort();
+        available.dedup();
+        available.truncate(Self::UNKNOWN_TOOL_MAX_NAMES);
+        let listed = truncate_event(&available.join(","), Self::UNKNOWN_TOOL_MAX_LIST_LEN);
+        bugfound_tools::ToolResult {
+            ok: false,
+            output: format!(
+                "ok=false error=unknown_tool tool={} available=[{}]",
+                redact(name),
+                listed
+            ),
+            structured: None,
+        }
+    }
+
+    /// Persist the unknown-tool result as a tool message and emit the matching
+    /// `tool.unknown` audit event with the same detail. Kept in one place so
+    /// the engagement path and the deferred-call path cannot drift apart.
+    fn report_unknown_tool(
+        &self,
+        session_id: &str,
+        name: &str,
+        tool_call_id: Option<&str>,
+    ) -> Result<()> {
+        let result = self.unknown_tool_result(name);
+        self.store.add_message_full(
+            session_id,
+            "tool",
+            &result.output,
+            tool_call_id,
+            None,
+            Some(name),
+        )?;
+        self.log_event(session_id, "warn", "tool.unknown", &result.output);
+        Ok(())
+    }
+
     /// Execute one tool call that was deferred because an earlier call in the
     /// same assistant batch required approval. Policy and budget are rechecked.
     /// Execute a tool with a durable lifecycle row. Echoes and blocks never
@@ -2194,14 +2248,7 @@ impl Runner {
         call: &bugfound_store::PendingCall,
     ) -> Result<Option<String>> {
         let Some(tool) = self.tools.get(&call.name) else {
-            self.store.add_message_full(
-                session_id,
-                "tool",
-                &format!("ok=false tool={} error=unknown tool", call.name),
-                call.tool_call_id.as_deref(),
-                None,
-                Some(&call.name),
-            )?;
+            self.report_unknown_tool(session_id, &call.name, call.tool_call_id.as_deref())?;
             return Ok(None);
         };
         let spec = tool.spec();
@@ -2742,16 +2789,7 @@ impl Runner {
                     }
 
                     let Some(tool) = self.tools.get(&tc.name) else {
-                        let msg = format!("ok=false tool={} error=unknown tool", tc.name);
-                        self.store.add_message_full(
-                            session_id,
-                            "tool",
-                            &msg,
-                            Some(&tc.id),
-                            None,
-                            Some(&tc.name),
-                        )?;
-                        self.log_event(session_id, "warn", "tool.unknown", &msg);
+                        self.report_unknown_tool(session_id, &tc.name, Some(&tc.id))?;
                         continue;
                     };
                     let spec = tool.spec();
@@ -2864,7 +2902,7 @@ impl Runner {
                             // deferred calls and the parked state atomically.
                             // `create_approval` is kept for compatibility but
                             // would double-insert here, so it is not used.
-                            let now_ts = chrono::Utc::now();
+                            let now_ts = Timestamp::now();
                             let approval = Approval {
                                 id: Uuid::new_v4().to_string(),
                                 session_id: session_id.to_string(),
@@ -2873,12 +2911,15 @@ impl Runner {
                                 risk: self.tools.host_risk(&spec.name).to_string(),
                                 status: "pending".to_string(),
                                 reason: Some(reason.clone()),
-                                created_at: now_ts.to_rfc3339(),
+                                created_at: format_rfc3339(now_ts),
                                 tool_call_id: Some(tc.id.clone()),
-                                expires_at: Some(
-                                    (now_ts + chrono::Duration::seconds(DEFAULT_APPROVAL_TTL_SECS))
-                                        .to_rfc3339(),
-                                ),
+                                expires_at: Some(format_rfc3339(
+                                    now_ts
+                                        .checked_add(SignedDuration::from_secs(
+                                            DEFAULT_APPROVAL_TTL_SECS,
+                                        ))
+                                        .context("approval TTL overflow")?,
+                                )),
                             };
                             // Persist the rest of the batch so resume can execute
                             // it instead of silently dropping those tool calls.

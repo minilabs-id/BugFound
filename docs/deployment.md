@@ -1,11 +1,20 @@
-# Runbook Deployment BugFound
+# Deployment Container — BugFound
 
-Dokumen ini menjelaskan cara menjalankan BugFound sebagai container di lingkungan
-self-hosted (single-operator / tim kecil). BugFound bukan sandbox: isolasi OS,
-pembatasan egress, dan review approval merupakan bagian dari desain deployment.
+Dokumen ini menjelaskan cara menjalankan BugFound (CLI) sebagai container di
+lingkungan self-hosted (single-operator / tim kecil). BugFound **bukan sandbox**:
+isolasi OS, pembatasan egress, dan review approval manusia adalah bagian dari
+desain deployment, bukan fitur yang dijamin oleh image.
 
-Lihat `docs/PRODUCTION_PLAN.md` untuk pemetaan perilaku ke call site. Verifikasi
-perilaku saat ini dengan perintah di `docs/PRODUCTION_PLAN.md` §2.
+Prosedur operasional harian ada di `docs/RUNBOOK.md`. Pemetaan perilaku ke call
+site ada di `docs/PRODUCTION_PLAN.md` §2; kriteria GA ada di
+`docs/PRODUCTION_READINESS_PLAN.md` §5. Jangan klaim "siap produksi" sebelum
+checklist §5 ditandatangani.
+
+> Ringkasan P3: image berjalan sebagai UID/GID 10001 non-root, rootfs read-only,
+> `/work` sebagai satu-satunya path writable (volume), `/tmp` tmpfs,
+> `cap_drop: ALL`, `no-new-privileges`, seccomp default runtime, healthcheck
+> `bugfound --version`, dan secret **hanya** lewat environment/env_file —
+> tidak pernah dibaking ke image.
 
 ## 1. Prasyarat
 
@@ -31,8 +40,54 @@ docker run --rm bugfound:0.1.0 --help
 ```
 
 Image memakai builder `rust:1.90-slim` dan runtime `debian:bookworm-slim`, berjalan
-sebagai user non-root `bugfound`, dengan binary di `/usr/local/bin/bugfound`. Image
-tidak menyimpan kunci API.
+sebagai user non-root `bugfound` (UID/GID 10001), dengan binary di
+`/usr/local/bin/bugfound`. Runtime hanya menambahkan `ca-certificates` (untuk
+HTTPS ke provider); tidak ada compiler, curl/wget, atau cache package manager.
+`--locked` tetap dipakai agar build reproducible. `BUGFOUND_VERSION` adalah build
+arg untuk metadata OCI label, bukan untuk rahasia. Healthcheck memakai biner
+sendiri (`bugfound --version`) dan `docker run <image>` tanpa argumen menampilkan
+`--help`.
+
+## 2a. Deploy dengan `docker-compose.yml` (disarankan)
+
+`docker-compose.yml` di root workspace sudah menerapkan `read_only: true`, tmpfs,
+`cap_drop: ALL`, `no-new-privileges`, seccomp default runtime, `env_file`, named
+volume, dan batas log. Siapkan dulu file yang dibutuhkan:
+
+```sh
+mkdir -p runtime engagement
+cp config/bugfound.example.toml runtime/bugfound.toml
+$EDITOR runtime/bugfound.toml
+printf 'OPENAI_API_KEY=%s\n' "$OPENAI_API_KEY" > runtime/bugfound.env
+chmod 600 runtime/bugfound.env    # jangan pernah di-commit
+```
+
+```sh
+BUGFOUND_VERSION=0.1.0 docker compose build cli
+docker compose run --rm cli --config /work/bugfound.toml doctor
+docker compose run --rm cli --config /work/bugfound.toml engage \
+  --url https://example.com/program --cwd /work/engagement
+docker compose down     # menghentikan network; volume DB tetap ada
+```
+
+Ganti subcommand setelah `cli` untuk operasi lain (`sessions`, `approve`,
+`verify-log`, `prune`). `--config` adalah argumen global dan boleh ditaruh sebelum
+atau sesudah subcommand. `docker compose run` tidak me-restart otomatis: satu
+perintah = satu eksekusi (lihat `restart: "no"` di compose).
+
+### Variabel lingkungan
+
+| Variabel | Sumber | Catatan |
+|---|---|---|
+| `OPENAI_API_KEY` | `runtime/bugfound.env` | Kunci provider; config memakai `api_key = "env:OPENAI_API_KEY"`. Tidak pernah literal di TOML/image/log. |
+| `BUGFOUND_API_KEY`, `BUGFOUND_BASE_URL`, `BUGFOUND_MODEL`, `BUGFOUND_FALLBACK_MODELS` | `runtime/bugfound.env` | Override engagement saat ini. Paritas config-vs-env adalah gate P0; cek dengan `doctor` sebelum run. |
+| `H1_API_TOKEN`, `BC_API_TOKEN`, `INTIGRITI_TOKEN` | `runtime/bugfound.env` | CLI hanya menerima **nama** via `--api-key-env`; nilai tidak dibaca, ditulis, atau dicatat. |
+| `RUST_LOG` | `environment` di compose | Default `info`. Batasi `debug`/`trace` pada environment dengan log sensitif. |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (+ huruf kecil) | `environment` di compose | Dikosongkan: proxy mem-bypass DNS pinning dan pemeriksaan egress aplikasi. |
+| `BUGFOUND_VERSION` | build arg | Metadata label OCI saja, bukan rahasia. |
+
+Env file harus berada di host, mode `0600`, dan masuk `.gitignore`. Kunci yang
+pernah muncul di chat/percakapan wajib dirotasi sebelum deployment apa pun.
 
 ## 3. Konfigurasi
 
@@ -146,6 +201,13 @@ docker run --rm \
 Catat **SESSION_ID** dari output `run`/`sessions`; semua perintah harus memakai
 `--cwd` yang sama dengan sesi awal.
 
+Dengan Compose, mount yang sama didefinisikan sekali di `docker-compose.yml`:
+`bugfound-db:/work/.bugfound` untuk DB (termasuk `-wal`/`-shm`), bind mount
+`./runtime/bugfound.toml:/work/bugfound.toml:ro` untuk config, dan
+`./engagement:/work/engagement` untuk workspace/report. Karena rootfs read-only,
+menulis ke path selain `/work` atau `/tmp` akan gagal — itu disengaja. Jangan
+menjalankan dua proses `bugfound` yang memakai volume DB yang sama.
+
 ## 6. Egress firewall
 
 Terapkan **default-deny egress** di host sebagai tambahan pembatasan di level
@@ -187,7 +249,11 @@ internet dari container.
 ## 7. Backup dan restore SQLite
 
 Database memakai mode WAL. Jangan menyalin file `.db` saja saat proses aktif —
-pakai perintah `.backup` (atau `.restore`) dari `sqlite3`.
+pakai perintah `.backup` (atau `.restore`) dari `sqlite3`. Sertakan juga file
+report yang dihasilkan (`/work/engagement/report*.md`) dan config di
+`/work/bugfound.toml` dalam paket backup; simpan hash report untuk verifikasi.
+Drill lengkap v4→v5 (backup → restore → `bugfound verify-log`) ada di
+`docs/RUNBOOK.md`.
 
 Hentikan dulu proses BugFound yang memakai volume:
 
@@ -262,13 +328,24 @@ store. Batasi akses ke Docker socket karena environment terlihat di `docker insp
 - Event audit juga tersimpan di SQLite (`bugfound logs --session <ID>`) dan ikut
   ter-backup bersama DB.
 
-## 10. Batasan operasional
+## 10. Batasan operasional & caveat keamanan
 
-- Jalankan dengan `mode = "ask"` dan tinjau setiap approval. Jangan menambahkan
-  `shell_exec` ke `allowed_tools`. Guardrail substring pada `ShellExecTool` bukan
-  security boundary; gunakan isolasi OS.
-- Isolasi OS: container/VM dengan egress default-deny, user non-root,
-  `--cap-drop ALL`, dan `--read-only`.
-- Single-node, single-operator. Tidak ada multi-tenancy, clustering, atau web UI.
-- Jalankan hanya satu proses `bugfound` per DB.
-- Pantau pertumbuhan history dan biaya LLM untuk sesi panjang.
+- **Tidak ada OS sandbox selain container.** Image hanya mengurangi permissions:
+  ia tidak melindungi dari escape container, root host, atau target berbahaya
+  yang diizinkan oleh scope. Jalankan di host/VM khusus, bukan mesin harian.
+- **Egress allowlist adalah tanggung jawab operator.** Jaringan bridge Docker
+  secara default mengizinkan keluar; image TIDAK memasang firewall. Terapkan
+  default-deny di host (§6) hanya ke provider + target yang diotorisasi, dan
+  verifikasi bahwa metadata endpoint/cloud tidak bisa dicapai.
+- **Approval tetap manusia.** `mode = "ask"` dan tinjau setiap tool call. Jangan
+  menambahkan `shell_exec` ke `allowed_tools`. Guardrail substring pada
+  `ShellExecTool` bukan security boundary.
+- **Tidak ada parallel sessions.** Satu proses `bugfound` per DB; satu operator
+  per sesi; single-node. Tidak ada multi-tenancy, clustering, atau web UI.
+- **Yang TIDAK dijamin image:** custom AppArmor/SELinux, custom seccomp JSON,
+  enkripsi DB at-rest, pemindaian secret di log, dan pencegahan dua proses pada
+  DB yang sama. Semua itu harus disiapkan/diawasi di level host.
+- Isolasi OS yang disarankan: container/VM dengan egress default-deny, non-root
+  UID/GID 10001, `--cap-drop ALL`, `--read-only`, tmpfs, `no-new-privileges`.
+- Pantau pertumbuhan history dan biaya LLM untuk sesi panjang; gunakan
+  `bugfound prune --dry-run` sebelum penghapusan nyata (lihat RUNBOOK).

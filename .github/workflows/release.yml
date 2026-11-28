@@ -1,0 +1,133 @@
+name: Release (P4 packaging)
+
+# Draft-only packaging workflow. There is deliberately no publish step:
+# signing is not configured yet and must be added before GA (see note below).
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Package (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+          # macOS is optional for now. Add a macos-latest entry here once
+          # signing + notarization secrets are configured.
+          - platform: ubuntu-latest
+    runs-on: ${{ matrix.platform }}
+    env:
+      # tauri.conf.json's beforeBuildCommand already builds the frontend;
+      # build.rs should not start a second pnpm build when dist exists.
+      BUGFOUND_SKIP_FRONTEND_BUILD: "1"
+      CHECKSUM_FILE: checksums-${{ matrix.platform }}.txt
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (from rust-toolchain.toml)
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          # No `toolchain` input: this action reads rust-toolchain.toml.
+          rustflags: ""
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          # Vite 7 requires Node >= 20.19 or >= 22.12.
+          node-version: "22"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "9.15.9"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Build and bundle Tauri app
+        id: tauri
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # The Tauri crate (and tauri.conf.json) live in this workspace
+          # member, not at the repository root.
+          projectPath: crates/bugfound-app
+          tagName: ${{ github.ref_name }}
+          releaseName: BugFound ${{ github.ref_name }}
+          releaseBody: |
+            Draft packaging artifacts for ${{ github.ref_name }} (${{ runner.os }}).
+            Signing is NOT configured: do not publish until code signing /
+            notarization are added and this draft has been reviewed manually.
+          releaseDraft: true
+          prerelease: false
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, pathlib
+
+          raw_paths = os.environ.get("ARTIFACT_PATHS") or ""
+          try:
+              paths = json.loads(raw_paths)
+              if not isinstance(paths, list):
+                  paths = [paths]
+          except ValueError:
+              paths = [line for line in raw_paths.splitlines() if line.strip()]
+
+          lines = []
+          for raw in paths:
+              p = pathlib.Path(raw)
+              if p.is_file():
+                  files = [p]
+              elif p.is_dir():
+                  files = sorted(x for x in p.rglob("*") if x.is_file())
+              else:
+                  files = []
+              for f in files:
+                  digest = hashlib.sha256(f.read_bytes()).hexdigest()
+                  lines.append(f"{digest}  {f.name}")
+
+          if not lines:
+              raise SystemExit(f"No bundle artifacts found in ARTIFACT_PATHS: {raw_paths!r}")
+
+          out = pathlib.Path(os.environ["CHECKSUM_FILE"])
+          out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(f"Wrote {len(lines)} checksum(s) to {out}")
+          PY
+          test -s "$CHECKSUM_FILE"
+
+      - name: Attach checksums to draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" "$CHECKSUM_FILE" --clobber
+
+      - name: Upload checksums as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums-${{ matrix.platform }}
+          path: ${{ env.CHECKSUM_FILE }}
+          if-no-files-found: error
+
+# NOTE: Bundles are uploaded only to a DRAFT GitHub release; nothing is
+# published. Before GA, add Windows code signing (e.g. Azure Trusted Signing)
+# and macOS signing/notarization, then manually review and flip releaseDraft.

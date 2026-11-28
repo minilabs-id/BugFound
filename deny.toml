@@ -10,20 +10,26 @@
 [advisories]
 # Never build against a yanked crate version.
 yanked = "deny"
-# Triaged advisories with a reason and a review date. Every entry below is a
-# known, pre-existing dependency debt (see roadmap §15); re-review by 2027-02-26
-# and remove entries once the underlying crates are upgraded.
+# Triaged advisories with a reason and a review date. The eight entries below
+# are a signed, time-boxed risk acceptance (roadmap §15 / ADR-009), not a
+# permanent exemption: seven are egui-only and disappear when the egui crate is
+# removed at ADR-009 Phase 3 (parity sign-off is still outstanding); the eighth
+# is the Tauri proc-macro-error chain, which has no patched version compatible
+# with the pinned Rust 1.90 toolchain (Tauri 2.13 requires Rust 1.92) and will be
+# cleared by the toolchain bump. Re-review by 2027-02-26 and delete the entries
+# once the egui removal / toolchain bump gates land. Do not add entries for
+# advisories that have a compatible patched release.
 ignore = [
-    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error via Tauri Linux glib macros; no safe upstream upgrade", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2024-0436", reason = "paste via egui/accesskit; removed when the egui crate is deleted at Phase 3", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser via egui font stack; removed with egui at Phase 3", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.30 via zbus/egui; removed with egui at Phase 3", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.30 via zbus/egui; removed with egui at Phase 3", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0370", reason = "zvariant via egui accessibility stack; removed with egui at Phase 3", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names via egui accessibility stack; removed with egui at Phase 3", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via egui accessibility stack; removed with egui at Phase 3", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0459", reason = "bundled sqlite via rusqlite 0.31; upgrade to rusqlite 0.41 is a separate tracked migration", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration to jiff/time is a separate tracked task", expiry = "2027-02-26" },
+    # Tauri Linux GLib macros: patched upstream needs Rust 1.92; pinned at 1.90.
+    { id = "RUSTSEC-2024-0370", reason = "SIGNED RISK ACCEPTANCE: proc-macro-error via Tauri GLib macros; no patched release compatible with pinned Rust 1.90 (Tauri 2.13 needs 1.92); clear at toolchain bump", expiry = "2027-02-26" },
+    # The seven egui-only advisories below are accepted pending egui removal.
+    { id = "RUSTSEC-2024-0436", reason = "SIGNED RISK ACCEPTANCE: paste via egui/accesskit; removed when the egui crate is deleted at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
+    { id = "RUSTSEC-2026-0192", reason = "SIGNED RISK ACCEPTANCE: ttf-parser via egui font stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
+    { id = "RUSTSEC-2026-0194", reason = "SIGNED RISK ACCEPTANCE: quick-xml 0.30 via zbus/egui; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
+    { id = "RUSTSEC-2026-0195", reason = "SIGNED RISK ACCEPTANCE: quick-xml 0.30 via zbus/egui; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
+    { id = "RUSTSEC-2026-0370", reason = "SIGNED RISK ACCEPTANCE: zvariant via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
+    { id = "RUSTSEC-2026-0371", reason = "SIGNED RISK ACCEPTANCE: zbus_names via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
+    { id = "RUSTSEC-2026-0372", reason = "SIGNED RISK ACCEPTANCE: zvariant_derive via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
 ]
 
 [licenses]

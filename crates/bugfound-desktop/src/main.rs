@@ -372,6 +372,30 @@ impl DesktopApp {
             ChatRole::Agent,
             "Reading the brief and planning the engagement…",
         );
+        if let Some(warning) = config::loopback_trusted_targets_warning(&self.config) {
+            self.say(ChatRole::Notice, format!("warning: {warning}"));
+        }
+        // P0 parity: hand the same config-only LLM settings to the engagement
+        // that the interactive runner uses; no env-only key, no offline client.
+        let api_key = match config::resolve_api_key(&self.config.llm.api_key) {
+            Ok(key) => key,
+            Err(e) => {
+                self.say(ChatRole::Agent, format!("config error: {e:#}"));
+                return;
+            }
+        };
+        let llm_config = bugfound_llm::LlmConfig {
+            base_url: self.config.llm.base_url.clone(),
+            api_key,
+            default_model: self
+                .config
+                .llm
+                .default_model
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            fallback_models: self.config.llm.fallback_models.clone(),
+            timeout_ms: self.config.llm.timeout_ms,
+        };
         let budgets = self.config.effective_budgets();
         let options = bugfound_engagement::EngagementOptions {
             mode: self.mode_choice.into(),
@@ -388,9 +412,10 @@ impl DesktopApp {
             resume_from_checkpoint: self.config.agent.resume_from_checkpoint,
             trusted_local_targets: self.config.network.trusted_local_targets.clone(),
             external_commands: self.config.external_tools.commands.clone(),
+            llm_config: Some(llm_config),
         };
         self.worker.send(ChatCommand::Engagement {
-            config: self.config.clone(),
+            config: Box::new(self.config.clone()),
             url,
             cwd: self.engage_cwd.clone(),
             options,

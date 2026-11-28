@@ -137,6 +137,11 @@ pub struct EngagementOptions {
     pub resume_from_checkpoint: bool,
     /// Operator-configured external command adapters (name -> command line).
     pub external_commands: BTreeMap<String, String>,
+    /// Operator-supplied LLM configuration. Used as the base source for the
+    /// engagement's LLM clients; explicit `BUGFOUND_*` environment variables
+    /// override it only when present. `None` preserves the offline path unless
+    /// an API key is supplied through the environment.
+    pub llm_config: Option<bugfound_llm::LlmConfig>,
 }
 
 impl Default for EngagementOptions {
@@ -156,8 +161,55 @@ impl Default for EngagementOptions {
             trusted_local_targets: Vec::new(),
             resume_from_checkpoint: false,
             external_commands: BTreeMap::new(),
+            llm_config: None,
         }
     }
+}
+
+/// Merge an operator-supplied [`LlmConfig`] with explicit environment overrides.
+///
+/// Pure with respect to the process environment: callers pass a getter, so the
+/// merge can be exercised in tests without global `set_var` races. An explicit
+/// `BUGFOUND_API_KEY` always wins; the legacy `OPENAI_API_KEY` is consulted only
+/// when neither a configured key nor an explicit override exists. `None` is
+/// returned when no key is available, which keeps the engagement on the
+/// deterministic offline path. Never logs or echoes key material.
+pub fn resolve_llm_config<E>(base: Option<&LlmConfig>, env_getter: E) -> Option<LlmConfig>
+where
+    E: Fn(&str) -> Option<String>,
+{
+    let mut config = base.cloned().unwrap_or_default();
+    let non_empty = |name: &str| {
+        env_getter(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(key) = non_empty("BUGFOUND_API_KEY") {
+        config.api_key = key;
+    } else if config.api_key.trim().is_empty() {
+        // Legacy fallback for deployments that only set OPENAI_API_KEY. It must
+        // not clobber a builder-supplied config.
+        if let Some(key) = non_empty("OPENAI_API_KEY") {
+            config.api_key = key;
+        }
+    }
+    if config.api_key.trim().is_empty() {
+        return None;
+    }
+    if let Some(base_url) = non_empty("BUGFOUND_BASE_URL") {
+        config.base_url = base_url;
+    }
+    if let Some(model) = non_empty("BUGFOUND_MODEL") {
+        config.default_model = Some(model);
+    }
+    if let Some(fallbacks) = env_getter("BUGFOUND_FALLBACK_MODELS") {
+        config.fallback_models = fallbacks
+            .split(',')
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect();
+    }
+    Some(config)
 }
 
 /// How the engagement treats ROE brief lines that cannot be mapped to a typed
@@ -872,7 +924,7 @@ pub fn valid_safe_harbor_receipt_line(
     let Some(snapshot) = store.latest_authorization_snapshot(engagement_id)? else {
         return Ok(None);
     };
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = bugfound_store::rfc3339_now();
     let receipt =
         store.valid_safe_harbor_receipt(&engagement.program_url, &snapshot.content_hash, &now)?;
     Ok(receipt.as_ref().map(safe_harbor_receipt_line))
@@ -1165,7 +1217,15 @@ async fn engage_async(
     let model = std::env::var("BUGFOUND_MODEL")
         .ok()
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        // Config parity: when the operator supplies the model via
+        // `EngagementOptions`, record it too. An explicit env value still wins.
+        .or_else(|| {
+            options
+                .llm_config
+                .as_ref()
+                .and_then(|config| config.default_model.clone())
+        });
     trace.record(
         &store,
         "run_start",
@@ -1690,33 +1750,12 @@ async fn run_engagement(
 
     // 2. Profile extraction — deterministic LLM call when a key is available,
     //    otherwise the local heuristic extractor.
-    let api_key = std::env::var("BUGFOUND_API_KEY")
-        .ok()
-        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-        .filter(|key| !key.trim().is_empty());
-    let base_url =
-        std::env::var("BUGFOUND_BASE_URL").unwrap_or_else(|_| "https://api.openai.com".to_string());
-    // Optional explicit model: lets the operator choose a large-context model
-    // instead of relying on model-discovery "first entry" behaviour.
-    let model = std::env::var("BUGFOUND_MODEL")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    let llm_client = match &api_key {
-        Some(key) => Some(LlmClient::new(LlmConfig {
-            base_url,
-            api_key: key.clone(),
-            default_model: model,
-            fallback_models: std::env::var("BUGFOUND_FALLBACK_MODELS")
-                .unwrap_or_default()
-                .split(',')
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .collect(),
-            timeout_ms: 60_000,
-        })?),
-        None => None,
-    };
+    // Config parity: the operator-supplied config is the base source and only
+    // explicitly-set environment variables override it. With neither present
+    // the client stays `None`, preserving the offline extractor / OfflineLlm.
+    let llm_client = resolve_llm_config(options.llm_config.as_ref(), |key| std::env::var(key).ok())
+        .map(LlmClient::new)
+        .transpose()?;
 
     let mut profile = match &llm_client {
         Some(client) => match extract_profile_with_llm(client, &brief_text, program_url).await {
@@ -2167,7 +2206,7 @@ async fn run_engagement(
             // and intrusive tools require an explicit operator opt-in, and blanket
             // auto-approval is a separate explicit escape hatch.
             let auto_approve_tools = auto_approvable_tools(&tools, &options);
-            let agent = agent_config(&options, &scope_reminder, auto_approve_tools, &roe);
+            let agent = agent_config(&options, &scope_reminder, auto_approve_tools, &roe, &tools);
             // TC-4: FullAuto no longer implicitly trusts intrusive/network-write
             // tools. Every such tool is denied by name unless the operator opted in.
             let denied_tools = default_denied_tools(&tools, &options);
@@ -3942,6 +3981,7 @@ fn agent_config(
     scope_reminder: &str,
     auto_approve_tools: Vec<String>,
     roe: &RoePolicy,
+    tools: &bugfound_tools::ToolRegistry,
 ) -> AgentConfig {
     // TC-4: the brief's request ceiling is a hard cap. An operator may lower it
     // but never raise the runner's network budget above what the ROE allows.
@@ -3963,6 +4003,17 @@ fn agent_config(
         max_steps: options.max_steps,
         max_tokens: options.max_estimated_tokens,
     };
+    // Keep the system prompt truthful: list exactly the tools that survived the
+    // registry's ROE/operator filters. This is advisory only — the registry and
+    // policy remain the enforcement boundary.
+    let available_tool_list = {
+        let names: Vec<String> = tools.specs().into_iter().map(|spec| spec.name).collect();
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    };
     AgentConfig {
         mode: options.mode,
         // Bounded playbooks + stall guard: stop looping when no new evidence
@@ -3971,6 +4022,8 @@ fn agent_config(
         stall_limit: 6,
         system_prompt: Some(format!(
             "You are BugFound testing only the engagement scope: {scope_reminder}. \
+             Available tools (already registered): {available_tool_list}. \
+             Call only tools from this list; any tool not listed is withheld. \
              Stay within scope, collect evidence, and never submit reports or findings to third parties."
         )),
         budgets: budgets.clone(),
@@ -5652,12 +5705,15 @@ Fuzzing is authorized.
             trusted_local_targets: Vec::new(),
             resume_from_checkpoint: false,
             external_commands: BTreeMap::new(),
+            llm_config: None,
         };
+        let empty_tools = bugfound_tools::ToolRegistry::new();
         let config = agent_config(
             &options,
             "in_scope=example.com",
             vec!["echo".into()],
             &RoePolicy::default(),
+            &empty_tools,
         );
         assert_eq!(config.mode, Mode::Ask);
         assert_eq!(config.max_steps, 7);
@@ -5671,6 +5727,38 @@ Fuzzing is authorized.
         assert_eq!(config.rate_limit.max_network_calls, 2);
         assert_eq!(config.auto_approve_tools, vec!["echo"]);
         assert!(!config.auto_approve_all);
+    }
+
+    #[test]
+    fn agent_config_prompt_lists_only_available_tools() {
+        let brief = "In scope:\n- example.com\nRules of engagement:\nState changes are allowed.\n";
+        let roe = parse_roe(brief);
+        assert!(roe.allow_state_change);
+        assert!(!roe.allow_fuzzing);
+        let profile = extract_profile_from_text(brief, "https://example.com/security");
+        let workspace =
+            std::env::temp_dir().join(format!("bugfound-tool-prompt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&workspace);
+        let options = EngagementOptions {
+            allow_network_write: true,
+            ..EngagementOptions::default()
+        };
+        let registry = build_tools(&workspace, &profile, &roe, &options).expect("build tools");
+        let specs = registry.specs();
+        let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+        assert!(names.contains(&"http_request"), "{names:?}");
+        assert!(!names.contains(&"active_scan"), "{names:?}");
+
+        let config = agent_config(&options, "in_scope=example.com", vec![], &roe, &registry);
+        let prompt = config.system_prompt.expect("system prompt");
+        assert!(prompt.contains("http_request"), "{prompt}");
+        assert!(!prompt.contains("active_scan"), "{prompt}");
+        for name in &names {
+            assert!(
+                prompt.contains(name),
+                "prompt must list available tool {name}: {prompt}"
+            );
+        }
     }
 
     #[test]
@@ -5824,7 +5912,8 @@ Fuzzing is permitted. State changes are allowed. Disclosure is permitted.
             max_requests: Some(7),
             ..RoePolicy::default()
         };
-        let config = agent_config(&options, "in_scope=example.com", vec![], &roe);
+        let empty_tools = bugfound_tools::ToolRegistry::new();
+        let config = agent_config(&options, "in_scope=example.com", vec![], &roe, &empty_tools);
         assert_eq!(config.max_network_calls, 7);
         assert_eq!(config.budgets.max_network_calls, 7);
         assert_eq!(config.rate_limits.max_network_calls, 7);
@@ -5835,7 +5924,8 @@ Fuzzing is permitted. State changes are allowed. Disclosure is permitted.
             ..EngagementOptions::default()
         };
         assert_eq!(
-            agent_config(&strict, "in_scope=example.com", vec![], &roe).max_network_calls,
+            agent_config(&strict, "in_scope=example.com", vec![], &roe, &empty_tools)
+                .max_network_calls,
             3
         );
         // No ROE ceiling keeps the operator value.
@@ -5844,7 +5934,8 @@ Fuzzing is permitted. State changes are allowed. Disclosure is permitted.
                 &options,
                 "in_scope=example.com",
                 vec![],
-                &RoePolicy::default()
+                &RoePolicy::default(),
+                &empty_tools
             )
             .max_network_calls,
             100

@@ -2,12 +2,12 @@ use anyhow::{anyhow, Context, Result};
 use bugfound_core::{AgentConfig, Runner};
 use bugfound_engagement::platform::Platform;
 use bugfound_engagement::prioritize_targets;
-use bugfound_llm::{Llm, LlmConfig};
+use bugfound_llm::{ChatMessage, Llm, LlmClient, LlmConfig, ToolSpec};
 use bugfound_policy::{parse_scope_brief, Mode};
-use bugfound_store::{redact, SafeHarborReceipt, Store};
+use bugfound_store::{format_rfc3339, redact, rfc3339_now, SafeHarborReceipt, Store};
 use bugfound_tools::{try_default_registry_with_options, ToolOptions};
-use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -486,6 +486,23 @@ impl FileConfig {
         if self.llm.timeout_ms < 1000 {
             return Err(anyhow!("llm.timeout_ms must be at least 1000"));
         }
+        // A cost ceiling is only enforceable when both token rates are known.
+        // Zero rates mean "unmetered", so refusing to start is the only safe
+        // behaviour when an operator sets a spending limit.
+        if self.llm.max_cost_usd < 0.0 {
+            return Err(anyhow!("llm.max_cost_usd must not be negative"));
+        }
+        if self.llm.max_cost_usd > 0.0
+            && (self.llm.cost_per_1k_input <= 0.0 || self.llm.cost_per_1k_output <= 0.0)
+        {
+            return Err(anyhow!(
+                "llm.max_cost_usd > 0 requires llm.cost_per_1k_input and \
+                 llm.cost_per_1k_output to be greater than 0 (got {} and {}); \
+                 set both rates or disable the ceiling",
+                self.llm.cost_per_1k_input,
+                self.llm.cost_per_1k_output
+            ));
+        }
         for pattern in self
             .scope
             .in_scope
@@ -554,6 +571,10 @@ struct LlmFile {
     cost_per_1k_input: f64,
     #[serde(default)]
     cost_per_1k_output: f64,
+    /// Hard cost ceiling in USD (0 = unlimited). A non-zero ceiling requires
+    /// both rates above to be set, otherwise spend is unmetered.
+    #[serde(default)]
+    max_cost_usd: f64,
     /// Extra models to try when the primary reports ModelNotFound.
     #[serde(default)]
     fallback_models: Vec<String>,
@@ -567,6 +588,7 @@ impl Default for LlmFile {
             timeout_ms: d_timeout(),
             cost_per_1k_input: 0.0,
             cost_per_1k_output: 0.0,
+            max_cost_usd: 0.0,
             fallback_models: Vec::new(),
         }
     }
@@ -925,6 +947,7 @@ fn agent_config(cfg: &FileConfig, mode: Mode) -> AgentConfig {
         max_estimated_tokens: budgets.max_tokens,
         cost_per_1k_input: cfg.llm.cost_per_1k_input,
         cost_per_1k_output: cfg.llm.cost_per_1k_output,
+        max_cost_usd: cfg.llm.max_cost_usd,
         budgets: budgets.clone(),
         budget: budgets.clone(),
         rate_limits: budgets.clone(),
@@ -996,9 +1019,23 @@ fn print_approval_summary(store: &Store, session: &str) {
 
 /// H-01: build engagement limits from the operator's config instead of using
 /// the permissive compatibility defaults.
-fn engagement_options(cfg: &FileConfig) -> bugfound_engagement::EngagementOptions {
+fn engagement_options(cfg: &FileConfig) -> Result<bugfound_engagement::EngagementOptions> {
     let budgets = cfg.effective_budgets(60);
-    bugfound_engagement::EngagementOptions {
+    // P0 parity: the engagement must use the same config-only LLM settings as
+    // the interactive runner, not an implicit offline client or process env.
+    let llm_config = LlmConfig {
+        base_url: cfg.llm.base_url.clone(),
+        api_key: resolve_api_key(&cfg.llm.api_key)?,
+        default_model: cfg
+            .llm
+            .default_model
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        fallback_models: cfg.llm.fallback_models.clone(),
+        timeout_ms: cfg.llm.timeout_ms,
+    };
+    Ok(bugfound_engagement::EngagementOptions {
         mode: resolve_mode(None, cfg.agent.mode.as_deref()).unwrap_or(Mode::Ask),
         max_steps: budgets.max_steps,
         max_tool_calls: budgets.max_tool_calls,
@@ -1013,7 +1050,8 @@ fn engagement_options(cfg: &FileConfig) -> bugfound_engagement::EngagementOption
         resume_from_checkpoint: cfg.agent.resume_from_checkpoint.unwrap_or(false),
         trusted_local_targets: cfg.network.trusted_local_targets.clone(),
         external_commands: cfg.external_tools.commands.clone(),
-    }
+        llm_config: Some(llm_config),
+    })
 }
 
 /// Translate the operator's config-only ROE mode into the engagement option.
@@ -1049,6 +1087,179 @@ fn warn_if_permissive_roe(cfg: &FileConfig) {
              is fully audited. This does NOT relax denied finding classes, scope, or tool gates."
         );
     }
+}
+
+/// P1: loopback in scope without an explicit trust entry is the classic cause
+/// of `host_not_allowed` during a local-lab engagement. The check is pure so it
+/// can be unit-tested; the caller decides how to surface the notice.
+fn loopback_scope_warning(cfg: &FileConfig) -> Option<String> {
+    let has_loopback = cfg.scope.in_scope.iter().any(|pattern| {
+        let pattern = pattern.trim().to_ascii_lowercase();
+        pattern.contains("127.0.0.1") || pattern.contains("localhost") || pattern.contains("::1")
+    });
+    if has_loopback && cfg.network.trusted_local_targets.is_empty() {
+        Some(
+            "scope.in_scope contains a loopback target (127.0.0.1 / localhost / ::1) \
+             but network.trusted_local_targets is empty; set network.trusted_local_targets \
+             to the explicit loopback host(s) you trust (offline lab only) or network tools \
+             will deny the target"
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+fn warn_if_loopback_scope_without_trusted_targets(cfg: &FileConfig) {
+    if let Some(warning) = loopback_scope_warning(cfg) {
+        eprintln!("warning: {warning}");
+    }
+}
+
+/// Pure model check used by `doctor`: an empty discovery result means the
+/// provider has no models endpoint, so there is nothing to compare against.
+fn doctor_validate_model(supported: &[String], default_model: Option<&str>) -> Result<()> {
+    if supported.is_empty() {
+        return Ok(());
+    }
+    let Some(model) = default_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if !supported.iter().any(|id| id.as_str() == model) {
+        return Err(anyhow!(
+            "configured llm.default_model '{model}' is not in the provider's supported models \
+             ({} model(s) discovered); fix the id or remove the override",
+            supported.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Classify a failed probe. A reasoning-only model truncated at `length`
+/// needs a larger max_tokens or a different model, not a failed preflight —
+/// unless tool calling is advertised as required, in which case the absence
+/// of a tool call is a real incompatibility.
+fn doctor_truncation_warning(error: &anyhow::Error, tool_calling_required: bool) -> Option<String> {
+    let text = error.to_string();
+    if text.contains("finish_reason=length") && !tool_calling_required {
+        Some(
+            "warning: the probe model returned no content (reasoning-only, \
+             finish_reason=length); raise the provider max_tokens or choose another model \
+             if tool calls are needed"
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+/// Live provider preflight for `bugfound doctor`. Never prints the API key or
+/// any provider body that could echo it.
+async fn doctor_probe(cfg: &FileConfig) -> Result<()> {
+    let api_key = doctor_api_key(cfg)?;
+    let llm_config = LlmConfig {
+        base_url: cfg.llm.base_url.clone(),
+        api_key,
+        default_model: cfg
+            .llm
+            .default_model
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        fallback_models: cfg.llm.fallback_models.clone(),
+        timeout_ms: cfg.llm.timeout_ms,
+    };
+    let client = LlmClient::new(llm_config).context("provider client")?;
+    let mut supported = client.supported_models().await;
+    if supported.is_empty() {
+        supported = client.discover_models().await.unwrap_or_default();
+    }
+    doctor_validate_model(
+        &supported,
+        cfg.llm
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    )
+    .context("model preflight")?;
+    let model = client.resolve_model().await.context("resolve_model")?;
+    let capabilities = client.capabilities();
+    println!("provider probe: model={}", model);
+    println!(
+        "capabilities: tool_calling={} streaming={}",
+        capabilities.tool_calling, capabilities.streaming
+    );
+    println!("models_available={}", supported.len());
+
+    let messages = vec![
+        ChatMessage {
+            role: "system".into(),
+            content: "You are a connectivity probe. Call the provided tool exactly once and keep the reply under 20 tokens.".into(),
+            tool_call_id: None,
+            name: None,
+            tool_calls: None,
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: "Probe: call the tool once, then stop.".into(),
+            tool_call_id: None,
+            name: None,
+            tool_calls: None,
+        },
+    ];
+    let tools = [ToolSpec::new(
+        "probe_ok",
+        "Call once to confirm tool-calling support.",
+        serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
+    )];
+    let mut observed_tool_calling = false;
+    match client.chat_full(&model, &messages, &tools).await {
+        Ok(full) => {
+            observed_tool_calling = !full.response.tool_calls.is_empty();
+            println!(
+                "probe response: tool_calls={} content={}",
+                full.response.tool_calls.len(),
+                if full.response.content.is_some() {
+                    "present"
+                } else {
+                    "none"
+                }
+            );
+            match full.usage {
+                Some(usage) => println!(
+                    "usage: prompt_tokens={} completion_tokens={}",
+                    usage.prompt_tokens, usage.completion_tokens
+                ),
+                None => println!("usage: not reported by provider"),
+            }
+            if observed_tool_calling {
+                println!(
+                    "capabilities observed: tool_calling=true (provider did not advertise it)"
+                );
+            } else if capabilities.tool_calling {
+                eprintln!(
+                    "warning: the model advertises tool_calling but the probe emitted no tool calls"
+                );
+            } else {
+                eprintln!("warning: the probe emitted no tool calls; this model may not be usable as an agent");
+            }
+        }
+        Err(error) => {
+            if let Some(warning) = doctor_truncation_warning(
+                &error,
+                capabilities.tool_calling || observed_tool_calling,
+            ) {
+                eprintln!("{warning}");
+            } else {
+                return Err(anyhow!(
+                    "provider probe failed (connect/auth/model error): {error}"
+                ));
+            }
+        }
+    }
+    println!("provider probe: ok");
+    Ok(())
 }
 
 fn is_sha256_hex(value: &str) -> bool {
@@ -1088,6 +1299,10 @@ base_url = "https://api.openai.com"
 # api_key = "sk-..."
 # default_model = "gpt-4o-mini"
 timeout_ms = 60000
+# Optional hard cost ceiling. > 0 requires both cost_per_1k_* rates below.
+# max_cost_usd = 5.0
+# cost_per_1k_input = 0.0
+# cost_per_1k_output = 0.0
 
 [agent]
 mode = "full_auto"    # ask | full_auto (ask keeps human approval prompts)
@@ -1122,6 +1337,8 @@ max_tokens_budget = 0
 # Explicit opt-ins needed for state-changing / intrusive engagements.
 allow_network_write = false
 allow_intrusive = false
+# Required when [scope] in_scope targets loopback (offline lab only).
+# trusted_local_targets = ["127.0.0.1"]
 
 [storage]
 path = ".bugfound/bugfound.db"
@@ -1160,8 +1377,15 @@ fn prune_retention(
     if days > 36_500 {
         return Err(anyhow!("--days must be at most 36500 (got {days})"));
     }
-    let cutoff_at = Utc::now() - Duration::days(days as i64);
-    let cutoff = cutoff_at.to_rfc3339();
+    let cutoff_at = Timestamp::now()
+        .checked_sub(SignedDuration::from_secs(
+            i64::try_from(days)
+                .context("retention window exceeds i64")?
+                .checked_mul(86_400)
+                .context("retention window overflow")?,
+        ))
+        .context("retention cutoff overflow")?;
+    let cutoff = format_rfc3339(cutoff_at);
     let ids: Vec<String> = match session {
         Some(id) => vec![id],
         None => store
@@ -1178,8 +1402,10 @@ fn prune_retention(
                 .with_context(|| format!("list events for session {id}"))?
                 .into_iter()
                 .filter(|event| {
-                    chrono::DateTime::parse_from_rfc3339(&event.created_at)
-                        .map(|stamp| stamp.with_timezone(&Utc) < cutoff_at)
+                    event
+                        .created_at
+                        .parse::<Timestamp>()
+                        .map(|stamp| stamp < cutoff_at)
                         .unwrap_or(false)
                 })
                 .count();
@@ -1466,6 +1692,8 @@ async fn main() -> Result<()> {
             println!("database: ok ({})", db_path.display());
             doctor_api_key(&cfg)?;
             println!("api_key: ok");
+            warn_if_loopback_scope_without_trusted_targets(&cfg);
+            doctor_probe(&cfg).await?;
             println!(
                 "scope: in_scope={} out_of_scope={}",
                 cfg.scope.in_scope.len(),
@@ -1601,7 +1829,7 @@ async fn main() -> Result<()> {
                         eprintln!("program_url, scope_version and operator are required");
                         std::process::exit(1);
                     }
-                    if chrono::DateTime::parse_from_rfc3339(&expires_at).is_err() {
+                    if expires_at.parse::<Timestamp>().is_err() {
                         eprintln!("expires_at must be ISO-8601, e.g. 2027-01-01T00:00:00Z");
                         std::process::exit(1);
                     }
@@ -1629,7 +1857,7 @@ async fn main() -> Result<()> {
                         scope_version,
                         terms_hash,
                         operator,
-                        acquired_at: chrono::Utc::now().to_rfc3339(),
+                        acquired_at: rfc3339_now(),
                         expires_at,
                         // Hardcoded: no flag may create a bypass or different decision.
                         decision: "acknowledged".to_string(),
@@ -1761,7 +1989,8 @@ async fn main() -> Result<()> {
                 },
             ));
             monitor.start()?;
-            let options = engagement_options(&cfg);
+            warn_if_loopback_scope_without_trusted_targets(&cfg);
+            let options = engagement_options(&cfg)?;
             let roe = roe_options(&cfg);
             let loop_options = engagement_loop_options(&cfg);
             let (tx, rx) = std::sync::mpsc::channel::<bugfound_engagement::EngagementEvent>();
@@ -2030,7 +2259,7 @@ max_tokens_budget = 55
         assert!(cfg.network.allow_network_write);
         assert!(cfg.network.allow_intrusive);
         assert!(cfg.agent.auto_approve_all);
-        let options = engagement_options(&cfg);
+        let options = engagement_options(&cfg).expect("engagement options");
         assert!(options.allow_network_write);
         assert!(options.allow_intrusive);
         assert!(options.auto_approve_all);
@@ -2038,7 +2267,8 @@ max_tokens_budget = 55
 
     #[test]
     fn config_defaults_are_fail_closed() {
-        let cfg = FileConfig::default();
+        let mut cfg = FileConfig::default();
+        cfg.llm.api_key = "test-key".into();
         assert!(!cfg.network.allow_network_write);
         assert!(!cfg.network.allow_intrusive);
         assert!(!cfg.agent.auto_approve_all);
@@ -2052,7 +2282,7 @@ max_tokens_budget = 55
             resolve_mode(None, cfg.agent.mode.as_deref()).unwrap(),
             Mode::Ask
         );
-        let options = engagement_options(&cfg);
+        let options = engagement_options(&cfg).expect("engagement options");
         assert!(!options.allow_network_write);
         assert!(!options.allow_intrusive);
         assert!(!options.auto_approve_all);
@@ -2183,7 +2413,7 @@ max_tokens_budget = 55
     #[test]
     fn policy_budgets_are_forwarded_into_engagement_options() {
         let cfg: FileConfig = toml::from_str(POLICY_CONFIG).expect("parse config");
-        let options = engagement_options(&cfg);
+        let options = engagement_options(&cfg).expect("engagement options");
         assert_eq!(options.max_steps, 11);
         assert_eq!(options.max_tool_calls, 22);
         assert_eq!(options.max_network_calls, 33);
@@ -2195,14 +2425,18 @@ max_tokens_budget = 55
     fn oob_admin_token_is_threaded_into_engagement_options() {
         let var = format!("BUGFOUND_CLI_TEST_OOB_{}", std::process::id());
         std::env::remove_var(&var);
-        let text =
-            format!("[oob]\nendpoint = \"http://127.0.0.1:8082\"\nadmin_token_env = \"{var}\"\n");
+        let text = format!(
+            "[llm]\napi_key = \"test-key\"\n[oob]\nendpoint = \"http://127.0.0.1:8082\"\nadmin_token_env = \"{var}\"\n"
+        );
         let cfg: FileConfig = toml::from_str(&text).expect("parse oob config");
         // Missing env stays empty so the OOB path fails closed.
-        assert!(engagement_options(&cfg).oob_admin_token.is_empty());
+        assert!(engagement_options(&cfg)
+            .expect("engagement options")
+            .oob_admin_token
+            .is_empty());
 
         std::env::set_var(&var, "admin-secret");
-        let options = engagement_options(&cfg);
+        let options = engagement_options(&cfg).expect("engagement options");
         assert_eq!(options.oob_admin_token, "admin-secret");
         assert!(
             bugfound_engagement::verification::HttpOobOracle::new(
@@ -2486,5 +2720,122 @@ roe_policy_mode = "permissive"
         assert!(doctor_api_key(&cfg).is_err());
         cfg.llm.api_key = "literal-key".into();
         assert_eq!(doctor_api_key(&cfg).unwrap(), "literal-key");
+    }
+
+    #[test]
+    fn cost_rates_required_when_ceiling_set() {
+        let cfg: FileConfig = toml::from_str("[llm]\napi_key = \"test-key\"\nmax_cost_usd = 1.0\n")
+            .expect("parse config");
+        let error = cfg
+            .validate()
+            .expect_err("a ceiling without rates must fail");
+        assert!(
+            error.to_string().contains("max_cost_usd"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("cost_per_1k_input"),
+            "unexpected error: {error}"
+        );
+
+        // Only the output rate is missing: still rejected.
+        let cfg: FileConfig = toml::from_str(
+            "[llm]\napi_key = \"test-key\"\nmax_cost_usd = 1.0\ncost_per_1k_input = 0.1\n",
+        )
+        .expect("parse config");
+        assert!(cfg.validate().is_err());
+
+        // Both rates present: valid, and the ceiling reaches AgentConfig.
+        let cfg: FileConfig = toml::from_str(
+            "[llm]\napi_key = \"test-key\"\nmax_cost_usd = 1.0\ncost_per_1k_input = 0.1\ncost_per_1k_output = 0.2\n",
+        )
+        .expect("parse config");
+        cfg.validate()
+            .expect("ceiling with both rates must validate");
+        assert_eq!(agent_config(&cfg, Mode::Ask).max_cost_usd, 1.0);
+
+        // No ceiling: unmetered rates stay allowed (backwards compatible).
+        let cfg: FileConfig =
+            toml::from_str("[llm]\napi_key = \"test-key\"\n").expect("parse config");
+        cfg.validate().expect("no ceiling must validate");
+    }
+
+    #[test]
+    fn loopback_scope_warns_without_trusted_targets() {
+        let cfg: FileConfig =
+            toml::from_str("[llm]\napi_key = \"test-key\"\n[scope]\nin_scope = [\"127.0.0.1\"]\n")
+                .expect("parse config");
+        let warning = loopback_scope_warning(&cfg).expect("loopback scope must warn");
+        assert!(warning.contains("trusted_local_targets"), "{warning}");
+
+        for pattern in ["localhost:8080", "http://LOCALHOST/x", "::1"] {
+            let text =
+                format!("[llm]\napi_key = \"test-key\"\n[scope]\nin_scope = [\"{pattern}\"]\n");
+            let cfg: FileConfig = toml::from_str(&text).expect("parse config");
+            assert!(
+                loopback_scope_warning(&cfg).is_some(),
+                "{pattern} must warn without a trusted target"
+            );
+        }
+
+        let cfg: FileConfig = toml::from_str(
+            "[llm]\napi_key = \"test-key\"\n[scope]\nin_scope = [\"127.0.0.1\"]\n[network]\ntrusted_local_targets = [\"127.0.0.1\"]\n",
+        )
+        .expect("parse config");
+        assert!(loopback_scope_warning(&cfg).is_none());
+
+        let cfg: FileConfig = toml::from_str(
+            "[llm]\napi_key = \"test-key\"\n[scope]\nin_scope = [\"example.com\"]\n",
+        )
+        .expect("parse config");
+        assert!(loopback_scope_warning(&cfg).is_none());
+    }
+
+    #[test]
+    fn doctor_probe_rejects_missing_model() {
+        let supported = vec!["gpt-4o-mini".to_string(), "gpt-4o".to_string()];
+        assert!(doctor_validate_model(&supported, Some("gpt-4o-mini")).is_ok());
+        assert!(doctor_validate_model(&supported, None).is_ok());
+        let error = doctor_validate_model(&supported, Some("retired-model"))
+            .expect_err("a configured model outside the list must be rejected");
+        assert!(
+            error.to_string().contains("default_model"),
+            "unexpected error: {error}"
+        );
+        // No discovery endpoint: the check cannot contradict an unknown list.
+        assert!(doctor_validate_model(&[], Some("anything")).is_ok());
+    }
+
+    #[test]
+    fn doctor_truncation_is_a_warning_unless_tool_calls_are_required() {
+        let error = anyhow::anyhow!("chat response was cut short (finish_reason=length)");
+        let warning = doctor_truncation_warning(&error, false)
+            .expect("truncation must be advisory by default");
+        assert!(warning.contains("max_tokens"), "{warning}");
+        assert!(doctor_truncation_warning(&error, true).is_none());
+
+        let auth = anyhow::anyhow!("chat failed 401: unauthorized");
+        assert!(doctor_truncation_warning(&auth, false).is_none());
+    }
+
+    #[test]
+    fn engagement_options_use_config_llm_settings() {
+        let text = r#"
+[llm]
+base_url = "https://llm.example.test"
+api_key = "test-key"
+default_model = "configured-model"
+fallback_models = ["backup-model"]
+timeout_ms = 12345
+"#;
+        let cfg: FileConfig = toml::from_str(text).expect("parse config");
+        cfg.validate().expect("validate config");
+        let options = engagement_options(&cfg).expect("engagement options");
+        let llm = options.llm_config.expect("config-only LLM client");
+        assert_eq!(llm.base_url, "https://llm.example.test");
+        assert_eq!(llm.api_key, "test-key");
+        assert_eq!(llm.default_model.as_deref(), Some("configured-model"));
+        assert_eq!(llm.fallback_models, ["backup-model"]);
+        assert_eq!(llm.timeout_ms, 12345);
     }
 }

@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -354,19 +354,48 @@ const EVENT_VERIFY_PAGE_SIZE: i64 = 512;
 /// Marker mixed into the v2 investigation-event hash preimage (D11).
 const INVESTIGATION_HASH_MARKER: &str = "v2";
 
+/// Format a timestamp exactly as `chrono`'s `to_rfc3339()` did: offset
+/// `+00:00` and AutoSi fractional seconds (0, 3, 6 or 9 digits). Several
+/// deadline/retention checks are lexical SQL string comparisons against rows
+/// written by older builds, so the on-disk format must stay byte-compatible.
+pub fn format_rfc3339(ts: Timestamp) -> String {
+    let nanos = ts.subsec_nanosecond();
+    let precision = if nanos == 0 {
+        0
+    } else if nanos % 1_000_000 == 0 {
+        3
+    } else if nanos % 1_000 == 0 {
+        6
+    } else {
+        9
+    };
+    let display = ts.display_with_offset(jiff::tz::Offset::UTC);
+    match precision {
+        0 => format!("{display:.0}"),
+        3 => format!("{display:.3}"),
+        6 => format!("{display:.6}"),
+        _ => format!("{display:.9}"),
+    }
+}
+
+/// Current UTC time in the canonical `+00:00` RFC3339 form stored in the DB.
+pub fn rfc3339_now() -> String {
+    format_rfc3339(Timestamp::now())
+}
+
 fn now() -> String {
-    Utc::now().to_rfc3339()
+    rfc3339_now()
 }
 
 /// An unparseable timestamp never extends a deadline: it fails closed.
-fn ts_after(raw: Option<&str>, at: chrono::DateTime<Utc>) -> bool {
+fn ts_after(raw: Option<&str>, at: Timestamp) -> bool {
     match raw {
         None => true,
         Some(value) => parse_ts(value).map(|exp| exp > at).unwrap_or(false),
     }
 }
 
-fn ts_expired(raw: Option<&str>, at: chrono::DateTime<Utc>) -> bool {
+fn ts_expired(raw: Option<&str>, at: Timestamp) -> bool {
     match raw {
         None => false,
         Some(value) => parse_ts(value).map(|exp| exp <= at).unwrap_or(true),
@@ -445,10 +474,10 @@ fn dedupe_coverage(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn parse_ts(s: &str) -> Option<chrono::DateTime<Utc>> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
+fn parse_ts(s: &str) -> Option<Timestamp> {
+    // `Timestamp` parses both `Z` and explicit offsets, so legacy rows written
+    // in either form compare identically.
+    s.parse::<Timestamp>().ok()
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -1151,7 +1180,7 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .context("begin claim_session transaction")?;
-        let now_ts = Utc::now();
+        let now_ts = Timestamp::now();
         let current: Option<(Option<String>, Option<String>)> = tx
             .query_row(
                 "SELECT owner_id, lease_expires_at FROM sessions WHERE id=?1",
@@ -1176,7 +1205,11 @@ impl Store {
                 lease.unwrap_or_else(|| "unknown".into())
             ));
         }
-        let new_lease = (now_ts + Duration::seconds(lease_secs)).to_rfc3339();
+        let new_lease = format_rfc3339(
+            now_ts
+                .checked_add(SignedDuration::from_secs(lease_secs))
+                .context("lease expiry overflow")?,
+        );
         // The same condition is repeated in SQL: a foreign owner can only lose
         // the lease when it is non-NULL, parseable and already expired.
         tx.execute(
@@ -1187,9 +1220,9 @@ impl Store {
                 session_id,
                 owner_id,
                 new_lease,
-                now_ts.to_rfc3339(),
+                format_rfc3339(now_ts),
                 i64::from(foreign_expired),
-                now_ts.to_rfc3339()
+                format_rfc3339(now_ts)
             ],
         )?;
         tx.commit()?;
@@ -1203,7 +1236,11 @@ impl Store {
             params![
                 session_id,
                 owner_id,
-                (Utc::now() + Duration::seconds(lease_secs)).to_rfc3339(),
+                format_rfc3339(
+                    Timestamp::now()
+                        .checked_add(SignedDuration::from_secs(lease_secs))
+                        .context("lease renewal overflow")?,
+                ),
                 now()
             ],
         )?;
@@ -1231,7 +1268,7 @@ impl Store {
         match s.lease_expires_at {
             Some(lease) => {
                 if let Some(exp) = parse_ts(&lease) {
-                    Ok(Utc::now() > exp)
+                    Ok(Timestamp::now() > exp)
                 } else {
                     Ok(true)
                 }
@@ -1244,7 +1281,7 @@ impl Store {
     /// Returns ids of sessions that were transitioned.
     pub fn mark_stale_running_interrupted(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let now_ts = Utc::now();
+        let now_ts = Timestamp::now();
         let mut stmt = conn
             .prepare("SELECT id, lease_expires_at, owner_id FROM sessions WHERE state='running'")?;
         let rows: Vec<(String, Option<String>, Option<String>)> = stmt
@@ -1396,7 +1433,11 @@ impl Store {
         ttl_secs: i64,
     ) -> Result<Approval> {
         let created_at = now();
-        let expires_at = (Utc::now() + Duration::seconds(ttl_secs)).to_rfc3339();
+        let expires_at = format_rfc3339(
+            Timestamp::now()
+                .checked_add(SignedDuration::from_secs(ttl_secs))
+                .context("approval TTL overflow")?,
+        );
         let a = Approval {
             id: Uuid::new_v4().to_string(),
             session_id: session_id.to_string(),
@@ -1461,7 +1502,7 @@ impl Store {
              FROM approvals WHERE session_id=?1 AND status='pending' ORDER BY rowid DESC",
         )?;
         let rows = stmt.query_map(params![session_id], Self::approval_from_row)?;
-        let at = Utc::now();
+        let at = Timestamp::now();
         for row in rows {
             let approval = row?;
             if ts_after(approval.expires_at.as_deref(), at) {
@@ -1478,7 +1519,7 @@ impl Store {
              FROM approvals WHERE session_id=?1 AND status='pending' ORDER BY rowid ASC",
         )?;
         let rows = stmt.query_map(params![session_id], Self::approval_from_row)?;
-        let at = Utc::now();
+        let at = Timestamp::now();
         let mut out = vec![];
         for row in rows {
             let approval = row?;
@@ -1505,7 +1546,7 @@ impl Store {
             })?
             .filter_map(|entry| {
                 entry.ok().and_then(|(id, expires)| {
-                    ts_expired(expires.as_deref(), Utc::now()).then_some(id)
+                    ts_expired(expires.as_deref(), Timestamp::now()).then_some(id)
                 })
             })
             .collect();
@@ -1545,7 +1586,7 @@ impl Store {
                 "approval already resolved or not found: {id}"
             ));
         };
-        if existing != "pending" || !ts_after(expires_at.as_deref(), Utc::now()) {
+        if existing != "pending" || !ts_after(expires_at.as_deref(), Timestamp::now()) {
             return Err(anyhow::anyhow!(
                 "approval already resolved or not found: {id}"
             ));
@@ -2732,7 +2773,7 @@ impl Store {
         let Some((steps, tools, network, start, window)) = row else {
             return Ok(BudgetUsage::default());
         };
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let calls_in_window = if now.saturating_sub(start) >= 60_000 {
             0
         } else {
@@ -2759,7 +2800,7 @@ impl Store {
     /// Increment tool/network counters atomically, including the rolling rate window.
     pub fn record_tool_call(&self, session_id: &str, network: bool) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let net = i64::from(network);
         conn.execute(
             "INSERT INTO session_budgets(session_id, tool_calls_used, network_calls_used, window_start_ms, calls_in_window)
@@ -2797,7 +2838,10 @@ impl Store {
             return Ok(false);
         }
         if let Some(lease) = lease {
-            if parse_ts(&lease).map(|e| e <= Utc::now()).unwrap_or(true) {
+            if parse_ts(&lease)
+                .map(|e| e <= Timestamp::now())
+                .unwrap_or(true)
+            {
                 return Ok(false);
             }
         }
@@ -2884,7 +2928,11 @@ impl Store {
             tool_call_id: approval.tool_call_id.clone(),
             expires_at: Some(match &approval.expires_at {
                 Some(expires_at) => expires_at.clone(),
-                None => (Utc::now() + Duration::seconds(900)).to_rfc3339(),
+                None => format_rfc3339(
+                    Timestamp::now()
+                        .checked_add(SignedDuration::from_secs(900))
+                        .context("parked approval TTL overflow")?,
+                ),
             }),
         };
         // When the approval already exists, its authoritative DB state decides
@@ -2896,7 +2944,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let at = Utc::now();
+        let at = Timestamp::now();
         match existing {
             Some((owner, status, expires_at)) => {
                 anyhow::ensure!(
@@ -3795,8 +3843,8 @@ impl Store {
     /// nonexistent tail. A malformed cutoff fails closed.
     ///
     /// Timestamps are compared as canonical UTC RFC3339 strings (the format
-    /// written by `add_event`); callers should pass `Utc::now().to_rfc3339()`
-    /// style values. Reads during the rehash are keyset-paginated
+    /// written by `add_event`); callers should pass `rfc3339_now()`-style
+    /// values. Reads during the rehash are keyset-paginated
     /// ([`EVENT_VERIFY_PAGE_SIZE`] rows per page).
     pub fn prune_events_before(&self, session_id: &str, cutoff_rfc3339: &str) -> Result<usize> {
         let cutoff = parse_ts(cutoff_rfc3339)
@@ -3833,7 +3881,7 @@ impl Store {
         }
         let deleted = tx.execute(
             "DELETE FROM events WHERE session_id=?1 AND created_at < ?2",
-            params![session_id, cutoff.to_rfc3339()],
+            params![session_id, format_rfc3339(cutoff)],
         )?;
         if deleted == 0 {
             tx.commit()?;
@@ -3938,7 +3986,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let deleted = conn.execute(
             "DELETE FROM trace_events WHERE engagement_id=?1 AND created_at < ?2",
-            params![session_id, cutoff.to_rfc3339()],
+            params![session_id, format_rfc3339(cutoff)],
         )?;
         Ok(deleted)
     }
@@ -4390,10 +4438,17 @@ impl Store {
             conn.prepare("SELECT kind, COUNT(*) FROM events WHERE session_id=?1 GROUP BY kind")?;
         let rows = stmt
             .query_map(params![session_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?
             .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
-        Ok(rows)
+        rows.into_iter()
+            .map(|(kind, count)| {
+                Ok((
+                    kind,
+                    usize::try_from(count).context("negative event count")?,
+                ))
+            })
+            .collect::<Result<_>>()
     }
 
     /// Read the durable eval trace for one engagement, oldest first.
@@ -4404,15 +4459,18 @@ impl Store {
              FROM trace_events WHERE engagement_id=?1 ORDER BY rowid ASC LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![engagement_id, limit], |row| {
-                Ok(TraceRecord {
-                    engagement_id: row.get(0)?,
-                    run_id: row.get(1)?,
-                    kind: row.get(2)?,
-                    payload_json: row.get(3)?,
-                    created_at: row.get(4)?,
-                })
-            })?
+            .query_map(
+                params![engagement_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| {
+                    Ok(TraceRecord {
+                        engagement_id: row.get(0)?,
+                        run_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        payload_json: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -5446,6 +5504,32 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfc3339_format_matches_legacy_chrono_auto_si() {
+        // Lexical SQL comparisons in the schema require the exact `+00:00`
+        // spelling and AutoSi fractional precision written by the old code.
+        assert_eq!(
+            format_rfc3339(Timestamp::from_second(1_123_456_789).unwrap()),
+            "2005-08-07T23:19:49+00:00"
+        );
+        for (nanos, expected) in [
+            (123_000_000, "2005-08-07T23:19:49.123+00:00"),
+            (123_456_000, "2005-08-07T23:19:49.123456+00:00"),
+            (123_456_789, "2005-08-07T23:19:49.123456789+00:00"),
+        ] {
+            assert_eq!(
+                format_rfc3339(Timestamp::new(1_123_456_789, nanos).unwrap()),
+                expected
+            );
+        }
+        // Legacy `Z` and `+00:00` rows must compare as the same instant.
+        assert_eq!(
+            parse_ts("2005-08-07T23:19:49Z"),
+            parse_ts("2005-08-07T23:19:49+00:00")
+        );
+        assert_eq!(parse_ts("not a timestamp"), None);
+    }
 
     #[test]
     fn safe_harbor_receipt_is_idempotent_hash_scoped_and_expires() {
@@ -8001,7 +8085,14 @@ impl Store {
         let affected = conn.execute(
             "INSERT OR IGNORE INTO investigation_checkpoints(engagement_id,revision,state_json,state_hash,agent_version,created_at) \
              VALUES(?1,?2,?3,?4,?5,?6)",
-            params![engagement_id, revision, state_json, state_hash, agent_version, now()],
+            params![
+                engagement_id,
+                i64::try_from(revision).context("checkpoint revision exceeds i64")?,
+                state_json,
+                state_hash,
+                agent_version,
+                now()
+            ],
         )?;
         // D26: a zero-row insert means this exact revision already exists (a
         // stale writer), which must be an error rather than a silent no-op.
@@ -8025,7 +8116,8 @@ impl Store {
             Some(row) => Ok(Some(InvestigationStateRow {
                 engagement_id: row.get(0)?,
                 state_json: row.get(1)?,
-                revision: row.get(2)?,
+                revision: u64::try_from(row.get::<_, i64>(2)?)
+                    .context("negative revision in investigation_checkpoints")?,
                 state_hash: row.get(3)?,
                 updated_at: row.get(4)?,
             })),
@@ -8042,7 +8134,10 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT agent_version FROM investigation_checkpoints WHERE engagement_id=?1 AND revision=?2",
         )?;
-        let mut rows = stmt.query(params![engagement_id, revision])?;
+        let mut rows = stmt.query(params![
+            engagement_id,
+            i64::try_from(revision).context("checkpoint revision exceeds i64")?
+        ])?;
         match rows.next()? {
             Some(row) => Ok(Some(row.get(0)?)),
             None => Ok(None),
@@ -8128,7 +8223,8 @@ impl Store {
             Some(row) => Ok(Some(InvestigationStateRow {
                 engagement_id: row.get(0)?,
                 state_json: row.get(1)?,
-                revision: row.get(2)?,
+                revision: u64::try_from(row.get::<_, i64>(2)?)
+                    .context("negative revision in investigation_checkpoints")?,
                 state_hash: row.get(3)?,
                 updated_at: row.get(4)?,
             })),
@@ -8150,9 +8246,11 @@ impl Store {
             .query_row(
                 "SELECT revision FROM investigation_state WHERE engagement_id=?1",
                 params![engagement_id],
-                |row| row.get(0),
+                |row| row.get::<_, i64>(0),
             )
-            .optional()?;
+            .optional()?
+            .map(|raw| u64::try_from(raw).context("negative revision in investigation_state"))
+            .transpose()?;
         if let Some(expected) = expected_revision {
             if current != Some(expected) {
                 return Err(anyhow!(
@@ -8168,7 +8266,13 @@ impl Store {
              ON CONFLICT(engagement_id) DO UPDATE SET \
              state_json=excluded.state_json, revision=excluded.revision, \
              state_hash=excluded.state_hash, updated_at=excluded.updated_at",
-            params![engagement_id, state_json, next, state_hash, now()],
+            params![
+                engagement_id,
+                state_json,
+                i64::try_from(next).context("state revision exceeds i64")?,
+                state_hash,
+                now()
+            ],
         )?;
         tx.commit()?;
         Ok(next)
@@ -8315,22 +8419,25 @@ impl Store {
             "SELECT id,engagement_id,run_id,step_id,call_id,kind,actor,payload_json,prev_hash,hash,created_at,hash_version \
              FROM investigation_events WHERE engagement_id=?1 ORDER BY rowid DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![engagement_id, limit], |row| {
-            Ok(InvestigationEvent {
-                id: row.get(0)?,
-                engagement_id: row.get(1)?,
-                run_id: row.get(2)?,
-                step_id: row.get(3)?,
-                call_id: row.get(4)?,
-                kind: row.get(5)?,
-                actor: row.get(6)?,
-                payload_json: row.get(7)?,
-                prev_hash: row.get(8)?,
-                hash: row.get(9)?,
-                created_at: row.get(10)?,
-                hash_version: row.get::<_, Option<i64>>(11)?.unwrap_or(1),
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![engagement_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |row| {
+                Ok(InvestigationEvent {
+                    id: row.get(0)?,
+                    engagement_id: row.get(1)?,
+                    run_id: row.get(2)?,
+                    step_id: row.get(3)?,
+                    call_id: row.get(4)?,
+                    kind: row.get(5)?,
+                    actor: row.get(6)?,
+                    payload_json: row.get(7)?,
+                    prev_hash: row.get(8)?,
+                    hash: row.get(9)?,
+                    created_at: row.get(10)?,
+                    hash_version: row.get::<_, Option<i64>>(11)?.unwrap_or(1),
+                })
+            },
+        )?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }

@@ -15,7 +15,7 @@ async-trait.workspace = true
 url.workspace = true
 regex.workspace = true
 sha2.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 bugfound-llm = { path = "../bugfound-llm" }
 bugfound-kernel-traits = { path = "../bugfound-kernel-traits" }
 bugfound-tools = { path = "../bugfound-tools" }

@@ -238,6 +238,102 @@ async fn completes_with_tool_call_and_final_answer() {
 }
 
 #[tokio::test]
+async fn unknown_tool_returns_structured_error_and_event() {
+    // A registered canary proves that nothing was executed: if any tool ran,
+    // this flag flips and the canary's output marker would appear in history.
+    struct NeverCalled {
+        called: Arc<AtomicBool>,
+    }
+    #[async_trait]
+    impl Tool for NeverCalled {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "canary_tool".into(),
+                description: "Canary that must never run".into(),
+                input_schema: json!({"type":"object"}),
+                risk: "safe".into(),
+            }
+        }
+        async fn run(&self, _args: Value) -> Result<ToolResult> {
+            self.called.store(true, Ordering::SeqCst);
+            Ok(ToolResult {
+                ok: true,
+                output: "CANARY_EXECUTED".into(),
+                structured: None,
+            })
+        }
+    }
+
+    let store = Store::open(":memory:").unwrap();
+    let called = Arc::new(AtomicBool::new(false));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(NeverCalled {
+        called: called.clone(),
+    }));
+
+    let llm = Arc::new(MockLlm::new(
+        "mock-model",
+        vec![
+            ChatResponse {
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "u1".into(),
+                    name: "definitely_not_registered".into(),
+                    arguments: json!({"secret": "do-not-leak"}),
+                }],
+                model: "mock-model".into(),
+            },
+            ChatResponse {
+                content: Some("recovered after unknown tool".into()),
+                tool_calls: vec![],
+                model: "mock-model".into(),
+            },
+        ],
+    ));
+    let runner = Runner::new(
+        store.clone(),
+        llm,
+        tools,
+        build_policy(Mode::FullAuto),
+        AgentConfig {
+            mode: Mode::FullAuto,
+            max_steps: 5,
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(
+        runner.run_goal("try an unknown tool").await.unwrap(),
+        "recovered after unknown tool"
+    );
+    // No tool execution occurred.
+    assert!(!called.load(Ordering::SeqCst));
+
+    let session = store.list_sessions(10).unwrap().remove(0);
+    let msgs = store.list_messages(&session.id).unwrap();
+    assert!(!msgs.iter().any(|m| m.content.contains("CANARY_EXECUTED")));
+    let tool_msg = msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.content.contains("unknown_tool"))
+        .expect("tool message must report unknown_tool");
+    assert!(tool_msg.content.contains("ok=false"));
+    assert!(tool_msg.content.contains("tool=definitely_not_registered"));
+    assert!(tool_msg.content.contains("available=["));
+    assert!(tool_msg.content.contains("canary_tool"));
+    // Untrusted arguments must never leak into the error text.
+    assert!(!tool_msg.content.contains("do-not-leak"));
+
+    let events = store.list_events(&session.id, 100).unwrap();
+    let event = events
+        .iter()
+        .find(|e| e.kind == "tool.unknown")
+        .expect("tool.unknown audit event must exist");
+    assert!(event.message.contains("unknown_tool"));
+    assert!(event.message.contains("canary_tool"));
+    assert!(!event.message.contains("do-not-leak"));
+}
+
+#[tokio::test]
 async fn ask_mode_pauses_for_approval_and_resumes_on_approve() {
     let store = Store::open(":memory:").unwrap();
     let llm = Arc::new(MockLlm::new(

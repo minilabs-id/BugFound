@@ -23,8 +23,8 @@ jobs:
           - platform: ubuntu-latest
     runs-on: ${{ matrix.platform }}
     env:
-      # tauri.conf.json's beforeBuildCommand already builds the frontend;
-      # build.rs should not start a second pnpm build when dist exists.
+      # The frontend is built explicitly below; build.rs then only needs to
+      # embed the existing dist. Keep the skip flag to avoid a duplicate build.
       BUGFOUND_SKIP_FRONTEND_BUILD: "1"
       CHECKSUM_FILE: checksums-${{ matrix.platform }}.txt
 
@@ -52,6 +52,10 @@ jobs:
       - name: Install frontend dependencies
         working-directory: frontend
         run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        working-directory: frontend
+        run: pnpm build
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'

@@ -3479,7 +3479,6 @@ impl Tool for ExternalCommandTool {
             .stderr(Stdio::piped());
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
         let mut child = command.spawn().context("spawn external command")?;
@@ -4984,6 +4983,7 @@ fn resolve_program_in(program: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
         return is_executable_file(&canonical).then_some(canonical);
     }
 
+    #[allow(unused_mut)] // only extended on Windows via PATHEXT
     let mut extensions: Vec<String> = vec![String::new()];
     #[cfg(windows)]
     {

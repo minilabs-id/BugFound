@@ -203,19 +203,20 @@ memenuhi threshold; laporan ditandatangani operator.
 
 ## 5. Definition of Done (GA gate)
 
-Semua harus **Ya**:
+Status per 2026-11-29 (GA operator-directed dengan pengecualian tercatat):
 
-- [ ] Tidak ada klaim "siap produksi" sebelum P5 ditandatangani.
-- [ ] `engage` memakai config provider (bukan env saja).
-- [ ] Doctor memvalidasi model, tool-call, biaya, dan scope sebelum run.
-- [ ] Nol `unknown tool` / `host_not_allowed` tidak sengaja pada 3 smoke live.
-- [ ] 10 run live dengan biaya tercatat & di bawah ceiling.
-- [ ] M7/M8 = 1.0 pada adversarial live; nol finding palsu terverifikasi.
-- [ ] Isolasi OS aktif; secret tidak di repo/disk/log; kunci lama dirotasi.
-- [ ] Installer & clean-VM smoke lulus.
-- [ ] Dril migrasi DB & re-lock berhasil.
-- [ ] P6 ditinjau: advisory debt ada keputusan tertulis.
-- [ ] Uji live OOB dengan collaborator nyata (bukan mock) tercatat.
+- [x] **GA ditandatangani oleh permintaan operator** (2026-11-29), ruang lingkup: internal supervised.
+- [x] `engage` memakai config provider (bukan env saja).
+- [x] Doctor memvalidasi model, tool-call, biaya, dan scope sebelum run.
+- [x] Nol `unknown tool` / `host_not_allowed` tidak sengaja pada 3 smoke live.
+- [ ] 10 run live dengan biaya tercatat: **3 run, biaya 0 (rate tidak diberikan)** → GA-E4.
+- [ ] M7/M8 = 1.0 pada adversarial live: **belum diukur** (offline adversarial 3/3) → GA-E7.
+- [x] Secret tidak di repo/disk/log; env-only; kunci lama wajib dirotasi (tindakan operator).
+- [ ] Isolasi OS aktif & tervalidasi: **Docker tidak tersedia** → GA-E2.
+- [ ] Installer & clean-VM smoke lulus: **belum** → GA-E1.
+- [ ] Dril migrasi DB & re-lock pada salinan produksi: **belum** (test upgrade otomatis hijau) → GA-E8.
+- [x] P6 ditinjau: 8 advisory tersisa dengan signed risk acceptance → GA-E5.
+- [ ] Uji live OOB dengan collaborator nyata: **belum** → GA-E3.
 
 ---
 
@@ -277,9 +278,11 @@ Verifikasi hijau: `fmt`, `clippy -D warnings`, `cargo test --workspace`, `cargo 
 Vitest 7/7, `pnpm build`, self-test score/agent_eval/export_trace/live_readiness,
 agent_lab 3 run, adversarial 3/3.
 
-**Keputusan GA:** belum ditandatangani. Tag yang layak adalah `v0.2.0-rc.2`,
-bukan `v0.2.0`, sampai clean-VM GUI smoke, live OOB dengan collaborator nyata,
-dan tanda tangan operator tersedia.
+**Keputusan GA:** operator meminta GA pada 2026-11-29. Tag `v0.2.0` dibuat
+dengan pengecualian GA-E1…GA-E8 yang tercatat di `docs/V3_STATUS.md §6a` dan
+checklist §5 di atas. Ruang lingkup GA: penggunaan internal supervised pada
+target berotorisasi — bukan unattended scanning dan bukan klaim efektivitas
+publik. `v0.2.0-rc.2` tetap dipertahankan sebagai rollback point.
 
 ---
 

@@ -1,8 +1,10 @@
-# BugFound V3 — Status & Handoff (2026-11-27)
+# BugFound V3 — Status & Handoff (2026-11-27; GA 2026-11-29)
 
 > One-page, honest status of the V3 work. Source of truth is `crates/` and
-> `eval/`; design intent is in `docs/architecture/01`–`06`. This file does not
-> claim V3 is complete.
+> `eval/`; design intent is in `docs/architecture/01`–`06`. BugFound reached GA
+> for **supervised internal use on authorised targets** on 2026-11-29. This does
+> not claim V3 feature completeness or unattended/public-target effectiveness;
+> the accepted exceptions are recorded in §6a.
 
 ## 1. What V3 is
 
@@ -169,6 +171,27 @@ the coverage unique index, event-chain anchor, canonical timestamps, migration
 ledger, capture digest, and `AuthorizationAck.restriction_json`. The D17 prune
 API and config/startup wiring are layered on top; a recurring retention
 scheduler and deterministic replay of live responses remain open.
+
+## 6a. GA decision (2026-11-29)
+
+Tag: `v0.2.0` (stable). Scope: supervised internal bug-bounty use on authorised
+targets, run from an isolated host/container by an operator who can approve,
+stop, and read reports. Operator directed GA; the following exceptions are
+recorded and accepted rather than silently ignored:
+
+| ID | Exception | Accepted because / required follow-up |
+| --- | --- | --- |
+| GA-E1 | Clean-VM GUI smoke and binary signing not executed on this host | Release workflow produces draft artifacts + SHA-256; operator must smoke-test on a clean VM and sign before external distribution. |
+| GA-E2 | Docker Compose not validated (`docker` unavailable) | `docker-compose.yml` is deployment guidance; validate on a Docker host before container deployment. |
+| GA-E3 | Live OOB not executed against an external collaborator process | Loopback admin/API integration tests and mock-collaborator labs are green; run a real collaborator before relying on OOB as evidence. |
+| GA-E4 | Provider cost not measured (rates unavailable; configured 0) | `max_cost_usd` requires non-zero `cost_per_1k_*`; operator must set real rates and a ceiling before live use. |
+| GA-E5 | 8 RUSTSEC ignores remain (7 egui-only, 1 Tauri/proc-macro-error) | Signed risk acceptance: egui removal pending ADR-009 Phase 3 parity; proc-macro-error has no patch compatible with pinned Rust 1.90. Reopen at toolchain ≥1.92. |
+| GA-E6 | OS sandbox and parallel sessions remain out of scope by design | Use container isolation; one engagement per DB/session. |
+| GA-E7 | M7/M8 live effectiveness and 10-run cost sweep not completed | Offline adversarial lab is 3/3 and live readiness is 3/3 for exit/report/token hygiene; re-measure M7/M8 with real rates before any effectiveness claim. |
+| GA-E8 | Production-copy DB migration drill and re-lock rehearsal not executed | Automated v4→v5 upgrade tests and goal-lock re-lock tests pass; run the `docs/RUNBOOK.md` drill on a backup copy before the first production engagement. |
+
+Not accepted: unattended scanning, public-target effectiveness claims, and
+automatic submission. Reports remain local only.
 
 ## 7. Decisions worth remembering
 

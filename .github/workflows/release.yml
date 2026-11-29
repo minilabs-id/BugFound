@@ -125,6 +125,40 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$GITHUB_REF_NAME" "$CHECKSUM_FILE" --clobber
 
+      - name: Attach bundles to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: |
+          python - <<'PY' > bundle_paths.txt
+          import json, os, pathlib
+
+          raw = os.environ.get("ARTIFACT_PATHS") or ""
+          try:
+              paths = json.loads(raw)
+              if not isinstance(paths, list):
+                  paths = [paths]
+          except ValueError:
+              paths = [line for line in raw.splitlines() if line.strip()]
+
+          files = []
+          for item in paths:
+              p = pathlib.Path(item)
+              if p.is_file():
+                  files.append(p)
+              elif p.is_dir():
+                  files.extend(sorted(x for x in p.rglob("*") if x.is_file()))
+          for f in files:
+              if f.name != os.environ.get("CHECKSUM_FILE"):
+                  print(f)
+          PY
+          while IFS= read -r bundle; do
+            [ -z "$bundle" ] && continue
+            gh release upload "$GITHUB_REF_NAME" "$bundle" --clobber
+          done < bundle_paths.txt
+          test -s bundle_paths.txt
+
       - name: Upload checksums as workflow artifact
         uses: actions/upload-artifact@v4
         with:

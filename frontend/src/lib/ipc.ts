@@ -35,6 +35,10 @@ export function sessionsList(): Promise<AppSnapshot["sessions"]> {
   return call<AppSnapshot["sessions"]>("sessions_list");
 }
 
+export function sessionCreate(): Promise<string> {
+  return call<string>("session_create");
+}
+
 export function sessionDelete(sessionId: string): Promise<void> {
   return call<void>("session_delete", { session: sessionId });
 }

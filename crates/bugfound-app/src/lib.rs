@@ -156,6 +156,17 @@ fn pending_approvals(state: tauri::State<'_, AppState>) -> AppResult<Vec<Approva
     bugfound_desktop_core::commands::pending_approvals(&state)
 }
 
+/// Create an empty durable session immediately. The old flow only cleared UI
+/// state, so a session existed only after the first message was sent.
+#[tauri::command]
+fn session_create(state: tauri::State<'_, AppState>) -> AppResult<String> {
+    let session = state
+        .store
+        .create_session("Sesi baru")
+        .map_err(|error| AppError::Storage(error.to_string()))?;
+    Ok(session.id)
+}
+
 /// Delete a session (and all of its rows) from the local history. An active
 /// turn is stopped first so no worker later writes back into a removed session.
 #[tauri::command]
@@ -278,7 +289,8 @@ pub fn run() {
             engagement_start,
             settings_save,
             models_list,
-            session_delete
+            session_delete,
+            session_create
         ])
         .run(tauri::generate_context!())
         .expect("error while running BugFound");

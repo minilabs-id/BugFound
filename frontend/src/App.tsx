@@ -12,6 +12,7 @@ import {
   runtimeStatus,
   runtimeStop,
   sessionDelete,
+  sessionCreate,
   sessionHistory,
   runtimeSteer,
   settingsSave,
@@ -83,6 +84,7 @@ export default function App() {
   const [modelsState, setModelsState] = useState<"idle" | "loading" | "error">("idle");
   const [messages, setMessages] = useState<{ role: string; text: string }[]>([]);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+  const [creatingSession, setCreatingSession] = useState(false);
   const timelineRef = useRef<HTMLDivElement>(null);
 
   const { status: runStatus, events } = runtime;
@@ -199,11 +201,25 @@ export default function App() {
     });
   };
 
-  const newSession = () => {
-    setPendingNew(true);
-    setSelectedSession(null);
+  /** Create and persist the session immediately, not on the first message. */
+  const newSession = async () => {
+    if (creatingSession) return;
+    setCreatingSession(true);
     setInput("");
     setRuntime({ status: { activeSession: null, busy: false }, events: [] });
+    try {
+      const id = await sessionCreate();
+      await initialize();
+      setSelectedSession(id);
+      setPendingNew(false);
+      setMessages([]);
+    } catch (error: unknown) {
+      reportError(error);
+      setPendingNew(true);
+      setSelectedSession(null);
+    } finally {
+      setCreatingSession(false);
+    }
   };
 
   /** One primary control: send when idle, stop the active turn when busy. */
@@ -262,7 +278,11 @@ export default function App() {
     setPendingDelete(null);
     try {
       await sessionDelete(id);
-      if (activeSession === id) newSession();
+      if (activeSession === id) {
+        setSelectedSession(null);
+        setPendingNew(true);
+        setMessages([]);
+      }
       await initialize();
     } catch (error: unknown) {
       reportError(error);
@@ -326,7 +346,7 @@ export default function App() {
           <span className="brand-name">BugFound</span>
         </div>
 
-        <button className="new-session" type="button" onClick={newSession}>
+        <button className="new-session" type="button" onClick={() => void newSession()} disabled={creatingSession}>
           <Icon name="plus" size={16} />
           <span>Sesi baru</span>
         </button>

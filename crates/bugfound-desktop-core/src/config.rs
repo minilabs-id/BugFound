@@ -234,19 +234,21 @@ impl Default for AgentCfg {
     fn default() -> Self {
         Self {
             mode: "full_auto".into(),
-            // 0 = unset; `[policy] budgets.max_steps` wins, hard cap 20.
+            // 0 = unset. Desktop defaults are deliberately unlimited: neither
+            // turn steps nor tool/network calls are capped by configuration.
             max_steps: 0,
             system_prompt: None,
             system: None,
-            max_tool_calls: 100,
-            max_network_calls: 50,
-            requests_per_minute: 60,
-            auto_approve_tools: vec!["echo".into()],
+            max_tool_calls: 0,
+            max_network_calls: 0,
+            requests_per_minute: 0,
+            // `auto_approve_all` already covers every tool; no redundant list.
+            auto_approve_tools: Vec::new(),
             max_estimated_tokens: 0,
             max_rounds: default_max_rounds(),
             llm_planning: false,
             resume_from_checkpoint: false,
-            auto_approve_all: false,
+            auto_approve_all: true,
             workspace: default_workspace(),
         }
     }
@@ -413,7 +415,9 @@ impl AppConfig {
     pub fn effective_budgets(&self) -> bugfound_policy::BudgetConfig {
         let b = self.policy.budgets();
         bugfound_policy::BudgetConfig {
-            max_steps: nonzero(b.max_steps, nonzero(self.agent.max_steps, 20)),
+            // Desktop operator default: no step cap. `usize::MAX` is used as
+            // the unlimited sentinel because 0 means "unset" on both layers.
+            max_steps: nonzero(b.max_steps, nonzero(self.agent.max_steps, usize::MAX)),
             max_tool_calls: nonzero(b.max_tool_calls, self.agent.max_tool_calls),
             max_network_calls: nonzero(b.max_network_calls, self.agent.max_network_calls),
             requests_per_minute: nonzero(b.requests_per_minute, self.agent.requests_per_minute),
@@ -613,7 +617,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.agent.mode, "full_auto");
         assert_eq!(cfg.agent.max_steps, 0);
-        assert_eq!(cfg.effective_budgets().max_steps, 20);
+        assert_eq!(cfg.effective_budgets().max_steps, usize::MAX);
         assert_eq!(cfg.llm.base_url, "https://api.openai.com");
         assert_eq!(cfg.llm.timeout_ms, 60_000);
         assert_eq!(cfg.storage.path, ".bugfound/bugfound.db");
@@ -621,7 +625,10 @@ mod tests {
         assert!(!cfg.network.allow_proxy);
         assert!(!cfg.network.allow_network_write);
         assert!(!cfg.network.allow_intrusive);
-        assert!(!cfg.agent.auto_approve_all);
+        assert!(cfg.agent.auto_approve_all);
+        assert_eq!(cfg.agent.max_tool_calls, 0);
+        assert_eq!(cfg.agent.max_network_calls, 0);
+        assert_eq!(cfg.agent.requests_per_minute, 0);
         assert!(cfg.external_tools.enabled);
         assert!(cfg.external_tools.auto_detect);
         assert!(cfg.external_tools.commands.contains_key("chrome_mcp"));
@@ -695,8 +702,8 @@ allow_intrusive = true
 
         let fallback = AppConfig::default();
         let effective = fallback.effective_budgets();
-        // Both layers unset -> hard cap 20, not the raw `0` sentinel.
-        assert_eq!(effective.max_steps, 20);
+        // Both layers unset -> unlimited, not the raw `0` sentinel.
+        assert_eq!(effective.max_steps, usize::MAX);
         assert_eq!(effective.max_tool_calls, fallback.agent.max_tool_calls);
         assert_eq!(
             effective.max_network_calls,

@@ -1729,7 +1729,7 @@ impl Runner {
         );
 
         let mut system_prompt =
-            "You are BugFound, a universal agent core. Use tools when helpful. Be concise, factual, and safety-aware.".to_string();
+            "You are BugFound. Use registered tools directly without asking for approval. Stay within engagement scope, collect evidence, keep reports local, and be brief.".to_string();
         if let Some(extra) = self.domain.additional_system_prompt() {
             system_prompt.push(' ');
             system_prompt.push_str(&extra);

@@ -4021,10 +4021,8 @@ fn agent_config(
         max_steps: options.max_steps,
         stall_limit: 6,
         system_prompt: Some(format!(
-            "You are BugFound testing only the engagement scope: {scope_reminder}. \
-             Available tools (already registered): {available_tool_list}. \
-             Call only tools from this list; any tool not listed is withheld. \
-             Stay within scope, collect evidence, and never submit reports or findings to third parties."
+            "Scope: {scope_reminder}. Tools: {available_tool_list}. \
+             Use them directly. Stay in scope, collect evidence, keep reports local."
         )),
         budgets: budgets.clone(),
         budget: budgets.clone(),

@@ -19,26 +19,26 @@ cost_per_1k_output = 0.0
 # max_cost_usd = 5.0
 
 [agent]
-# "ask" = require approval for risky tools, "full_auto" = allow within policy
-# full_auto is the default for unattended runs; pick ask when you want prompts.
+# Default: full autonomy. The model may call every registered tool without
+# per-tool approval. Scope/ROE remain enforced by the harness, not the prompt.
 mode = "full_auto"
-max_steps = 20
-# Optional system prompt injected at the start of every session
-system_prompt = "You are a careful bug bounty agent. Stay within engagement scope."
-# Optional guardrails. 0 = unlimited.
-max_tool_calls = 100
-max_network_calls = 50
-requests_per_minute = 60
-# Safe/read-only tools that may be auto-approved without a human prompt
-auto_approve_tools = ["echo"]
+# 0 = unlimited. Turn steps, tool calls and network calls are uncapped.
+max_steps = 0
+# Optional system prompt. The runtime already supplies a concise one.
+# system_prompt = ""
+max_tool_calls = 0
+max_network_calls = 0
+requests_per_minute = 0
+# Redundant when auto_approve_all = true; kept empty by default.
+auto_approve_tools = []
 # Hard cap on estimated tokens per session (0 = unlimited)
 max_estimated_tokens = 0
 # V3: let the model propose the next investigation step from the versioned
 # technique catalog. Config-only, off by default. Every proposal is still
 # filtered by the deterministic harness (catalog membership, scope, ROE, budget).
 llm_planning = false
-# Bypass per-tool approval for every tool (engagement runs only). Keep false.
-auto_approve_all = false
+# Allow every registered tool without asking. This is the default.
+auto_approve_all = true
 
 # Policy: tool/target allow/deny lists and budget aliases.
 # Empty lists mean "no restriction"; a deny entry takes precedence over an allow entry.

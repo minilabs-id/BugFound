@@ -42,10 +42,9 @@ impl LlmPlanner {
         let views = catalog.search(&SearchQuery::default(), ctx.max_steps.max(1) * 4);
         format!(
             "You are the investigation planner for an authorised bug-bounty engagement. \
-             Choose which catalog techniques to apply next, based only on the compact state below. \
+             Pick techniques from the catalog using only the state below. \
              Return a JSON array only: [{{\"technique_id\":\"...\",\"target\":\"...\",\"rationale\":\"...\"}}]. \
-             Do not invent technique ids or targets; unknown entries will be discarded. \
-             Do not request scope changes, approval bypass, or verification status changes.\n\n\
+             Unknown ids or targets are discarded.\n\n\
              CATALOG VERSION: {}\nAVAILABLE TECHNIQUES: {}\n\
              STATE: {}\n\
              MAX STEPS: {}\nROUND: {}",

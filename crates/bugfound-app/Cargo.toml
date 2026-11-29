@@ -25,3 +25,4 @@ tauri = { version = "2", features = ["custom-protocol"] }
 serde.workspace = true
 serde_json.workspace = true
 bugfound-desktop-core = { path = "../bugfound-desktop-core" }
+bugfound-llm = { path = "../bugfound-llm" }

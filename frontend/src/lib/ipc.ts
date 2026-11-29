@@ -67,6 +67,11 @@ export function pendingApprovals(): Promise<ApprovalSummary[]> {
   return call<ApprovalSummary[]>("pending_approvals");
 }
 
+/** Models advertised by the configured provider, for the Settings picker. */
+export function modelsList(): Promise<string[]> {
+  return call<string[]>("models_list");
+}
+
 /** Save LLM endpoint/key from Settings. The key is never echoed back. */
 export function settingsSave(
   baseUrl: string,

@@ -726,6 +726,7 @@ name = "bugfound-app"
 version = "0.2.0"
 dependencies = [
  "bugfound-desktop-core",
+ "bugfound-llm",
  "serde",
  "serde_json",
  "tauri",

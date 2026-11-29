@@ -4,12 +4,14 @@ import { Icon, type IconName } from "./components/Icon";
 import {
   engagementStart,
   findingsList,
+  modelsList,
   pendingApprovals,
   runtimeChat,
   runtimeChatSend,
   runtimeDecide,
   runtimeStatus,
   runtimeStop,
+  sessionHistory,
   runtimeSteer,
   settingsSave,
 } from "./lib/ipc";
@@ -66,6 +68,8 @@ export default function App() {
   const [findings, setFindings] = useState<FindingSummary[]>([]);
   const [input, setInput] = useState("");
   const [selectedSession, setSelectedSession] = useState<string | null>(null);
+  /** True until the next message creates a brand-new session. */
+  const [pendingNew, setPendingNew] = useState(false);
   const [runtime, setRuntime] = useState<RuntimeUiState>({
     status: { activeSession: null, busy: false },
     events: [],
@@ -76,9 +80,14 @@ export default function App() {
   const [showKey, setShowKey] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [saveError, setSaveError] = useState("");
+  const [models, setModels] = useState<string[]>([]);
+  const [modelsState, setModelsState] = useState<"idle" | "loading" | "error">("idle");
+  const [messages, setMessages] = useState<{ role: string; text: string }[]>([]);
 
   const { status: runStatus, events } = runtime;
-  const activeSession = selectedSession ?? runStatus.activeSession ?? firstSession;
+  const activeSession = pendingNew
+    ? null
+    : (selectedSession ?? runStatus.activeSession ?? firstSession);
   const activeTitle = snapshot?.sessions.find((session) => session.id === activeSession)?.title;
   const latestError = events
     .slice()
@@ -89,6 +98,14 @@ export default function App() {
     );
 
   const handleEvent = useCallback((event: RuntimeEvent) => {
+    if (event.kind === "started") {
+      setSelectedSession(event.sessionId);
+      setPendingNew(false);
+      setMessages([]);
+    }
+    if (event.kind === "finished" && event.text.trim()) {
+      setMessages((current) => [...current, { role: "assistant", text: event.text }]);
+    }
     setRuntime((current) => applyRuntimeEvent(current, event));
   }, []);
 
@@ -157,6 +174,7 @@ export default function App() {
   };
 
   const newSession = () => {
+    setPendingNew(true);
     setSelectedSession(null);
     setInput("");
     setRuntime({ status: { activeSession: null, busy: false }, events: [] });
@@ -173,6 +191,7 @@ export default function App() {
     }
     const text = input.trim();
     if (!text) return;
+    setMessages((current) => [...current, { role: "user", text }]);
     setInput("");
     // Optimistic busy: runtime commands are queued, so the Started event may
     // arrive a tick later and the composer must not accept a second command.
@@ -180,6 +199,7 @@ export default function App() {
       ...current,
       status: { ...current.status, busy: true },
     }));
+    setPendingNew(false);
     const request = activeSession
       ? runtimeChatSend(activeSession, text, workspace, handleEvent)
       : runtimeChat(text, handleEvent);
@@ -194,6 +214,7 @@ export default function App() {
       ...current,
       status: { ...current.status, busy: true },
     }));
+    setPendingNew(false);
     engagementStart(url, workspace, handleEvent).catch((error: unknown) => reportError(error));
   };
 
@@ -217,7 +238,19 @@ export default function App() {
     );
   };
 
+  const loadModels = useCallback(async () => {
+    setModelsState("loading");
+    try {
+      setModels(await modelsList());
+      setModelsState("idle");
+    } catch {
+      setModels([]);
+      setModelsState("error");
+    }
+  }, []);
+
   const openSettings = () => {
+    void loadModels();
     setDraft({
       baseUrl: snapshot?.settings.baseUrl ?? "https://api.openai.com",
       // Only an env reference is safe to show. A literal key stays write-only.
@@ -236,6 +269,7 @@ export default function App() {
     try {
       await settingsSave(draft.baseUrl, draft.apiKey, draft.model || null);
       await initialize();
+      void loadModels();
       setSaveState("saved");
     } catch (err) {
       setSaveState("error");
@@ -270,7 +304,13 @@ export default function App() {
                       type="button"
                       className={`session-item${selected ? " is-selected" : ""}`}
                       aria-current={selected ? "true" : undefined}
-                      onClick={() => setSelectedSession(session.id)}
+                      onClick={() => {
+                        setPendingNew(false);
+                        setSelectedSession(session.id);
+                        sessionHistory(session.id)
+                          .then((items) => setMessages(items.map((item) => ({ role: item.role, text: item.text }))))
+                          .catch(() => setMessages([]));
+                      }}
                       title={session.title}
                     >
                       <span className={`state-dot state-${session.state}`} aria-hidden="true" />
@@ -330,6 +370,17 @@ export default function App() {
               <Icon name="alert" size={32} />
               <h1>Koneksi ke core gagal</h1>
               <p>{error}</p>
+            </div>
+          ) : messages.length > 0 ? (
+            <div className="message-list">
+              {messages.map((message, index) => (
+                <div key={index} className={`message message-${message.role}`}>
+                  <span className="message-icon">
+                    <Icon name={message.role === "user" ? "sessions" : "brand"} size={14} />
+                  </span>
+                  <div className="message-text">{message.text}</div>
+                </div>
+              ))}
             </div>
           ) : (
             <div className="empty-state">
@@ -515,16 +566,36 @@ export default function App() {
                 <span className="field-hint">Pakai env:NAMA_VAR agar kunci tidak tersimpan apa adanya.</span>
               </label>
 
-              <label className="field">
-                <span className="field-label"><Icon name="model" size={14} /> Model default</span>
-                <input
-                  value={draft.model}
-                  onChange={(event) => setDraft({ ...draft, model: event.target.value })}
-                  placeholder="Otomatis"
-                  spellCheck={false}
-                  autoComplete="off"
-                />
-              </label>
+              <div className="field">
+                <span className="field-label"><Icon name="model" size={14} /> Model</span>
+                <span className="field-input-wrap">
+                  <select
+                    value={draft.model}
+                    onChange={(event) => setDraft({ ...draft, model: event.target.value })}
+                  >
+                    <option value="">Otomatis (discovery)</option>
+                    {models.map((id) => (
+                      <option key={id} value={id}>{id}</option>
+                    ))}
+                    {draft.model && !models.includes(draft.model) && (
+                      <option value={draft.model}>{draft.model} (tersimpan)</option>
+                    )}
+                  </select>
+                  <button
+                    type="button"
+                    className="icon-button ghost"
+                    title="Muat ulang daftar model"
+                    aria-label="Muat ulang daftar model"
+                    onClick={() => void loadModels()}
+                    disabled={modelsState === "loading"}
+                  >
+                    <Icon name="core" size={15} />
+                  </button>
+                </span>
+                {modelsState === "error" && (
+                  <span className="field-hint err">Gagal memuat model. Cek Base URL dan API key.</span>
+                )}
+              </div>
 
               <div className="field">
                 <span className="field-label"><Icon name="monitor" size={14} /> Tema</span>

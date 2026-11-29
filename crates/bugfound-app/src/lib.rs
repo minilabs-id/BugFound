@@ -156,6 +156,32 @@ fn pending_approvals(state: tauri::State<'_, AppState>) -> AppResult<Vec<Approva
     bugfound_desktop_core::commands::pending_approvals(&state)
 }
 
+/// Fetch the provider's model list so the operator can pick one instead of
+/// relying on discovery (the first advertised model may be unusable).
+#[tauri::command]
+async fn models_list(state: tauri::State<'_, AppState>) -> AppResult<Vec<String>> {
+    let config = state
+        .config
+        .lock()
+        .map_err(|error| AppError::Config(error.to_string()))?
+        .clone();
+    let api_key = bugfound_desktop_core::config::resolve_api_key(&config.llm.api_key)
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    let llm_config = bugfound_llm::LlmConfig {
+        base_url: config.llm.base_url.clone(),
+        api_key,
+        default_model: config.llm.default_model.clone(),
+        fallback_models: config.llm.fallback_models.clone(),
+        timeout_ms: config.llm.timeout_ms,
+    };
+    let client = bugfound_llm::LlmClient::new(llm_config)
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    client
+        .discover_models()
+        .await
+        .map_err(|error| AppError::Config(error.to_string()))
+}
+
 /// Persist operator LLM settings from the Settings dialog. Only the config
 /// fields the UI exposes are changed; every other key is preserved by
 /// `AppConfig::save`'s merge. The literal key stays on disk in the user config
@@ -239,7 +265,8 @@ pub fn run() {
             runtime_decide,
             pending_approvals,
             engagement_start,
-            settings_save
+            settings_save,
+            models_list
         ])
         .run(tauri::generate_context!())
         .expect("error while running BugFound");

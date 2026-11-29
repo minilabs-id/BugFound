@@ -11,6 +11,7 @@ import {
   runtimeDecide,
   runtimeStatus,
   runtimeStop,
+  sessionDelete,
   sessionHistory,
   runtimeSteer,
   settingsSave,
@@ -81,6 +82,7 @@ export default function App() {
   const [models, setModels] = useState<string[]>([]);
   const [modelsState, setModelsState] = useState<"idle" | "loading" | "error">("idle");
   const [messages, setMessages] = useState<{ role: string; text: string }[]>([]);
+  const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
 
   const { status: runStatus, events } = runtime;
@@ -251,6 +253,22 @@ export default function App() {
     setInput("");
   };
 
+  /** Two-step delete: first click arms, second click removes. */
+  const deleteSession = async (id: string) => {
+    if (pendingDelete !== id) {
+      setPendingDelete(id);
+      return;
+    }
+    setPendingDelete(null);
+    try {
+      await sessionDelete(id);
+      if (activeSession === id) newSession();
+      await initialize();
+    } catch (error: unknown) {
+      reportError(error);
+    }
+  };
+
   const decide = (approval: ApprovalSummary, decision: "approve" | "deny") => {
     setRuntime((current) => ({
       ...current,
@@ -322,7 +340,7 @@ export default function App() {
               {snapshot.sessions.map((session) => {
                 const selected = session.id === activeSession;
                 return (
-                  <li key={session.id}>
+                  <li className="session-row" key={session.id}>
                     <button
                       type="button"
                       className={`session-item${selected ? " is-selected" : ""}`}
@@ -335,6 +353,15 @@ export default function App() {
                     >
                       <span className={`state-dot state-${session.state}`} aria-hidden="true" />
                       <span className="session-title">{session.title}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`icon-button ghost session-delete${pendingDelete === session.id ? " is-armed" : ""}`}
+                      title={pendingDelete === session.id ? "Konfirmasi hapus" : "Hapus sesi"}
+                      aria-label={pendingDelete === session.id ? "Konfirmasi hapus sesi" : "Hapus sesi"}
+                      onClick={() => void deleteSession(session.id)}
+                    >
+                      <Icon name={pendingDelete === session.id ? "check" : "trash"} size={13} />
                     </button>
                   </li>
                 );
@@ -417,9 +444,6 @@ export default function App() {
 
         <footer className="composer">
           <div className="control-row">
-            <span className="chip" title="Mode agen">
-              <Icon name="shield" size={12} /> {snapshot?.settings.mode ?? "—"}
-            </span>
             <span className="chip" title="Model aktif">
               <Icon name="model" size={12} /> {snapshot?.settings.defaultModel || "auto"}
             </span>
@@ -663,15 +687,12 @@ function summarizeError(text: string): string {
 }
 
 function ConnectionPill({ connection }: { connection: string }) {
-  const label =
-    connection === "connected"
-      ? "terhubung"
-      : connection === "error"
-        ? "terputus"
-        : "menghubungkan";
+  const tone =
+    connection === "connected" ? "ok" : connection === "error" ? "bad" : "wait";
+  const label = tone === "ok" ? "Terhubung" : tone === "bad" ? "Terputus" : "Menghubungkan";
   return (
-    <span className={`pill pill-${label}`}>
-      <span className="pill-dot" aria-hidden="true" /> {label}
+    <span className={`pill pill-${tone}`} title={label} aria-label={label}>
+      <span className="pill-dot" aria-hidden="true" />
     </span>
   );
 }

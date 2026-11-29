@@ -23,6 +23,7 @@ export type IconName =
   | "eye"
   | "eyeOff"
   | "clock"
+  | "trash"
   | "shield"
   | "alert";
 
@@ -128,6 +129,12 @@ const paths: Record<IconName, ReactNode> = {
     <>
       <circle cx="12" cy="12" r="9" />
       <path d="M12 7v5l3 2" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" />
+      <path d="M10 11v5M14 11v5" />
     </>
   ),
   shield: (

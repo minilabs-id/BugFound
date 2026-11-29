@@ -156,6 +156,17 @@ fn pending_approvals(state: tauri::State<'_, AppState>) -> AppResult<Vec<Approva
     bugfound_desktop_core::commands::pending_approvals(&state)
 }
 
+/// Delete a session (and all of its rows) from the local history. An active
+/// turn is stopped first so no worker later writes back into a removed session.
+#[tauri::command]
+fn session_delete(state: tauri::State<'_, AppState>, session: String) -> AppResult<()> {
+    state.runtime.stop(session.clone());
+    state
+        .store
+        .delete_session(&session)
+        .map_err(|error| AppError::Storage(error.to_string()))
+}
+
 /// Fetch the provider's model list so the operator can pick one instead of
 /// relying on discovery (the first advertised model may be unusable).
 #[tauri::command]
@@ -266,7 +277,8 @@ pub fn run() {
             pending_approvals,
             engagement_start,
             settings_save,
-            models_list
+            models_list,
+            session_delete
         ])
         .run(tauri::generate_context!())
         .expect("error while running BugFound");

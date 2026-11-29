@@ -3846,6 +3846,43 @@ impl Store {
     /// written by `add_event`); callers should pass `rfc3339_now()`-style
     /// values. Reads during the rehash are keyset-paginated
     /// ([`EVENT_VERIFY_PAGE_SIZE`] rows per page).
+    /// Remove a session and every row that references it. Session-scoped
+    /// tables are discovered from the schema, so newly added tables are covered
+    /// without updating this function. The whole delete is one transaction.
+    pub fn delete_session(&self, session_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("begin delete_session transaction")?;
+        let tables: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for table in tables {
+            if table == "sessions" || table.starts_with("sqlite_") {
+                continue;
+            }
+            let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+            let has_session_id = {
+                let mut stmt = tx.prepare(&format!("PRAGMA table_info({quoted})"))?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+                    .iter()
+                    .any(|column| column == "session_id")
+            };
+            if has_session_id {
+                tx.execute(
+                    &format!("DELETE FROM {quoted} WHERE session_id=?1"),
+                    params![session_id],
+                )?;
+            }
+        }
+        tx.execute("DELETE FROM sessions WHERE id=?1", params![session_id])?;
+        tx.commit().context("commit delete_session transaction")?;
+        Ok(())
+    }
+
     pub fn prune_events_before(&self, session_id: &str, cutoff_rfc3339: &str) -> Result<usize> {
         let cutoff = parse_ts(cutoff_rfc3339)
             .ok_or_else(|| anyhow!("invalid RFC3339 cutoff '{cutoff_rfc3339}'"))?;
@@ -8981,6 +9018,26 @@ mod durability_tests {
     }
 
     // ---- D17 retention tests (new section) ----
+    #[test]
+    fn delete_session_removes_every_session_scoped_row() {
+        let store = Store::open(":memory:").expect("store");
+        let id = store
+            .create_session("delete me")
+            .expect("create session")
+            .id;
+        store
+            .add_message(&id, "user", "secret")
+            .expect("add message");
+        store
+            .add_event(&id, "info", "test", "payload")
+            .expect("add event");
+
+        store.delete_session(&id).expect("delete session");
+        assert!(store.get_session(&id).expect("get session").is_none());
+        assert!(store.list_messages(&id).expect("messages").is_empty());
+        assert!(store.list_sessions(10).expect("list").is_empty());
+    }
+
     #[test]
     fn prune_events_before_respects_anchor() {
         let store = Store::open(":memory:").unwrap();

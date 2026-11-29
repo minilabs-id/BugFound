@@ -220,11 +220,19 @@ input {
   padding: 0;
 }
 
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
 .session-item {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  width: 100%;
+  flex: 1;
+  min-width: 0;
+  width: auto;
   padding: 7px var(--space-2);
   background: none;
   border: 0;
@@ -241,6 +249,19 @@ input {
 .session-item.is-selected {
   background: var(--accent-soft);
 }
+
+.session-delete {
+  width: 24px;
+  height: 24px;
+  opacity: 0.45;
+}
+
+.session-row:hover .session-delete,
+.session-delete.is-armed {
+  opacity: 1;
+}
+
+.session-delete.is-armed { color: var(--danger); }
 
 .state-dot {
   flex: 0 0 auto;
@@ -316,29 +337,21 @@ input {
 .pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  font-size: var(--text-11);
-  color: var(--muted);
-  white-space: nowrap;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
 }
 
 .pill-dot {
-  width: 6px;
-  height: 6px;
+  width: 9px;
+  height: 9px;
   border-radius: 50%;
   background: currentColor;
 }
 
-.pill-terhubung {
-  color: var(--success);
-  border-color: color-mix(in srgb, var(--success) 35%, transparent);
-}
-
-.pill-terputus,
-.pill-error { color: var(--danger); }
+.pill-ok { color: var(--success); }
+.pill-bad { color: var(--danger); }
+.pill-wait { color: var(--warning); }
 
 .notice {
   display: flex;

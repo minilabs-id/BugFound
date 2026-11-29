@@ -64,9 +64,13 @@ pub struct SessionSummary {
 pub struct SettingsSnapshot {
     pub mode: String,
     pub workspace: String,
+    /// Non-secret: the configured endpoint, so Settings can prefill the field.
+    pub base_url: String,
     pub base_url_configured: bool,
     /// `env`, `literal`, or `missing`. Never the value itself.
     pub api_key_source: String,
+    /// Only the `env:VAR` reference; empty for a literal key or no key.
+    pub api_key_hint: String,
     pub default_model: Option<String>,
     pub storage_path: String,
     pub budgets: BudgetSnapshot,

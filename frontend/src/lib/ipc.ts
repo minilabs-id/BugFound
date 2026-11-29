@@ -67,6 +67,19 @@ export function pendingApprovals(): Promise<ApprovalSummary[]> {
   return call<ApprovalSummary[]>("pending_approvals");
 }
 
+/** Save LLM endpoint/key from Settings. The key is never echoed back. */
+export function settingsSave(
+  baseUrl: string,
+  apiKey: string,
+  defaultModel: string | null,
+): Promise<void> {
+  return call<void>("settings_save", {
+    baseUrl,
+    apiKey,
+    defaultModel,
+  });
+}
+
 export function engagementStart(
   url: string,
   cwd: string,

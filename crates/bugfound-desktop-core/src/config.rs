@@ -422,6 +422,15 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_shape()?;
+        resolve_api_key(&self.llm.api_key)?;
+        Ok(())
+    }
+
+    /// Validate every field except API-key resolution. Settings may persist an
+    /// `env:VAR` reference before that variable exists in the current process;
+    /// resolution belongs to the moment the LLM is actually used.
+    pub fn validate_shape(&self) -> Result<()> {
         let url = self.llm.base_url.trim();
         let (scheme, authority) = url
             .split_once("://")
@@ -485,7 +494,6 @@ impl AppConfig {
                 self.llm.cost_per_1k_output
             ));
         }
-        resolve_api_key(&self.llm.api_key)?;
         Ok(())
     }
 

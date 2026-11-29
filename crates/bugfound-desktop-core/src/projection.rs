@@ -29,8 +29,10 @@ pub fn app_snapshot(store: &Store, config: &AppConfig) -> anyhow::Result<AppSnap
         // The workspace is an operator-controlled local path; redact anyway so
         // an accidentally pasted secret cannot leak into the renderer.
         workspace: redact(&workspace_from_config(config)),
+        base_url: redact(&config.llm.base_url),
         base_url_configured: !config.llm.base_url.trim().is_empty(),
         api_key_source: api_key_source(&config.llm.api_key),
+        api_key_hint: api_key_hint(&config.llm.api_key),
         default_model: config.llm.default_model.as_ref().map(|m| redact(m)),
         storage_path: redact(&config.storage.path),
         budgets: BudgetSnapshot {
@@ -69,6 +71,17 @@ fn api_key_source(raw: &str) -> String {
     }
 }
 
+/// Expose only an `env:VAR` reference, never a literal key. Settings uses this
+/// as the prefill value so the renderer never receives the secret itself.
+fn api_key_hint(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.starts_with("env:") && raw.len() > 4 {
+        redact(raw)
+    } else {
+        String::new()
+    }
+}
+
 fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -87,6 +100,13 @@ mod tests {
         assert_eq!(api_key_source("sk-live-1234"), "literal");
         assert_eq!(api_key_source("env:OPENAI_API_KEY"), "env");
         assert_eq!(api_key_source("  "), "missing");
+    }
+
+    #[test]
+    fn api_key_hint_exposes_only_env_references() {
+        assert_eq!(api_key_hint("env:OPENAI_API_KEY"), "env:OPENAI_API_KEY");
+        assert_eq!(api_key_hint("sk-live-1234"), "");
+        assert_eq!(api_key_hint(""), "");
     }
 
     #[test]

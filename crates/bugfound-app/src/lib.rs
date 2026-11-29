@@ -156,6 +156,49 @@ fn pending_approvals(state: tauri::State<'_, AppState>) -> AppResult<Vec<Approva
     bugfound_desktop_core::commands::pending_approvals(&state)
 }
 
+/// Persist operator LLM settings from the Settings dialog. Only the config
+/// fields the UI exposes are changed; every other key is preserved by
+/// `AppConfig::save`'s merge. The literal key stays on disk in the user config
+/// and is never returned to the renderer or logged.
+#[tauri::command]
+fn settings_save(
+    state: tauri::State<'_, AppState>,
+    base_url: String,
+    api_key: String,
+    default_model: Option<String>,
+) -> AppResult<()> {
+    let base_url = base_url.trim().to_string();
+    let api_key = api_key.trim().to_string();
+    if api_key.is_empty() {
+        return Err(AppError::Config(
+            "API key wajib diisi (literal atau env:NAMA_VAR)".into(),
+        ));
+    }
+    let model = default_model
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    let mut config = state
+        .config
+        .lock()
+        .map_err(|error| AppError::Config(error.to_string()))?
+        .clone();
+    config.llm.base_url = base_url;
+    config.llm.api_key = api_key;
+    config.llm.default_model = model;
+    config
+        .validate_shape()
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    config
+        .save(&state.config_path)
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    *state
+        .config
+        .lock()
+        .map_err(|error| AppError::Config(error.to_string()))? = config;
+    Ok(())
+}
+
 #[tauri::command]
 fn engagement_start(
     state: tauri::State<'_, AppState>,
@@ -195,7 +238,8 @@ pub fn run() {
             runtime_stop,
             runtime_decide,
             pending_approvals,
-            engagement_start
+            engagement_start,
+            settings_save
         ])
         .run(tauri::generate_context!())
         .expect("error while running BugFound");

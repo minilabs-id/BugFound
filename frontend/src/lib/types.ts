@@ -11,9 +11,13 @@ export interface BudgetSnapshot {
 export interface SettingsSnapshot {
   mode: string;
   workspace: string;
+  /** Non-secret endpoint, used to prefill Settings. */
+  baseUrl: string;
   baseUrlConfigured: boolean;
   /** `env` | `literal` | `missing` — never the value. */
   apiKeySource: string;
+  /** Only `env:VAR`; empty for a literal key. Never a secret. */
+  apiKeyHint: string;
   defaultModel: string | null;
   storagePath: string;
   budgets: BudgetSnapshot;

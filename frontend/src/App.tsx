@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { applyTheme, useAppStore, type Theme } from "./state/appStore";
 import { Icon, type IconName } from "./components/Icon";
 import {
@@ -83,6 +83,7 @@ export default function App() {
   const [models, setModels] = useState<string[]>([]);
   const [modelsState, setModelsState] = useState<"idle" | "loading" | "error">("idle");
   const [messages, setMessages] = useState<{ role: string; text: string }[]>([]);
+  const timelineRef = useRef<HTMLDivElement>(null);
 
   const { status: runStatus, events } = runtime;
   const activeSession = pendingNew
@@ -143,6 +144,31 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [reportError]);
 
+  // Load the conversation whenever the active session changes, including on
+  // first paint. The old UI showed an empty timeline until a manual click.
+  useEffect(() => {
+    let active = true;
+    if (!activeSession) {
+      setMessages([]);
+      return;
+    }
+    sessionHistory(activeSession)
+      .then((items) => {
+        if (active) setMessages(items.map((item) => ({ role: item.role, text: item.text })));
+      })
+      .catch(() => {
+        if (active) setMessages([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeSession]);
+
+  useEffect(() => {
+    const node = timelineRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [messages]);
+
   useEffect(() => {
     let active = true;
     if (!activeSession) {
@@ -191,7 +217,6 @@ export default function App() {
     }
     const text = input.trim();
     if (!text) return;
-    setMessages((current) => [...current, { role: "user", text }]);
     setInput("");
     // Optimistic busy: runtime commands are queued, so the Started event may
     // arrive a tick later and the composer must not accept a second command.
@@ -307,9 +332,6 @@ export default function App() {
                       onClick={() => {
                         setPendingNew(false);
                         setSelectedSession(session.id);
-                        sessionHistory(session.id)
-                          .then((items) => setMessages(items.map((item) => ({ role: item.role, text: item.text }))))
-                          .catch(() => setMessages([]));
                       }}
                       title={session.title}
                     >
@@ -352,7 +374,16 @@ export default function App() {
         {latestError && (
           <div className="notice notice-error" role="alert">
             <Icon name="alert" size={14} />
-            <span>{latestError.text}</span>
+            <span>{summarizeError(latestError.text)}</span>
+            <button
+              type="button"
+              className="icon-button ghost"
+              title="Salin detail error"
+              aria-label="Salin detail error"
+              onClick={() => void navigator.clipboard.writeText(latestError.text)}
+            >
+              <Icon name="link" size={14} />
+            </button>
             <button
               type="button"
               className="icon-button ghost"
@@ -364,7 +395,7 @@ export default function App() {
           </div>
         )}
 
-        <section className="timeline" aria-live="polite">
+        <section className="timeline" aria-live="polite" ref={timelineRef}>
           {connection === "error" ? (
             <div className="empty-state error-state">
               <Icon name="alert" size={32} />
@@ -378,7 +409,7 @@ export default function App() {
                   <span className="message-icon">
                     <Icon name={message.role === "user" ? "sessions" : "brand"} size={14} />
                   </span>
-                  <div className="message-text">{message.text}</div>
+                  <div className="message-text"><MessageText text={message.text} /></div>
                 </div>
               ))}
             </div>
@@ -399,12 +430,15 @@ export default function App() {
             <span className="chip" title="Sumber API key">
               <Icon name="key" size={12} /> {snapshot?.settings.apiKeySource ?? "—"}
             </span>
-            {activeSession && (
-              <span className="chip mono" title="Sesi aktif">
-                <Icon name="sessions" size={12} /> {activeSession.slice(0, 8)}
-              </span>
-            )}
+            <span className="chip" title="Model aktif">
+              <Icon name="model" size={12} /> {snapshot?.settings.defaultModel || "auto"}
+            </span>
           </div>
+          {runStatus.busy && (
+            <div className="turn-status">
+              <Icon name="core" size={12} /> Turn aktif — tekan tombol merah untuk menghentikan
+            </div>
+          )}
           <div className="composer-box">
             <Icon name="model" size={16} className="composer-icon" />
             <input
@@ -436,10 +470,10 @@ export default function App() {
           </div>
           {events.length > 0 && (
             <div className="runtime-events" aria-live="polite">
-              {events.slice(-5).map((event, index) => (
+              {events.filter((event) => event.kind !== "error").slice(-5).map((event, index) => (
                 <div
                   key={index}
-                  className={`runtime-event${event.kind === "error" ? " is-error" : ""}`}
+                  className="runtime-event"
                 >
                   {describeEvent(event)}
                 </div>
@@ -450,24 +484,22 @@ export default function App() {
       </main>
 
       <aside className="rail" aria-label="Detail sesi">
-        <RailCard title="Status" icon="core">
-          <Row icon="core" label="Core" value={connection} />
-          <Row icon="shield" label="Versi" value={snapshot?.version ?? "—"} />
-          <Row icon="sessions" label="Sesi" value={String(snapshot?.sessions.length ?? 0)} />
-        </RailCard>
-        <RailCard title="Anggaran" icon="gauge">
-          {budgets ? (
-            <>
-              <Row icon="gauge" label="Langkah" value={formatBudget(budgets.maxSteps)} />
-              <Row icon="model" label="Alat" value={formatBudget(budgets.maxToolCalls)} />
-              <Row icon="link" label="Jaringan" value={formatBudget(budgets.maxNetworkCalls)} />
-              <Row icon="core" label="RPM" value={formatBudget(budgets.requestsPerMinute)} />
-              <Row icon="model" label="Token" value={formatBudget(budgets.maxTokens)} />
-            </>
+        <RailCard title="Temuan" icon="finding">
+          {findings.length === 0 ? (
+            <p className="rail-empty">Belum ada temuan.</p>
           ) : (
-            <p className="rail-empty">Menunggu core…</p>
+            findings.map((finding) => (
+              <div className="finding-row" key={finding.id}>
+                <span className="finding-title">{finding.title}</span>
+                <span className="finding-verdict">
+                  {finding.verdict} · {finding.confidence}
+                </span>
+                {finding.tlpLabel && <span className="finding-tlp">{finding.tlpLabel}</span>}
+              </div>
+            ))
           )}
         </RailCard>
+
         {approvals.length > 0 && (
           <RailCard title="Perlu keputusan" icon="alert">
             {approvals.map((approval) => (
@@ -489,19 +521,18 @@ export default function App() {
           </RailCard>
         )}
 
-        <RailCard title="Temuan" icon="finding">
-          {findings.length === 0 ? (
-            <p className="rail-empty">Belum ada temuan.</p>
-          ) : (
-            findings.map((finding) => (
-              <div className="finding-row" key={finding.id}>
-                <span className="finding-title">{finding.title}</span>
-                <span className="finding-verdict">
-                  {finding.verdict} · {finding.confidence}
-                </span>
-                {finding.tlpLabel && <span className="finding-tlp">{finding.tlpLabel}</span>}
-              </div>
-            ))
+        <RailCard title="Diagnostik" icon="core">
+          <Row icon="core" label="Core" value={connection} />
+          <Row icon="sessions" label="Sesi" value={String(snapshot?.sessions.length ?? 0)} />
+          <Row icon="shield" label="Versi" value={snapshot?.version ?? "—"} />
+          {budgets && (
+            <>
+              <div className="rail-divider" />
+              <Row icon="gauge" label="Langkah" value={formatBudget(budgets.maxSteps)} />
+              <Row icon="model" label="Alat" value={formatBudget(budgets.maxToolCalls)} />
+              <Row icon="link" label="Jaringan" value={formatBudget(budgets.maxNetworkCalls)} />
+              <Row icon="core" label="RPM" value={formatBudget(budgets.requestsPerMinute)} />
+            </>
           )}
         </RailCard>
       </aside>
@@ -584,8 +615,8 @@ export default function App() {
                   <button
                     type="button"
                     className="icon-button ghost"
-                    title="Muat ulang daftar model"
-                    aria-label="Muat ulang daftar model"
+                    title="Uji koneksi dan muat ulang daftar model"
+                    aria-label="Uji koneksi dan muat ulang daftar model"
                     onClick={() => void loadModels()}
                     disabled={modelsState === "loading"}
                   >
@@ -594,6 +625,9 @@ export default function App() {
                 </span>
                 {modelsState === "error" && (
                   <span className="field-hint err">Gagal memuat model. Cek Base URL dan API key.</span>
+                )}
+                {modelsState === "idle" && models.length > 0 && (
+                  <span className="field-hint">{models.length} model tersedia — koneksi OK.</span>
                 )}
               </div>
 
@@ -634,6 +668,46 @@ export default function App() {
       )}
     </div>
   );
+}
+
+/** Minimal, dependency-free formatting for the agent's markdown-ish answers. */
+function MessageText({ text }: { text: string }) {
+  return (
+    <>
+      {text.split("\n").map((line, index) => {
+        const trimmed = line.trim();
+        if (!trimmed) return <div className="msg-space" key={index} />;
+        if (trimmed.startsWith("## ")) {
+          return <h3 className="msg-h" key={index}>{inlineFormat(trimmed.slice(3))}</h3>;
+        }
+        if (/^[-*]\s+/.test(trimmed)) {
+          return <div className="msg-li" key={index}>• {inlineFormat(trimmed.replace(/^[-*]\s+/, ""))}</div>;
+        }
+        if (/^\d+\.\s+/.test(trimmed)) {
+          return <div className="msg-li" key={index}>{inlineFormat(trimmed)}</div>;
+        }
+        return <p className="msg-p" key={index}>{inlineFormat(trimmed)}</p>;
+      })}
+    </>
+  );
+}
+
+function inlineFormat(text: string): React.ReactNode[] {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, index) => {
+    if (part.startsWith("**") && part.endsWith("**")) {
+      return <strong key={index}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("`") && part.endsWith("`")) {
+      return <code key={index}>{part.slice(1, -1)}</code>;
+    }
+    return part;
+  });
+}
+
+/** Keep the alert readable; raw provider JSON stays in the copyable detail. */
+function summarizeError(text: string): string {
+  const first = text.split("\n")[0].trim();
+  return first.length > 120 ? `${first.slice(0, 120)}…` : first;
 }
 
 function ConnectionPill({ connection }: { connection: string }) {

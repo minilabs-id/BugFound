@@ -20,7 +20,11 @@ use std::sync::{mpsc, Arc, Mutex};
 // are still surfaced through `pending_approvals` polling and `Status` events;
 // the frontend must drop its matching `types.ts` case in a separate change.
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum RuntimeEvent {
     Started { session_id: String },
     Delta { session_id: String, text: String },
@@ -680,6 +684,10 @@ mod tests {
         };
         let json = serde_json::to_string(&event).expect("serialize");
         assert!(json.contains("\"kind\":\"delta\""));
+        // The webview reads `sessionId`; snake_case here used to make
+        // `describeEvent` throw on `undefined.slice(...)` and blank the UI.
+        assert!(json.contains("\"sessionId\":\"s1\""));
+        assert!(json.contains("\"text\":\"hello\""));
     }
 
     #[test]

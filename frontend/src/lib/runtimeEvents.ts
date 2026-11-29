@@ -63,13 +63,16 @@ export function errorMessage(error: unknown): string {
 
 /** Replaces the old raw `JSON.stringify(event)` line in the event feed. */
 export function describeEvent(event: RuntimeEvent): string {
+  // Defensive: older/other emitters may still send snake_case session ids.
+  const session = (event as { sessionId?: string | null }).sessionId ?? "";
+  const short = session.slice(0, 8) || "session";
   switch (event.kind) {
     case "started":
-      return `started · ${event.sessionId.slice(0, 8)}`;
+      return `started · ${short}`;
     case "delta":
-      return `delta · ${event.sessionId.slice(0, 8)} · ${event.text}`;
+      return `delta · ${short} · ${event.text}`;
     case "finished":
-      return `finished · ${event.sessionId.slice(0, 8) || "engagement"} · ${event.text}`;
+      return `finished · ${short} · ${event.text}`;
     case "error":
       return `error · ${event.text}`;
     case "status":

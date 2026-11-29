@@ -156,7 +156,7 @@ export default function App() {
     }
     sessionHistory(activeSession)
       .then((items) => {
-        if (active) setMessages(items.map((item) => ({ role: item.role, text: item.text })));
+        if (active) setMessages(tidyMessages(items));
       })
       .catch(() => {
         if (active) setMessages([]);
@@ -664,6 +664,38 @@ export default function App() {
       )}
     </div>
   );
+}
+
+/** Drop empty/prompt rows and collapse repeated tool errors in the timeline. */
+function tidyMessages(items: { role: string; text: string }[]): { role: string; text: string }[] {
+  const out: { role: string; text: string }[] = [];
+  for (const item of items) {
+    if (item.role === "system") continue;
+    const text = (item.text ?? "").trim();
+    if (!text) continue;
+    const compact = compactToolText(text);
+    const last = out[out.length - 1];
+    const base = compact.replace(/\(×\d+\)/, "");
+    const lastBase = last?.text.replace(/\(×\d+\)/, "") ?? "";
+    if (compact.startsWith("Gagal tool") && lastBase === base) {
+      const count = Number(last.text.match(/\(×(\d+)\)/)?.[1] ?? 1) + 1;
+      last.text = `${base}(×${count})`;
+      continue;
+    }
+    out.push({ role: item.role, text: compact });
+  }
+  return out;
+}
+
+function compactToolText(text: string): string {
+  if (text.includes("error=unknown_tool")) {
+    // The model repeated tool names in its arguments; map to the known name so
+    // consecutive failures collapse into a single row with a count.
+    const known = ["playwright", "browser", "chrome_mcp", "http_request", "active_scan"];
+    const tool = known.find((name) => text.includes(name)) ?? "unknown_tool";
+    return `Gagal tool · ${tool} (×1)`;
+  }
+  return text.length > 240 ? `${text.slice(0, 240)}…` : text;
 }
 
 /** Minimal, dependency-free formatting for the agent's markdown-ish answers. */

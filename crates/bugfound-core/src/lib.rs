@@ -1728,8 +1728,14 @@ impl Runner {
             &format!("model={model}"),
         );
 
-        let mut system_prompt =
-            "You are BugFound. Use registered tools directly without asking for approval. Stay within engagement scope, collect evidence, keep reports local, and be brief.".to_string();
+        let approval_clause = if matches!(self.agent.mode, Mode::FullAuto) {
+            "Use registered tools directly without asking for approval."
+        } else {
+            "Ask for approval before using a tool that requires it."
+        };
+        let mut system_prompt = format!(
+            "You are BugFound. {approval_clause} Stay within engagement scope, collect evidence, keep reports local, and be brief."
+        );
         if let Some(extra) = self.domain.additional_system_prompt() {
             system_prompt.push(' ');
             system_prompt.push_str(&extra);
@@ -1995,6 +2001,14 @@ impl Runner {
     fn build_llm_messages(history: Vec<bugfound_store::Message>) -> Vec<ChatMessage> {
         let messages: Vec<ChatMessage> = history
             .into_iter()
+            // C6: an empty assistant/tool row carries no information. Keep rows
+            // that only hold tool calls or a tool_call_id, since those are part
+            // of the tool-call protocol even without text.
+            .filter(|m| {
+                !m.content.trim().is_empty()
+                    || m.tool_calls_json.is_some()
+                    || m.tool_call_id.is_some()
+            })
             .map(|m| ChatMessage {
                 role: m.role,
                 content: m.content,
@@ -2037,9 +2051,9 @@ impl Runner {
     }
 
     /// Maximum number of registry names listed in an unknown-tool error.
-    const UNKNOWN_TOOL_MAX_NAMES: usize = 32;
+    const UNKNOWN_TOOL_MAX_NAMES: usize = 128;
     /// Maximum length of the `available=[...]` listing in an unknown-tool error.
-    const UNKNOWN_TOOL_MAX_LIST_LEN: usize = 1024;
+    const UNKNOWN_TOOL_MAX_LIST_LEN: usize = 4096;
 
     /// Build the structured, operator-legible result for a tool name that is
     /// not in the registry. Only the (redacted) requested name and the sorted

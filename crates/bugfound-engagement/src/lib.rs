@@ -4014,6 +4014,11 @@ fn agent_config(
             names.join(", ")
         }
     };
+    let approval_clause = if options.mode == Mode::FullAuto {
+        "Use them directly."
+    } else {
+        "Ask before using a tool that requires approval."
+    };
     AgentConfig {
         mode: options.mode,
         // Bounded playbooks + stall guard: stop looping when no new evidence
@@ -4022,7 +4027,7 @@ fn agent_config(
         stall_limit: 6,
         system_prompt: Some(format!(
             "Scope: {scope_reminder}. Tools: {available_tool_list}. \
-             Use them directly. Stay in scope, collect evidence, keep reports local."
+             {approval_clause} Stay in scope, collect evidence, keep reports local."
         )),
         budgets: budgets.clone(),
         budget: budgets.clone(),

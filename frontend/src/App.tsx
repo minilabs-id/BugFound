@@ -169,7 +169,7 @@ export default function App() {
   useEffect(() => {
     const node = timelineRef.current;
     if (node) node.scrollTop = node.scrollHeight;
-  }, [messages]);
+  }, [messages, runStatus.busy]);
 
   useEffect(() => {
     let active = true;
@@ -446,14 +446,24 @@ export default function App() {
             </div>
           ) : messages.length > 0 ? (
             <div className="message-list">
-              {messages.map((message, index) => (
-                <div key={index} className={`message message-${message.role}`}>
-                  <span className="message-icon">
-                    <Icon name={message.role === "user" ? "sessions" : "brand"} size={14} />
-                  </span>
-                  <div className="message-text"><MessageText text={message.text} /></div>
+              {messages.map((message, index) => {
+                const isTool = message.text.startsWith("Gagal tool");
+                return (
+                  <div key={index} className={`message message-${isTool ? "tool" : message.role}`}>
+                    {!isTool && (
+                      <span className="message-icon">
+                        <Icon name={message.role === "user" ? "sessions" : "brand"} size={14} />
+                      </span>
+                    )}
+                    <div className="message-text"><MessageText text={message.text} /></div>
+                  </div>
+                );
+              })}
+              {runStatus.busy && (
+                <div className="message message-assistant typing" aria-label="Menjawab">
+                  <span /><span /><span />
                 </div>
-              ))}
+              )}
             </div>
           ) : (
             <div className="empty-state">

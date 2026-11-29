@@ -19,7 +19,6 @@ import type { RuntimeEvent } from "./lib/types";
 import type { ApprovalSummary, FindingSummary } from "./lib/types";
 import {
   applyRuntimeEvent,
-  describeEvent,
   errorMessage,
   type RuntimeUiState,
 } from "./lib/runtimeEvents";
@@ -61,7 +60,6 @@ export default function App() {
     return () => media.removeEventListener("change", onChange);
   }, [theme]);
 
-  const budgets = snapshot?.settings.budgets;
   const workspace = snapshot?.settings.workspace ?? ".";
   const firstSession = snapshot?.sessions[0]?.id ?? null;
 
@@ -86,10 +84,10 @@ export default function App() {
   const timelineRef = useRef<HTMLDivElement>(null);
 
   const { status: runStatus, events } = runtime;
+  const showRail = findings.length > 0 || approvals.length > 0;
   const activeSession = pendingNew
     ? null
     : (selectedSession ?? runStatus.activeSession ?? firstSession);
-  const activeTitle = snapshot?.sessions.find((session) => session.id === activeSession)?.title;
   const latestError = events
     .slice()
     .reverse()
@@ -303,7 +301,7 @@ export default function App() {
   };
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell${showRail ? "" : " no-rail"}`}>
       <aside className="sidebar" aria-label="Sesi">
         <div className="brand">
           <span className="brand-mark"><Icon name="brand" size={18} /></span>
@@ -357,10 +355,7 @@ export default function App() {
 
       <main className="workspace">
         <header className="session-header">
-          <div className="header-titles">
-            <span className="header-title">Workspace</span>
-            {activeTitle && <span className="header-subtitle">{activeTitle}</span>}
-          </div>
+          <span className="header-spacer" />
           <ConnectionPill connection={connection} />
         </header>
 
@@ -415,9 +410,7 @@ export default function App() {
             </div>
           ) : (
             <div className="empty-state">
-              <span className="empty-icon"><Icon name="brand" size={36} /></span>
-              <h1>BugFound</h1>
-              <p>Kirim pesan untuk mulai, atau masukkan target engagement.</p>
+              <span className="empty-icon"><Icon name="brand" size={28} /></span>
             </div>
           )}
         </section>
@@ -427,20 +420,11 @@ export default function App() {
             <span className="chip" title="Mode agen">
               <Icon name="shield" size={12} /> {snapshot?.settings.mode ?? "—"}
             </span>
-            <span className="chip" title="Sumber API key">
-              <Icon name="key" size={12} /> {snapshot?.settings.apiKeySource ?? "—"}
-            </span>
             <span className="chip" title="Model aktif">
               <Icon name="model" size={12} /> {snapshot?.settings.defaultModel || "auto"}
             </span>
           </div>
-          {runStatus.busy && (
-            <div className="turn-status">
-              <Icon name="core" size={12} /> Turn aktif — tekan tombol merah untuk menghentikan
-            </div>
-          )}
           <div className="composer-box">
-            <Icon name="model" size={16} className="composer-icon" />
             <input
               className="composer-input"
               value={input}
@@ -468,74 +452,46 @@ export default function App() {
               <Icon name="steer" size={16} />
             </button>
           </div>
-          {events.length > 0 && (
-            <div className="runtime-events" aria-live="polite">
-              {events.filter((event) => event.kind !== "error").slice(-5).map((event, index) => (
-                <div
-                  key={index}
-                  className="runtime-event"
-                >
-                  {describeEvent(event)}
-                </div>
-              ))}
-            </div>
-          )}
         </footer>
       </main>
 
-      <aside className="rail" aria-label="Detail sesi">
-        <RailCard title="Temuan" icon="finding">
-          {findings.length === 0 ? (
-            <p className="rail-empty">Belum ada temuan.</p>
-          ) : (
-            findings.map((finding) => (
-              <div className="finding-row" key={finding.id}>
-                <span className="finding-title">{finding.title}</span>
-                <span className="finding-verdict">
-                  {finding.verdict} · {finding.confidence}
-                </span>
-                {finding.tlpLabel && <span className="finding-tlp">{finding.tlpLabel}</span>}
-              </div>
-            ))
-          )}
-        </RailCard>
-
-        {approvals.length > 0 && (
-          <RailCard title="Perlu keputusan" icon="alert">
-            {approvals.map((approval) => (
-              <div className="approval-card" key={approval.id}>
-                <div className="approval-tool">
-                  <Icon name="alert" size={13} /> {approval.tool} · {approval.risk}
+      {showRail && (
+        <aside className="rail" aria-label="Detail sesi">
+          {findings.length > 0 && (
+            <RailCard title="Temuan" icon="finding">
+              {findings.map((finding) => (
+                <div className="finding-row" key={finding.id}>
+                  <span className="finding-title">{finding.title}</span>
+                  <span className="finding-verdict">
+                    {finding.verdict} · {finding.confidence}
+                  </span>
+                  {finding.tlpLabel && <span className="finding-tlp">{finding.tlpLabel}</span>}
                 </div>
-                <div className="approval-args">{approval.argsRedacted}</div>
-                <div className="approval-actions">
-                  <button type="button" className="button primary small" onClick={() => decide(approval, "approve")}>
-                    <Icon name="check" size={13} /> Izinkan
-                  </button>
-                  <button type="button" className="button small" onClick={() => decide(approval, "deny")}>
-                    <Icon name="close" size={13} /> Tolak
-                  </button>
-                </div>
-              </div>
-            ))}
-          </RailCard>
-        )}
-
-        <RailCard title="Diagnostik" icon="core">
-          <Row icon="core" label="Core" value={connection} />
-          <Row icon="sessions" label="Sesi" value={String(snapshot?.sessions.length ?? 0)} />
-          <Row icon="shield" label="Versi" value={snapshot?.version ?? "—"} />
-          {budgets && (
-            <>
-              <div className="rail-divider" />
-              <Row icon="gauge" label="Langkah" value={formatBudget(budgets.maxSteps)} />
-              <Row icon="model" label="Alat" value={formatBudget(budgets.maxToolCalls)} />
-              <Row icon="link" label="Jaringan" value={formatBudget(budgets.maxNetworkCalls)} />
-              <Row icon="core" label="RPM" value={formatBudget(budgets.requestsPerMinute)} />
-            </>
+              ))}
+            </RailCard>
           )}
-        </RailCard>
-      </aside>
+          {approvals.length > 0 && (
+            <RailCard title="Perlu keputusan" icon="alert">
+              {approvals.map((approval) => (
+                <div className="approval-card" key={approval.id}>
+                  <div className="approval-tool">
+                    <Icon name="alert" size={13} /> {approval.tool} · {approval.risk}
+                  </div>
+                  <div className="approval-args">{approval.argsRedacted}</div>
+                  <div className="approval-actions">
+                    <button type="button" className="button primary small" onClick={() => decide(approval, "approve")}>
+                      <Icon name="check" size={13} /> Izinkan
+                    </button>
+                    <button type="button" className="button small" onClick={() => decide(approval, "deny")}>
+                      <Icon name="close" size={13} /> Tolak
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </RailCard>
+          )}
+        </aside>
+      )}
 
       {settingsOpen && (
         <div className="dialog-backdrop" role="presentation" onClick={() => setSettingsOpen(false)}>
@@ -594,7 +550,6 @@ export default function App() {
                     <Icon name={showKey ? "eyeOff" : "eye"} size={15} />
                   </button>
                 </span>
-                <span className="field-hint">Pakai env:NAMA_VAR agar kunci tidak tersimpan apa adanya.</span>
               </label>
 
               <div className="field">
@@ -624,10 +579,7 @@ export default function App() {
                   </button>
                 </span>
                 {modelsState === "error" && (
-                  <span className="field-hint err">Gagal memuat model. Cek Base URL dan API key.</span>
-                )}
-                {modelsState === "idle" && models.length > 0 && (
-                  <span className="field-hint">{models.length} model tersedia — koneksi OK.</span>
+                  <span className="form-status err">Gagal memuat model.</span>
                 )}
               </div>
 

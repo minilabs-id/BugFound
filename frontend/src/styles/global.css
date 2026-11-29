@@ -44,6 +44,10 @@ select:focus-visible {
   overflow: hidden;
 }
 
+.app-shell.no-rail {
+  grid-template-columns: 224px minmax(420px, 1fr);
+}
+
 /* Shared controls --------------------------------------------------------- */
 .icon-button {
   display: inline-flex;
@@ -309,24 +313,6 @@ input {
   border-bottom: 1px solid var(--border);
 }
 
-.header-titles {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.header-title {
-  font-weight: 650;
-}
-
-.header-subtitle {
-  color: var(--muted);
-  font-size: var(--text-11);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .pill {
   display: inline-flex;
   align-items: center;
@@ -473,21 +459,6 @@ input {
   background: var(--surface-2);
 }
 
-.turn-status {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 6px;
-  color: var(--danger);
-  font-size: var(--text-11);
-}
-
-.rail-divider {
-  height: 1px;
-  margin: var(--space-2) 0;
-  background: var(--border);
-}
-
 .composer {
   border-top: 1px solid var(--border);
   padding: var(--space-2) var(--space-5) var(--space-3);
@@ -523,12 +494,6 @@ input {
   border-radius: var(--radius);
 }
 
-.composer-icon {
-  flex: 0 0 auto;
-  margin-left: var(--space-2);
-  color: var(--muted);
-}
-
 .composer-input {
   flex: 1;
   min-width: 0;
@@ -540,26 +505,6 @@ input {
 
 .composer-input:focus { outline: none; }
 .composer-input::placeholder { color: var(--muted); }
-
-.runtime-events {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding-top: var(--space-2);
-  max-height: 88px;
-  overflow: auto;
-}
-
-.runtime-event {
-  font-family: var(--font-mono);
-  font-size: var(--text-11);
-  color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.runtime-event.is-error { color: var(--danger); }
 
 /* Rail ------------------------------------------------------------------- */
 .rail {
@@ -731,8 +676,6 @@ input {
   cursor: pointer;
 }
 
-.field-hint.err { color: var(--danger); }
-
 .field-input-wrap {
   display: flex;
   align-items: center;
@@ -740,11 +683,6 @@ input {
 }
 
 .field-input-wrap input { flex: 1; }
-
-.field-hint {
-  color: var(--muted);
-  font-size: var(--text-11);
-}
 
 .segmented {
   display: flex;

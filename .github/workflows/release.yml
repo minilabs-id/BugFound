@@ -151,7 +151,9 @@ jobs:
                   files.extend(sorted(x for x in p.rglob("*") if x.is_file()))
           for f in files:
               if f.name != os.environ.get("CHECKSUM_FILE"):
-                  print(f)
+                  # gh CLI globs these paths; forward slashes are required on
+                  # Windows runners (pathlib otherwise prints backslashes).
+                  print(f.as_posix())
           PY
           while IFS= read -r bundle; do
             [ -z "$bundle" ] && continue

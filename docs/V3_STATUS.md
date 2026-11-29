@@ -193,6 +193,20 @@ recorded and accepted rather than silently ignored:
 Not accepted: unattended scanning, public-target effectiveness claims, and
 automatic submission. Reports remain local only.
 
+## 6b. Packaging fix releases (2026-11-29)
+
+- `v0.2.1`: first GA tag carrying published bundle assets on Linux only;
+  the Windows checksum file was produced but the installers were not attached.
+- `v0.2.2`: Windows installers published alongside the Linux bundles.
+  Release workflow now explicitly uploads bundles from `artifactPaths`;
+  Windows paths are converted to POSIX form so `gh release upload` can glob them.
+- Bundle metadata still reports `0.2.0` (`tauri.conf.json`) even on the
+  `v0.2.2` tag. This is a cosmetic version-label mismatch, not a source mismatch;
+  the artifacts are built from the tagged commit.
+- Verify downloads with `checksums-windows-latest.txt` before running.
+  Installers are **unsigned** (GA-E1): Windows SmartScreen will warn. Only
+  install on an authorised, isolated host after checksum verification.
+
 ## 7. Decisions worth remembering
 
 - Model output is untrusted input to the harness everywhere (intent gate,

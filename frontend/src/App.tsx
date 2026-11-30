@@ -85,7 +85,11 @@ export default function App() {
   const [messages, setMessages] = useState<{ role: string; text: string }[]>([]);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [creatingSession, setCreatingSession] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const timelineRef = useRef<HTMLDivElement>(null);
+  /** Guards against `runtime_status` polling clearing an optimistic turn. */
+  const turnActiveRef = useRef(false);
+  const turnSessionRef = useRef<string | null>(null);
 
   const { status: runStatus, events } = runtime;
   const showRail = findings.length > 0 || approvals.length > 0;
@@ -102,9 +106,16 @@ export default function App() {
 
   const handleEvent = useCallback((event: RuntimeEvent) => {
     if (event.kind === "started") {
+      turnActiveRef.current = true;
+      turnSessionRef.current = event.sessionId;
       setSelectedSession(event.sessionId);
       setPendingNew(false);
       setMessages([]);
+    }
+    if (event.kind === "finished" || event.kind === "error") {
+      turnActiveRef.current = false;
+      turnSessionRef.current = null;
+      setStopping(false);
     }
     if (event.kind === "finished" && event.text.trim()) {
       setMessages((current) => [...current, { role: "assistant", text: event.text }]);
@@ -123,6 +134,11 @@ export default function App() {
         text: errorMessage(error),
         ...(options.sessionId ? { sessionId: options.sessionId } : {}),
       };
+      if (!options.preserveStatus) {
+        turnActiveRef.current = false;
+        turnSessionRef.current = null;
+        setStopping(false);
+      }
       setRuntime((current) => {
         const last = current.events[current.events.length - 1];
         if (last?.kind === "error" && last.text === event.text) return current;
@@ -137,7 +153,20 @@ export default function App() {
   useEffect(() => {
     const timer = window.setInterval(() => {
       runtimeStatus()
-        .then((status) => setRuntime((current) => ({ ...current, status })))
+        .then((status) =>
+          setRuntime((current) => {
+            // The worker may not have set `busy` yet while our optimistic turn
+            // is in flight. Never let a stale poll flip the composer back to
+            // "send" mid-turn.
+            if (turnActiveRef.current && !status.busy) {
+              return {
+                ...current,
+                status: { ...current.status, activeSession: status.activeSession ?? current.status.activeSession },
+              };
+            }
+            return { ...current, status };
+          }),
+        )
         .catch((error: unknown) => reportError(error, { preserveStatus: true }));
       pendingApprovals()
         .then(setApprovals)
@@ -225,9 +254,15 @@ export default function App() {
   /** One primary control: send when idle, stop the active turn when busy. */
   const submit = () => {
     if (runStatus.busy) {
-      const session = activeSession;
+      const session = turnSessionRef.current ?? activeSession;
       if (session) {
+        setStopping(true);
         runtimeStop(session).catch((error: unknown) => reportError(error, { sessionId: session }));
+      } else {
+        // Turn has not reached the worker yet; cancel it locally.
+        turnActiveRef.current = false;
+        turnSessionRef.current = null;
+        setRuntime((current) => ({ ...current, status: { ...current.status, busy: false } }));
       }
       return;
     }
@@ -236,6 +271,9 @@ export default function App() {
     setInput("");
     // Optimistic busy: runtime commands are queued, so the Started event may
     // arrive a tick later and the composer must not accept a second command.
+    turnActiveRef.current = true;
+    turnSessionRef.current = activeSession;
+    setStopping(false);
     setRuntime((current) => ({
       ...current,
       status: { ...current.status, busy: true },
@@ -251,6 +289,8 @@ export default function App() {
     const url = input.trim();
     if (!url || runStatus.busy) return;
     setInput("");
+    turnActiveRef.current = true;
+    setStopping(false);
     setRuntime((current) => ({
       ...current,
       status: { ...current.status, busy: true },
@@ -260,7 +300,7 @@ export default function App() {
   };
 
   const steer = () => {
-    const session = activeSession;
+    const session = turnSessionRef.current ?? activeSession;
     const text = input.trim();
     if (!session || !text) return;
     runtimeSteer(session, text).catch((error: unknown) =>
@@ -290,6 +330,9 @@ export default function App() {
   };
 
   const decide = (approval: ApprovalSummary, decision: "approve" | "deny") => {
+    turnActiveRef.current = true;
+    turnSessionRef.current = approval.sessionId;
+    setStopping(false);
     setRuntime((current) => ({
       ...current,
       status: { activeSession: approval.sessionId, busy: true },
@@ -459,11 +502,13 @@ export default function App() {
                   </div>
                 );
               })}
-              {runStatus.busy && (
+              {runStatus.busy && (stopping ? (
+                <div className="message message-tool">Menghentikan…</div>
+              ) : (
                 <div className="message message-assistant typing" aria-label="Menjawab">
                   <span /><span /><span />
                 </div>
-              )}
+              ))}
             </div>
           ) : (
             <div className="empty-state">
@@ -492,10 +537,10 @@ export default function App() {
             <button
               className={`icon-button ${runStatus.busy ? "danger" : "primary"}`}
               type="button"
-              title={runStatus.busy ? "Hentikan" : "Kirim"}
-              aria-label={runStatus.busy ? "Hentikan sesi" : "Kirim pesan"}
+              title={stopping ? "Menghentikan" : runStatus.busy ? "Hentikan" : "Kirim"}
+              aria-label={stopping ? "Menghentikan sesi" : runStatus.busy ? "Hentikan sesi" : "Kirim pesan"}
               onClick={submit}
-              disabled={!runStatus.busy && !input.trim()}
+              disabled={stopping || (!runStatus.busy && !input.trim())}
             >
               <Icon name={runStatus.busy ? "stop" : "send"} size={16} />
             </button>

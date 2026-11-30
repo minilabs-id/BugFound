@@ -90,8 +90,34 @@ pub struct BudgetSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct TimelineItem {
     pub id: String,
+    /// `user` | `assistant` | `activity` | `system`. `activity` rows are
+    /// collapsed by default and expandable in the frontend.
+    pub kind: String,
     pub role: String,
     pub text: String,
+    /// ISO timestamp from the durable row, when available.
+    #[serde(default)]
+    pub ts: Option<String>,
+    /// Short, redacted metadata shown only when an activity row is expanded.
+    #[serde(default)]
+    pub meta: Option<String>,
+}
+
+/// Live usage against configured limits. Limits are computed by the Rust
+/// config so the renderer never needs to read a config file.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetStatus {
+    pub steps_used: usize,
+    pub steps_max: usize,
+    pub tool_calls_used: usize,
+    pub tool_calls_max: usize,
+    pub network_calls_used: usize,
+    pub network_calls_max: usize,
+    pub calls_in_window: usize,
+    pub rpm_max: u64,
+    pub tokens_used: u64,
+    pub tokens_max: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

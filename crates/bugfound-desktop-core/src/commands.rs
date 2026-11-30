@@ -2,8 +2,8 @@
 //! attributes so they can be tested and reused by another surface.
 
 use crate::dto::{
-    AppResult, AppSnapshot, ApprovalSummary, AuditEventView, FindingSummary, InvestigationView,
-    ReportView, SessionSummary, TimelineItem,
+    AppError, AppResult, AppSnapshot, ApprovalSummary, AuditEventView, BudgetStatus,
+    FindingSummary, InvestigationView, ReportView, SessionSummary, TimelineItem,
 };
 use crate::projection;
 use crate::AppState;
@@ -46,15 +46,139 @@ pub fn sessions_list(state: &AppState) -> AppResult<Vec<SessionSummary>> {
 }
 
 pub fn session_history(state: &AppState, session_id: &str) -> AppResult<Vec<TimelineItem>> {
-    let messages = storage(state.store.list_messages(session_id))?;
-    Ok(messages
-        .into_iter()
-        .map(|message| TimelineItem {
+    let mut out = Vec::new();
+    // Durable messages keep their on-disk order: that is the conversation.
+    for message in storage(state.store.list_messages(session_id))? {
+        let kind = match message.role.as_str() {
+            "user" => "user",
+            "system" => "system",
+            "tool" => "activity",
+            _ => "assistant",
+        };
+        out.push(TimelineItem {
             id: message.id,
+            kind: kind.into(),
             role: message.role,
             text: redact(&message.content),
-        })
-        .collect())
+            ts: None,
+            meta: None,
+        });
+    }
+    // Events are the activity stream. The renderer collapses them by default
+    // and reveals them in Verbose mode; no raw tool bytes cross the bridge.
+    for event in storage(state.store.list_events(session_id, 200))? {
+        out.push(TimelineItem {
+            id: event.id,
+            kind: "activity".into(),
+            role: "event".into(),
+            text: redact(&event.message),
+            ts: Some(event.created_at),
+            meta: Some(redact(&format!("{} · {}", event.level, event.kind))),
+        });
+    }
+    Ok(out)
+}
+
+/// Usage/limit snapshot for the composer's control row. Both the counters and
+/// the limits come from Rust; the renderer only formats them.
+pub fn budget_status(state: &AppState, session_id: &str) -> AppResult<BudgetStatus> {
+    let usage = storage(state.store.budget_usage(session_id))?;
+    let tokens = storage(state.store.token_usage(session_id))?;
+    let limits = {
+        let config = state
+            .config
+            .lock()
+            .map_err(|e| AppError::Config(format!("config lock poisoned: {e}")))?;
+        config.effective_budgets()
+    };
+    Ok(BudgetStatus {
+        steps_used: usage.steps_used,
+        steps_max: limits.max_steps,
+        tool_calls_used: usage.tool_calls_used,
+        tool_calls_max: limits.max_tool_calls,
+        network_calls_used: usage.network_calls_used,
+        network_calls_max: limits.max_network_calls,
+        calls_in_window: usage.calls_in_window,
+        rpm_max: limits.requests_per_minute,
+        tokens_used: tokens
+            .prompt_tokens
+            .saturating_add(tokens.completion_tokens),
+        tokens_max: limits.max_tokens,
+    })
+}
+
+/// Switch the approval policy for new and running turns. Only the two modes
+/// the policy layer actually implements are accepted; no bypass opt-in.
+pub fn mode_set(state: &AppState, mode: String) -> AppResult<String> {
+    let normalized = match mode.trim() {
+        "ask" => "ask".to_string(),
+        "full_auto" => "full_auto".to_string(),
+        _ => {
+            return Err(AppError::InvalidInput(
+                "mode must be ask or full_auto".into(),
+            ))
+        }
+    };
+    let mut config = state
+        .config
+        .lock()
+        .map_err(|e| AppError::Config(format!("config lock poisoned: {e}")))?
+        .clone();
+    config.agent.mode = normalized.clone();
+    config
+        .validate_shape()
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    config
+        .save(&state.config_path)
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    *state
+        .config
+        .lock()
+        .map_err(|e| AppError::Config(format!("config lock poisoned: {e}")))? = config;
+    Ok(normalized)
+}
+
+/// Change the default model for new turns from the composer's control row.
+/// The value is persisted by the same merge path as Settings.
+pub fn model_set(state: &AppState, model: String) -> AppResult<String> {
+    let model = model.trim().to_string();
+    let mut config = state
+        .config
+        .lock()
+        .map_err(|e| AppError::Config(format!("config lock poisoned: {e}")))?
+        .clone();
+    // Empty means "auto (discovery)"; no model name is persisted.
+    config.llm.default_model = if model.is_empty() {
+        None
+    } else {
+        Some(model.clone())
+    };
+    config
+        .validate_shape()
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    config
+        .save(&state.config_path)
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    *state
+        .config
+        .lock()
+        .map_err(|e| AppError::Config(format!("config lock poisoned: {e}")))? = config;
+    Ok(model)
+}
+
+/// Guard used by `runtime_decide`: a decision must name the approval the
+/// operator actually clicked, not merely the session that owns it.
+pub fn assert_pending_approval(
+    state: &AppState,
+    session_id: &str,
+    approval_id: &str,
+) -> AppResult<()> {
+    match storage(state.store.get_pending_approval(session_id))? {
+        Some(approval) if approval.id == approval_id => Ok(()),
+        _ => Err(AppError::InvalidInput(
+            "approval is no longer pending for this session".into(),
+        )),
+    }
 }
 
 pub fn approvals_list(state: &AppState, session_id: &str) -> AppResult<Vec<ApprovalSummary>> {

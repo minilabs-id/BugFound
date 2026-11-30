@@ -1,6 +1,6 @@
 use bugfound_desktop_core::dto::{
-    AppError, AppResult, AppSnapshot, ApprovalSummary, AuditEventView, FindingSummary,
-    InvestigationView, ReportView, SessionSummary, TimelineItem,
+    AppError, AppResult, AppSnapshot, ApprovalSummary, AuditEventView, BudgetStatus,
+    FindingSummary, InvestigationView, ReportView, SessionSummary, TimelineItem,
 };
 use bugfound_desktop_core::runtime::{RuntimeEvent, RuntimeStatus};
 use bugfound_desktop_core::AppState;
@@ -22,6 +22,21 @@ fn session_history(
     session_id: String,
 ) -> AppResult<Vec<TimelineItem>> {
     bugfound_desktop_core::commands::session_history(&state, &session_id)
+}
+
+#[tauri::command]
+fn budget_status(state: tauri::State<'_, AppState>, session: String) -> AppResult<BudgetStatus> {
+    bugfound_desktop_core::commands::budget_status(&state, &session)
+}
+
+#[tauri::command]
+fn mode_set(state: tauri::State<'_, AppState>, mode: String) -> AppResult<String> {
+    bugfound_desktop_core::commands::mode_set(&state, mode)
+}
+
+#[tauri::command]
+fn model_set(state: tauri::State<'_, AppState>, model: String) -> AppResult<String> {
+    bugfound_desktop_core::commands::model_set(&state, model)
 }
 
 #[tauri::command]
@@ -139,7 +154,13 @@ fn runtime_decide(
     session: String,
     decision: String,
     channel: tauri::ipc::Channel<RuntimeEvent>,
+    approval_id: Option<String>,
 ) -> AppResult<()> {
+    // A decision must target the card the operator clicked. The core still
+    // resumes a session-level approval, so reject stale/mismatched ids here.
+    if let Some(id) = approval_id.as_deref() {
+        bugfound_desktop_core::commands::assert_pending_approval(&state, &session, id)?;
+    }
     let config = state
         .config
         .lock()
@@ -274,6 +295,9 @@ pub fn run() {
             app_ready,
             sessions_list,
             session_history,
+            budget_status,
+            mode_set,
+            model_set,
             approvals_list,
             findings_list,
             investigation_view,

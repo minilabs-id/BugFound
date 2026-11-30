@@ -3,6 +3,7 @@ import {
   isAppError,
   type AppSnapshot,
   type ApprovalSummary,
+  type BudgetStatus,
   type AuditEventView,
   type FindingSummary,
   type InvestigationView,
@@ -45,6 +46,20 @@ export function sessionDelete(sessionId: string): Promise<void> {
 
 export function sessionHistory(sessionId: string): Promise<TimelineItem[]> {
   return call<TimelineItem[]>("session_history", { sessionId });
+}
+
+export function budgetStatus(session: string): Promise<BudgetStatus> {
+  return call<BudgetStatus>("budget_status", { session });
+}
+
+/** Approval policy for the current and following turns: ask | full_auto. */
+export function modeSet(mode: string): Promise<string> {
+  return call<string>("mode_set", { mode });
+}
+
+/** Default model used by new turns, selected from the control row. */
+export function modelSet(model: string): Promise<string> {
+  return call<string>("model_set", { model });
 }
 
 export function approvalsList(sessionId: string): Promise<ApprovalSummary[]> {
@@ -141,10 +156,12 @@ export function runtimeDecide(
   session: string,
   decision: string,
   onEvent: (event: RuntimeEvent) => void,
+  approvalId?: string,
 ): Promise<void> {
   return call<void>("runtime_decide", {
     session,
     decision,
     channel: runtimeChannel(onEvent),
+    ...(approvalId ? { approvalId } : {}),
   });
 }

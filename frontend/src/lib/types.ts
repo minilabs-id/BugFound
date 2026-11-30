@@ -44,8 +44,25 @@ export interface AppSnapshot {
 
 export interface TimelineItem {
   id: string;
+  /** user | assistant | activity | system */
+  kind: string;
   role: string;
   text: string;
+  ts: string | null;
+  meta: string | null;
+}
+
+export interface BudgetStatus {
+  stepsUsed: number;
+  stepsMax: number;
+  toolCallsUsed: number;
+  toolCallsMax: number;
+  networkCallsUsed: number;
+  networkCallsMax: number;
+  callsInWindow: number;
+  rpmMax: number;
+  tokensUsed: number;
+  tokensMax: number;
 }
 
 export interface ApprovalSummary {

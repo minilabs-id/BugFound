@@ -237,11 +237,19 @@ fn settings_save(
     default_model: Option<String>,
 ) -> AppResult<()> {
     let base_url = base_url.trim().to_string();
-    let api_key = api_key.trim().to_string();
+    let mut api_key = api_key.trim().to_string();
+    // Keep the stored key when the field is left empty so an env:VAR config
+    // is never accidentally wiped by saving the dialog. A blank key is valid:
+    // resolve_api_key() only runs when the LLM is actually used.
     if api_key.is_empty() {
-        return Err(AppError::Config(
-            "API key wajib diisi (literal atau env:NAMA_VAR)".into(),
-        ));
+        let existing = state
+            .config
+            .lock()
+            .map_err(|error| AppError::Config(error.to_string()))?
+            .llm
+            .api_key
+            .clone();
+        api_key = existing;
     }
     let model = default_model
         .map(|value| value.trim().to_string())

@@ -4,6 +4,7 @@ import type { ApprovalSummary, TimelineItem } from "../../lib/types";
 import type { ViewMode } from "../../state/uiStore";
 import { ApprovalCard } from "../approvals/ApprovalCard";
 import { MessageText } from "./MessageText";
+import { isToolFailureText } from "../../lib/runtimeEvents";
 
 interface Props {
   messages: TimelineItem[];
@@ -15,10 +16,7 @@ interface Props {
   approvals: ApprovalSummary[];
   decide: (approval: ApprovalSummary, decision: "approve" | "deny") => void;
   onToggleViewMode: () => void;
-}
-
-function isToolFailure(text: string): boolean {
-  return text.startsWith("Gagal tool") || /^Tool (failed|error)/i.test(text);
+  onStartEngagement: () => void;
 }
 
 export function Timeline({
@@ -30,6 +28,7 @@ export function Timeline({
   approvals,
   decide,
   onToggleViewMode,
+  onStartEngagement,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -57,8 +56,13 @@ export function Timeline({
       </div>
 
       {visible.length === 0 && !stream && !busy && (
-        <div className="empty-state">
+        <div className="empty-state welcome-state">
           <span className="empty-icon"><Icon name="brand" size={28} /></span>
+          <h1>Welcome to BugFound</h1>
+          <p>Type a program URL to start an engagement, or send a message directly below.</p>
+          <button type="button" className="button primary" onClick={onStartEngagement}>
+            <Icon name="target" size={14} /> Start engagement
+          </button>
         </div>
       )}
 
@@ -76,7 +80,7 @@ export function Timeline({
               </details>
             );
           }
-          const tool = isToolFailure(item.text);
+          const tool = isToolFailureText(item.text);
           return (
             <div key={item.id} className={`message message-${tool ? "tool" : item.kind}`}>
               {!tool && item.kind !== "user" && (

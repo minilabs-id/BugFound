@@ -1,5 +1,5 @@
 import { Icon } from "../../components/Icon";
-import { formatBudget } from "../../lib/format";
+import { formatBudget, formatCount } from "../../lib/format";
 import type { BudgetStatus } from "../../lib/types";
 
 interface Props {
@@ -15,10 +15,6 @@ interface Props {
 function ratio(used: number, max: number): string {
   if (max === 0) return `${formatCount(used)} / unlimited`;
   return `${formatCount(used)} / ${formatBudget(max)}`;
-}
-
-function formatCount(value: number): string {
-  return new Intl.NumberFormat("en-US").format(value);
 }
 
 export function ControlRow({
@@ -70,8 +66,16 @@ export function ControlRow({
         </select>
       </label>
 
-      <span className="budget-meter mono" title={detail}>
-        <Icon name="gauge" size={12} /> {steps}
+      <span className="budget-meter" title={detail} role="img" aria-label={`Budget: ${detail}`}>
+        <Icon name="gauge" size={12} />
+        <span className="mono">{steps}</span>
+        {budget && budget.stepsMax > 0 && (
+          <span
+            className="budget-bar"
+            aria-hidden="true"
+            style={{ width: `${Math.min(100, (budget.stepsUsed / budget.stepsMax) * 100)}%` }}
+          />
+        )}
       </span>
 
       <button

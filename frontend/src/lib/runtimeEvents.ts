@@ -81,3 +81,21 @@ export function describeEvent(event: RuntimeEvent): string {
       return `event · ${String((event as { kind?: string }).kind ?? "unknown")}`;
   }
 }
+
+const TOOL_FAILURE_PREFIXES = [
+  "tool failed",
+  "tool error",
+  "gagal tool",
+  "tool",
+];
+
+/** True when a timeline item's text looks like a tool failure report.
+ *  Single source so the Timeline and any future surface share the same
+ *  vocabulary instead of each hardcoding prefixes. */
+export function isToolFailureText(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  return (
+    TOOL_FAILURE_PREFIXES.some((prefix) => lower.startsWith(prefix)) &&
+    /(fail|gagal|error|denied|reject)/i.test(text)
+  );
+}

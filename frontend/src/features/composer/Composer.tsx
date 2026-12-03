@@ -84,24 +84,22 @@ export function Composer({
             <Icon name={busy ? "stop" : "send"} size={16} />
           </button>
           <button
-            className="icon-button"
+            className="composer-text-button"
             type="button"
-            title="Start engagement from this URL"
-            aria-label="Start engagement"
+            title="Start engagement from this URL (uses the URL above)"
             onClick={onStartEngagement}
             disabled={busy || !input.trim()}
           >
-            <Icon name="target" size={16} />
+            <Icon name="target" size={16} /> Start
           </button>
           <button
-            className="icon-button"
+            className="composer-text-button"
             type="button"
             title="Steer the running turn (Enter)"
-            aria-label="Steer running turn"
             onClick={onSteer}
             disabled={!busy || !input.trim()}
           >
-            <Icon name="steer" size={16} />
+            <Icon name="steer" size={16} /> Steer
           </button>
         </div>
       </div>

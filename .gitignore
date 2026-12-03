@@ -18,3 +18,6 @@ __pycache__/
 # Node dependencies for local browser adapters and the Tauri frontend.
 node_modules/
 /frontend/dist/
+
+# Local tooling state (Minicode / harness), never part of the source tree.
+/.minicode/

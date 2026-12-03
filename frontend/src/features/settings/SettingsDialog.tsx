@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Dialog } from "../../components/Dialog";
 import { Icon, type IconName } from "../../components/Icon";
 import { modelsList, settingsSave } from "../../lib/ipc";
 import { errorMessage } from "../../lib/runtimeEvents";
@@ -30,6 +31,14 @@ export function SettingsDialog({ settings, theme, setTheme, onClose }: Props) {
   const [models, setModels] = useState<string[]>([]);
   const [modelsState, setModelsState] = useState<"idle" | "loading" | "error">("idle");
 
+  // Secret policy hint shown under the API key input.
+  const keySourceLabel =
+    settings.apiKeySource === "literal"
+      ? "A literal key is stored on disk. Prefer env:VAR."
+      : settings.apiKeySource === "env"
+        ? "Using an environment variable. Leave blank to keep it."
+        : "No key configured. Use env:VAR or a literal key.";
+
   const loadModels = async () => {
     setModelsState("loading");
     try {
@@ -58,23 +67,16 @@ export function SettingsDialog({ settings, theme, setTheme, onClose }: Props) {
   };
 
   return (
-    <div className="dialog-backdrop" role="presentation" onClick={onClose}>
-      <section
-        className="settings-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Settings"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div className="dialog-header">
-          <div className="dialog-title">
-            <Icon name="settings" size={17} />
-            <h2>Settings</h2>
-          </div>
-          <button type="button" className="icon-button ghost" aria-label="Close settings" onClick={onClose}>
-            <Icon name="close" size={16} />
-          </button>
+    <Dialog title="Settings" onClose={onClose}>
+      <div className="dialog-header">
+        <div className="dialog-title">
+          <Icon name="settings" size={17} />
+          <h2>Settings</h2>
         </div>
+        <button type="button" className="icon-button ghost" aria-label="Close settings" onClick={onClose}>
+          <Icon name="close" size={16} />
+        </button>
+      </div>
 
         <div className="settings-form">
           <label className="field">
@@ -103,9 +105,7 @@ export function SettingsDialog({ settings, theme, setTheme, onClose }: Props) {
                 <Icon name={showKey ? "eyeOff" : "eye"} size={15} />
               </button>
             </span>
-            {settings.apiKeySource === "literal" && (
-              <span className="form-status err">A literal key is stored on disk. Prefer env:VAR.</span>
-            )}
+            <span className="form-status">{keySourceLabel}</span>
           </label>
 
           <div className="field">
@@ -158,7 +158,6 @@ export function SettingsDialog({ settings, theme, setTheme, onClose }: Props) {
             <Icon name="check" size={14} /> {saveState === "saving" ? "Saving…" : "Save"}
           </button>
         </div>
-      </section>
-    </div>
+      </Dialog>
   );
 }

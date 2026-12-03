@@ -32,6 +32,7 @@ import { Timeline } from "./features/timeline/Timeline";
 import { Composer } from "./features/composer/Composer";
 import { Rail } from "./features/rail/Rail";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
+import { ReportViewer } from "./features/report/ReportViewer";
 import { ShortcutsOverlay } from "./features/shortcuts/ShortcutsOverlay";
 import "./styles/tokens.css";
 import "./styles/global.css";
@@ -76,6 +77,7 @@ export default function App() {
   });
   const [approvals, setApprovals] = useState<ApprovalSummary[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [reportSession, setReportSession] = useState<string | null>(null);
   const [messages, setMessages] = useState<{ id: string; kind: string; role: string; text: string; ts: string | null; meta: string | null }[]>([]);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [creatingSession, setCreatingSession] = useState(false);
@@ -83,10 +85,12 @@ export default function App() {
   const [stream, setStream] = useState<string | null>(null);
   const [budget, setBudget] = useState<BudgetStatus | null>(null);
   const [models, setModels] = useState<string[]>([]);
+  const [retrying, setRetrying] = useState(false);
 
   const turnActiveRef = useRef(false);
   const turnSessionRef = useRef<string | null>(null);
   const actionsRef = useRef({ newSession: async () => {}, stopTurn: () => {} });
+  const autoRetryRef = useRef({ count: 0, last: 0 });
 
   const { status: runStatus, events } = runtime;
   const activeSession = pendingNew
@@ -161,6 +165,20 @@ export default function App() {
   // the composer back to "send" while an optimistic turn is in flight.
   useEffect(() => {
     const timer = window.setInterval(() => {
+      if (connection === "error") {
+        // The core handshake failed; try to recover automatically instead of
+        // leaving the user on a dead screen — but back off and cap the retries
+        // so a dead core doesn't hammer appReady() over IPC forever. A manual
+        // Retry button in the error state resets the counter.
+        const now = Date.now();
+        const elapsed = now - autoRetryRef.current.last;
+        const gapMs = Math.min(2000 * 2 ** autoRetryRef.current.count, 30_000);
+        if (elapsed >= gapMs && autoRetryRef.current.count < 12) {
+          autoRetryRef.current.count += 1;
+          autoRetryRef.current.last = now;
+          void initialize();
+        }
+      }
       runtimeStatus()
         .then((status) =>
           setRuntime((current) => {
@@ -186,7 +204,7 @@ export default function App() {
       }
     }, 1500);
     return () => window.clearInterval(timer);
-  }, [activeSession, reportError]);
+  }, [activeSession, connection, initialize, reportError]);
 
   useEffect(() => {
     let active = true;
@@ -257,6 +275,18 @@ export default function App() {
     }
   };
 
+  const retryConnection = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    autoRetryRef.current.count = 0;
+    autoRetryRef.current.last = 0;
+    try {
+      await initialize();
+    } finally {
+      setRetrying(false);
+    }
+  };
+
   const submit = () => {
     if (runStatus.busy) {
       stopTurn();
@@ -298,6 +328,10 @@ export default function App() {
   const deleteSession = async (id: string) => {
     if (pendingDelete !== id) {
       setPendingDelete(id);
+      // Arm expires after a few seconds; the user must confirm while armed.
+      window.setTimeout(() => {
+        setPendingDelete((current) => (current === id ? null : current));
+      }, 4000);
       return;
     }
     setPendingDelete(null);
@@ -414,6 +448,11 @@ export default function App() {
           </button>
           <span className="session-header-title" title={activeTitle}>{activeTitle}</span>
           <span className="header-spacer" />
+          {runStatus.busy && activeSession && (
+            <span className="chip chip-running" title={`Running in session ${activeSession.slice(0, 8)}`}>
+              <Icon name="core" size={12} /> {runStatus.activeSession && runStatus.activeSession !== activeSession ? "Turn running elsewhere" : "Running"}
+            </span>
+          )}
           {!railOpen && (
             <button
               type="button"
@@ -460,6 +499,9 @@ export default function App() {
               <Icon name="alert" size={32} />
               <h1>Core connection failed</h1>
               <p>{error}</p>
+              <button type="button" className="button primary" onClick={() => void retryConnection()} disabled={retrying}>
+                <Icon name="core" size={14} /> {retrying ? "Retrying…" : "Retry connection"}
+              </button>
             </div>
           </div>
         ) : (
@@ -472,6 +514,7 @@ export default function App() {
             approvals={sessionApprovals}
             decide={decide}
             onToggleViewMode={toggleViewMode}
+            onStartEngagement={startEngagement}
           />
         )}
 
@@ -494,8 +537,19 @@ export default function App() {
         />
       </main>
 
-      <Rail open={railOpen} findings={findings} approvals={approvals} decide={decide} onToggle={toggleRail} />
+      <Rail
+        open={railOpen}
+        findings={findings}
+        approvals={approvals}
+        decide={decide}
+        onToggle={toggleRail}
+        onOpenReport={() => activeSession && setReportSession(activeSession)}
+        hasReport={findings.length > 0}
+      />
 
+      {reportSession && (
+        <ReportViewer sessionId={reportSession} onClose={() => setReportSession(null)} />
+      )}
       {settingsOpen && snapshot && (
         <SettingsDialog
           settings={snapshot.settings}

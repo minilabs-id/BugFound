@@ -8,15 +8,20 @@ interface Props {
   approvals: ApprovalSummary[];
   decide: (approval: ApprovalSummary, decision: "approve" | "deny") => void;
   onToggle: () => void;
+  onOpenReport: () => void;
+  hasReport: boolean;
 }
 
-export function Rail({ open, findings, approvals, decide, onToggle }: Props) {
+export function Rail({ open, findings, approvals, decide, onToggle, onOpenReport, hasReport }: Props) {
   if (!open) return null;
 
   return (
     <aside className="rail" aria-label="Session details">
       <div className="rail-header">
         <span className="section-label">Session</span>
+        <button type="button" className="icon-button ghost" title="View report" aria-label="View report" onClick={onOpenReport} disabled={!hasReport}>
+          <Icon name="finding" size={14} />
+        </button>
         <button
           type="button"
           className="icon-button ghost"

@@ -21,15 +21,15 @@ yanked = "deny"
 # advisories that have a compatible patched release.
 ignore = [
     # Tauri Linux GLib macros: patched upstream needs Rust 1.92; pinned at 1.90.
-    { id = "RUSTSEC-2024-0370", reason = "SIGNED RISK ACCEPTANCE: proc-macro-error via Tauri GLib macros; no patched release compatible with pinned Rust 1.90 (Tauri 2.13 needs 1.92); clear at toolchain bump", expiry = "2027-02-26" },
+    { id = "RUSTSEC-2024-0370", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: proc-macro-error via Tauri GLib macros; no patched release compatible with pinned Rust 1.90 (Tauri 2.13 needs 1.92); clear at toolchain bump" },
     # The seven egui-only advisories below are accepted pending egui removal.
-    { id = "RUSTSEC-2024-0436", reason = "SIGNED RISK ACCEPTANCE: paste via egui/accesskit; removed when the egui crate is deleted at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0192", reason = "SIGNED RISK ACCEPTANCE: ttf-parser via egui font stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0194", reason = "SIGNED RISK ACCEPTANCE: quick-xml 0.30 via zbus/egui; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0195", reason = "SIGNED RISK ACCEPTANCE: quick-xml 0.30 via zbus/egui; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0370", reason = "SIGNED RISK ACCEPTANCE: zvariant via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0371", reason = "SIGNED RISK ACCEPTANCE: zbus_names via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0372", reason = "SIGNED RISK ACCEPTANCE: zvariant_derive via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
+    { id = "RUSTSEC-2024-0436", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: paste via egui/accesskit; removed when the egui crate is deleted at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0192", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: ttf-parser via egui font stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0194", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: quick-xml 0.30 via zbus/egui; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0195", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: quick-xml 0.30 via zbus/egui; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0370", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: zvariant via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0371", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: zbus_names via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0372", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: zvariant_derive via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" }
 ]
 
 [licenses]

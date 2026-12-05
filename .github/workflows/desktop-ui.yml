@@ -109,3 +109,5 @@ jobs:
           pnpm --dir frontend build
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p bugfound-app
+        env:
+          BUGFOUND_SKIP_FRONTEND_BUILD: "1"

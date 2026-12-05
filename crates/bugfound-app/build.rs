@@ -31,12 +31,12 @@ fn main() {
 
             match result {
                 Ok(status) if status.success() => {}
-                Ok(status) => println!(
-                    "cargo:warning=frontend build (`pnpm --dir {} build`) exited with {status}; continuing with the existing dist",
+                Ok(status) => panic!(
+                    "frontend build (`pnpm --dir {} build`) exited with {status}",
                     frontend_dir.display()
                 ),
-                Err(err) => println!(
-                    "cargo:warning=could not start pnpm for `{}`: {err}; continuing with the existing dist",
+                Err(err) => panic!(
+                    "could not start pnpm for `{}`: {err}",
                     frontend_dir.display()
                 ),
             }

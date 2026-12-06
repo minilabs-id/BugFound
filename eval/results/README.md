@@ -23,11 +23,11 @@ eval/results/<target-id>/
 └── run.log         # stdout/stderr of the engagement
 ```
 
-`eval/run_benchmark.ps1 -Execute` produces this layout. It exports SQLite
-`trace_events` with `eval/export_trace.py`, joins the engagement's
-`workspace/replay-<id>.jsonl`, and invokes `python eval/score.py --manifest
-<manifest.json> --replay <replay.jsonl> --json`. A run without a replay log is
-not a valid result.
+An operator produces this layout by hand after a desktop-app engagement: export
+SQLite `trace_events` with `eval/export_trace.py`, save the report/log the app
+wrote, join the engagement's `workspace/replay-<id>.jsonl`, then invoke
+`python eval/score.py --manifest <manifest.json> --replay <replay.jsonl> --json`.
+A run without a replay log is not a valid result.
 
 ## Recompute a score
 

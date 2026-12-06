@@ -1,8 +1,9 @@
-//! Desktop configuration, shared by every surface. Moved out of the egui
-//! desktop crate so the Tauri shell and the CLI can use the same types.
+//! Desktop configuration, shared by every surface. Moved out of the removed
+//! egui desktop crate so the Tauri shell, its tests and the evaluation tooling
+//! all read one definition.
 //!
-//! This is byte-compatible with `config/bugfound.example.toml` and with the
-//! CLI `[policy]` budget aliases.
+//! This is byte-compatible with `config/bugfound.example.toml` and keeps the
+//! historical `[policy]` budget aliases.
 
 use anyhow::{anyhow, Context, Result};
 use bugfound_policy::Mode;
@@ -115,7 +116,7 @@ pub struct AgentCfg {
     pub max_steps: usize,
     pub system_prompt: Option<String>,
     /// Legacy alias for `system_prompt`, preserved so settings saves cannot
-    /// silently drop a key the CLI still accepts.
+    /// silently drop a key an older config file still carries.
     #[serde(default)]
     pub system: Option<String>,
     pub max_tool_calls: usize,
@@ -586,7 +587,7 @@ pub fn loopback_trusted_targets_warning(config: &AppConfig) -> Option<String> {
     }
 }
 
-// Kept byte-for-byte identical to the CLI config parity test.
+// Kept byte-for-byte identical to the settings round-trip parity test.
 #[cfg(test)]
 pub(crate) const POLICY_CONFIG: &str = r#"
 [llm]
@@ -669,7 +670,7 @@ allow_intrusive = true
     }
 
     #[test]
-    fn policy_section_matches_cli_layout() {
+    fn policy_section_round_trips_all_budget_keys() {
         let cfg: AppConfig = toml::from_str(POLICY_CONFIG).expect("parse config");
         cfg.validate().expect("validate config");
         assert_eq!(cfg.policy.allowed_tools, ["http_request", "dns_lookup"]);
@@ -767,7 +768,7 @@ allow_intrusive = true
     }
 
     #[test]
-    fn egui_save_preserves_authorization_oob_and_llm_planning() {
+    fn settings_save_preserves_authorization_oob_and_llm_planning() {
         const TEXT: &str = r#"
 [llm]
 api_key = "test-key"

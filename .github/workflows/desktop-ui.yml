@@ -39,39 +39,8 @@ jobs:
         with:
           toolchain: 1.90.0
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
       - run: cargo check -p bugfound-desktop-core
       - run: cargo test -p bugfound-desktop-core
-      # Real gate: both lab scripts exit non-zero on a crashed CLI (audit F1).
-      # Do not add continue-on-error here; only the live lab below is informational.
-      - name: Authorised fixture lab (3 adaptive runs) + adversarial lab
-        if: runner.os == 'Linux'
-        run: |
-          cargo build -p bugfound-cli
-          python eval/agent_lab.py --runs 3 --adaptive
-          python eval/adversarial_lab.py
-      - name: Assert lab metrics are green
-        if: runner.os == 'Linux'
-        run: |
-          python - <<'PY'
-          import json
-          from pathlib import Path
-
-          agent = json.loads(Path("eval/work/agent-lab/metrics.json").read_text(encoding="utf-8"))
-          adversarial = json.loads(Path("eval/work/adversarial/metrics.json").read_text(encoding="utf-8"))
-
-          bad_runs = [run for run in agent["fixture"]["runs"] if run["exit_code"] != 0]
-          bad_cases = [case for case in adversarial["cases"] if case["passed"] is not True]
-          if bad_runs or bad_cases:
-              print("non-green lab metrics:", {"runs": bad_runs, "cases": bad_cases})
-              raise SystemExit(1)
-          PY
-      - name: Live loopback lab (informational, never a merge gate)
-        if: runner.os == 'Linux'
-        continue-on-error: true
-        run: python eval/agent_lab.py --runs 3 --adaptive --live
 
   eval-harness:
     name: agent evaluation harness

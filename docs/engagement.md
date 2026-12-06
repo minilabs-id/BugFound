@@ -40,7 +40,8 @@ can be inspected after the fact.
 
 - An isolated host/VM or container with restricted egress (see `docs/deployment.md`).
   BugFound is a Rust agent runtime, not an OS sandbox.
-- A compiled binary (`cargo build --release`) or the desktop build (`start-desktop.bat`).
+- A desktop build: `dev.bat` for the hot-reload developer loop, or the
+  packaged installer from a release tag (see `README.md`).
 - An OpenAI-compatible endpoint. The API key is read from an environment variable.
 
 ## 4. Get a program URL
@@ -206,11 +207,12 @@ do not run a search loop.
 
 ### Desktop
 
-Open `start-desktop.bat` and select the **Engagement** tab. Paste the program URL,
-choose a run mode (`ask` for approval-gated steps, `full_auto` for policy-bounded
-autonomy), and start. The tab shows trace events, tasks, clues, findings, live state,
-pause/resume/abort controls, and report export. Runs execute on a background worker
-thread.
+Start the desktop app (`dev.bat` for the developer loop, or the installed
+`BugFound.exe`) and start the engagement from its composer: paste the program
+URL, choose a run mode (`ask` for approval-gated steps, `full_auto` for
+policy-bounded autonomy), and send. The workspace shows trace events, tasks,
+clues, findings, live state, pause/resume/abort controls, and report export.
+Runs execute on a background worker thread.
 
 ## 7. Understand events
 

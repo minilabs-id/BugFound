@@ -30,8 +30,6 @@ claim is made for public targets.
 | `bugfound-engagement` | Brief ingestion, ROE classification, WSTG planning, role-scoped runs, finding verification, report building. |
 | `bugfound-proxy` | Bounded HTTP/CONNECT intercepting proxy with a scope gate. |
 | `bugfound-collaborator` | Self-hosted HTTP/DNS interaction listener for OOB checks. |
-| `bugfound-cli` | Command-line interface. |
-| `bugfound-desktop` | Legacy Windows desktop interface (egui/eframe); removed when the new shell reaches parity. |
 | `bugfound-desktop-core` | Shared desktop state, config and redacted view models used by the shell. |
 | `bugfound-app` | New Tauri 2 desktop shell; renders the React frontend in `frontend/`. |
 
@@ -75,35 +73,56 @@ scope and operator-approval controls still apply.
   pre-flight with no store lookup; it is not evidence validation.
 - **Report**: a canonical Markdown renderer writes Executive Summary, Scope &
   ROE, Methodology, Findings, Coverage, Timeline and Appendices into the
-  workspace. Redaction is applied at report and CLI output boundaries.
+  workspace. Redaction is applied at report and UI output boundaries.
 
-## Interfaces
+## Running BugFound
 
-```sh
-bugfound init --force
-bugfound engage --url <url> --cwd ./engagement
-bugfound engage --brief-file brief.txt --cwd ./engagement --brief-only
-bugfound engage --url <url> --platform hackerone --api-key-env H1_TOKEN
-bugfound engagement --id <id> --status|--pause|--resume|--abort
-bugfound engagement --id <id> --resume --revalidate-brief
-bugfound authorize --url <url> --content-hash <sha> --rule <line> --operator <name>
-bugfound receipt add --program-url <url> --brief-content-hash <sha> --scope-version <v> --terms-hash <sha> --operator <name> --expires-at <iso>
-bugfound receipt list --program-url <url>
-bugfound run --goal "..." --cwd ./engagement
-bugfound resume --session <id> --approve|--deny
-bugfound sessions|logs|findings|assets|artifacts|report|status|approvals
-bugfound hypothesis --session <id> --add "..."
-bugfound plan|tokens|tools|doctor|verify-log --session <id>
-bugfound scope-import --file brief.txt --program "Acme"
+There is exactly one user interface: the Tauri 2 desktop app in
+`crates/bugfound-app` plus the React frontend in `frontend/`. There is no CLI
+and no second (egui) shell; ADR-010 records that decision.
+
+### Developer loop (hot reload)
+
+```bat
+dev.bat
 ```
 
-The desktop interface is being replaced by a Tauri 2 + React shell (ADR-009;
-plan in `docs/roadmap/DESKTOP_UI_OVERHAUL.md`). The legacy egui build is still
-available through `start-desktop.bat` until the new shell reaches feature
-parity. The new shell is built with `cargo build -p bugfound-app` after
-`pnpm --dir frontend build`; it loads `bugfound.toml` through
-`bugfound-desktop-core`, and the webview only sees redacted view models.
-Configuration is documented in `config/bugfound.example.toml`.
+That is the equivalent of `bun run dev`: it starts the Vite dev server on port
+1420, compiles the Rust shell and opens the window. Edits under `frontend/`
+reload instantly through Vite HMR; edits in Rust rebuild and relaunch the
+window. `dev.bat info` prints the toolchain/project report without launching.
+
+The same loop without the wrapper, in two terminals:
+
+```sh
+corepack pnpm --dir frontend dev        # terminal 1: Vite + HMR
+cargo run -p bugfound-app               # terminal 2: Rust shell, debug build
+```
+
+`tauri dev`, which drives both sides itself (including automatic Rust rebuild
+on save), is what `dev.bat` runs: `frontend\node_modules\.bin\tauri.CMD dev`
+from `crates/bugfound-app`.
+
+### Packaged build
+
+```sh
+corepack pnpm --dir frontend install && corepack pnpm --dir frontend build
+cd crates/bugfound-app && ..\..\frontend\node_modules\.bin\tauri.CMD build
+```
+
+Or just push a `v*` tag: `.github/workflows/release.yml` builds the frontend,
+bundles the installers (MSI/NSIS on Windows, deb/rpm/AppImage on Linux) and
+attaches them to a **draft** GitHub release. Nothing is published until code
+signing and macOS notarization are configured.
+
+### Configuration
+
+The app reads `bugfound.toml` from the per-user config directory
+(`%APPDATA%\BugFound\bugfound.toml` on Windows) and falls back to the current
+directory; the SQLite database defaults to
+`%LOCALAPPDATA%\BugFound\bugfound.db`. Every key, including the scope and ROE
+sections, is documented in `config/bugfound.example.toml`. Settings saved from
+the UI are merged into the existing file, so unknown keys are preserved.
 
 ## Verification
 
@@ -127,10 +146,10 @@ is pinned to `1.90.0` in `rust-toolchain.toml`.
 
 ## Evaluation
 
-`eval/` contains a scorer, a trace exporter, lab fixtures and Windows driver
-scripts. `eval/results/example-synthetic` is invented data used to check the
-scorer's arithmetic. No effectiveness number is recorded in this repository.
-See `eval/README.md` and `docs/evaluation.md`.
+`eval/` contains a scorer, a trace exporter, an evaluator and local fixtures.
+`eval/results/example-synthetic` is invented data used to check the scorer's
+arithmetic. No effectiveness number is recorded in this repository. See
+`eval/README.md` and `docs/evaluation.md`.
 
 ## Scope boundaries
 

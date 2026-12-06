@@ -27,7 +27,7 @@ import type {
   RuntimeEvent,
 } from "./lib/types";
 import { applyRuntimeEvent, errorMessage, type RuntimeUiState } from "./lib/runtimeEvents";
-import { Sidebar } from "./features/sidebar/Sidebar";
+import { looksLikeTargetUrl } from "./lib/format";import { Sidebar } from "./features/sidebar/Sidebar";
 import { Timeline } from "./features/timeline/Timeline";
 import { Composer } from "./features/composer/Composer";
 import { Rail } from "./features/rail/Rail";
@@ -223,6 +223,9 @@ export default function App() {
   useEffect(() => {
     modelsList().then(setModels).catch(() => setModels([]));
   }, []);
+  const reloadModels = () => {
+    modelsList().then(setModels).catch(() => setModels([]));
+  };
 
   const newSession = async () => {
     if (creatingSession) return;
@@ -270,21 +273,13 @@ export default function App() {
     setStopping(false);
     setRuntime((current) => ({ ...current, status: { ...current.status, busy: true } }));
     setPendingNew(false);
-    const request = activeSession
-      ? runtimeChatSend(activeSession, text, workspace, handleEvent)
-      : runtimeChat(text, handleEvent);
+    // A bare target URL starts an engagement; anything else is a chat turn.
+    const request = looksLikeTargetUrl(text)
+      ? engagementStart(text, workspace, handleEvent)
+      : activeSession
+        ? runtimeChatSend(activeSession, text, workspace, handleEvent)
+        : runtimeChat(text, handleEvent);
     request.catch((error: unknown) => reportError(error, { sessionId: activeSession }));
-  };
-
-  const startEngagement = () => {
-    const url = input.trim();
-    if (!url || runStatus.busy) return;
-    setInput("");
-    turnActiveRef.current = true;
-    setStopping(false);
-    setRuntime((current) => ({ ...current, status: { ...current.status, busy: true } }));
-    setPendingNew(false);
-    engagementStart(url, workspace, handleEvent).catch((error: unknown) => reportError(error));
   };
 
   const steer = () => {
@@ -391,13 +386,11 @@ export default function App() {
           approvals={approvals}
           pendingDelete={pendingDelete}
           creatingSession={creatingSession}
-          open={sidebarOpen}
           onSelect={(id) => { setPendingNew(false); setSelectedSession(id); }}
           onNew={() => void newSession()}
           onDelete={(id) => void deleteSession(id)}
           onSettings={() => setSettingsOpen(true)}
           onShortcuts={() => setShortcutsOpen(true)}
-          onToggleSidebar={toggleSidebar}
         />
       )}
 
@@ -486,15 +479,14 @@ export default function App() {
           setInput={setInput}
           onModeChange={changeMode}
           onModelChange={changeModel}
+          onReloadModels={reloadModels}
           onSubmit={submit}
-          onStartEngagement={startEngagement}
           onSteer={steer}
           onStop={stopTurn}
-          onOpenSettings={() => setSettingsOpen(true)}
         />
       </main>
 
-      <Rail open={railOpen} findings={findings} approvals={approvals} decide={decide} onToggle={toggleRail} />
+      <Rail open={railOpen} findings={findings} />
 
       {settingsOpen && snapshot && (
         <SettingsDialog

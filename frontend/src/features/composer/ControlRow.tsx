@@ -9,7 +9,7 @@ interface Props {
   budget: BudgetStatus | null;
   onModeChange: (mode: string) => void;
   onModelChange: (model: string) => void;
-  onOpenSettings: () => void;
+  onReloadModels: () => void;
 }
 
 function ratio(used: number, max: number): string {
@@ -21,6 +21,7 @@ function formatCount(value: number): string {
   return new Intl.NumberFormat("en-US").format(value);
 }
 
+/** The only place approval policy, model and budget are changed. */
 export function ControlRow({
   mode,
   models,
@@ -28,7 +29,7 @@ export function ControlRow({
   budget,
   onModeChange,
   onModelChange,
-  onOpenSettings,
+  onReloadModels,
 }: Props) {
   const steps = budget ? ratio(budget.stepsUsed, budget.stepsMax) : "—";
   const tokens = budget ? ratio(budget.tokensUsed, budget.tokensMax) : "—";
@@ -70,19 +71,19 @@ export function ControlRow({
         </select>
       </label>
 
-      <span className="budget-meter mono" title={detail}>
-        <Icon name="gauge" size={12} /> {steps}
-      </span>
-
       <button
         type="button"
         className="icon-button ghost"
-        title="Open settings"
-        aria-label="Open settings"
-        onClick={onOpenSettings}
+        title="Reload models from the provider"
+        aria-label="Reload models from the provider"
+        onClick={onReloadModels}
       >
-        <Icon name="settings" size={14} />
+        <Icon name="core" size={14} />
       </button>
+
+      <span className="budget-meter mono" title={detail}>
+        <Icon name="gauge" size={12} /> {steps}
+      </span>
     </div>
   );
 }

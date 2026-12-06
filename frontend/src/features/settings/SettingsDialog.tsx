@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Icon, type IconName } from "../../components/Icon";
-import { modelsList, settingsSave } from "../../lib/ipc";
+import { settingsSave } from "../../lib/ipc";
 import { errorMessage } from "../../lib/runtimeEvents";
 import type { SettingsSnapshot } from "../../lib/types";
 import { useAppStore, type Theme } from "../../state/appStore";
@@ -20,36 +20,23 @@ const THEMES: { value: Theme; icon: IconName; label: string }[] = [
   { value: "dark", icon: "moon", label: "Dark" },
 ];
 
+/**
+ * Provider credentials and appearance only. The model picker lives in the
+ * control row next to the composer, so it is not repeated here.
+ */
 export function SettingsDialog({ settings, theme, setTheme, onClose }: Props) {
   const [baseUrl, setBaseUrl] = useState(settings.baseUrl || "https://api.openai.com");
   const [apiKey, setApiKey] = useState(settings.apiKeyHint);
-  const [model, setModel] = useState(settings.defaultModel ?? "");
   const [showKey, setShowKey] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [saveError, setSaveError] = useState("");
-  const [models, setModels] = useState<string[]>([]);
-  const [modelsState, setModelsState] = useState<"idle" | "loading" | "error">("idle");
-
-  const loadModels = async () => {
-    setModelsState("loading");
-    try {
-      setModels(await modelsList());
-      setModelsState("idle");
-    } catch {
-      setModels([]);
-      setModelsState("error");
-    }
-  };
-
-  useEffect(() => { void loadModels(); }, []);
 
   const save = async () => {
     setSaveState("saving");
     setSaveError("");
     try {
-      await settingsSave(baseUrl, apiKey, model || null);
+      await settingsSave(baseUrl, apiKey, settings.defaultModel ?? null);
       await useAppStore.getState().initialize();
-      void loadModels();
       setSaveState("saved");
     } catch (error) {
       setSaveState("error");
@@ -107,28 +94,6 @@ export function SettingsDialog({ settings, theme, setTheme, onClose }: Props) {
               <span className="form-status err">A literal key is stored on disk. Prefer env:VAR.</span>
             )}
           </label>
-
-          <div className="field">
-            <span className="field-label"><Icon name="model" size={14} /> Model</span>
-            <span className="field-input-wrap">
-              <select value={model} onChange={(event) => setModel(event.target.value)}>
-                <option value="">Auto (discovery)</option>
-                {models.map((id) => <option key={id} value={id}>{id}</option>)}
-                {model && !models.includes(model) && <option value={model}>{model} (saved)</option>}
-              </select>
-              <button
-                type="button"
-                className="icon-button ghost"
-                title="Reload models from provider"
-                aria-label="Reload models from provider"
-                onClick={() => void loadModels()}
-                disabled={modelsState === "loading"}
-              >
-                <Icon name="core" size={15} />
-              </button>
-            </span>
-            {modelsState === "error" && <span className="form-status err">Could not load models.</span>}
-          </div>
 
           <div className="field">
             <span className="field-label"><Icon name="monitor" size={14} /> Theme</span>

@@ -1,31 +1,22 @@
 import { Icon } from "../../components/Icon";
-import type { ApprovalSummary, FindingSummary } from "../../lib/types";
-import { ApprovalCard } from "../approvals/ApprovalCard";
+import type { FindingSummary } from "../../lib/types";
 
 interface Props {
   open: boolean;
   findings: FindingSummary[];
-  approvals: ApprovalSummary[];
-  decide: (approval: ApprovalSummary, decision: "approve" | "deny") => void;
-  onToggle: () => void;
 }
 
-export function Rail({ open, findings, approvals, decide, onToggle }: Props) {
+/**
+ * Session rail. Approvals live inline in the timeline next to the message they
+ * belong to, so this panel carries findings only — one surface per fact.
+ */
+export function Rail({ open, findings }: Props) {
   if (!open) return null;
 
   return (
     <aside className="rail" aria-label="Session details">
       <div className="rail-header">
         <span className="section-label">Session</span>
-        <button
-          type="button"
-          className="icon-button ghost"
-          title="Hide session rail"
-          aria-label="Hide session rail"
-          onClick={onToggle}
-        >
-          <Icon name="close" size={14} />
-        </button>
       </div>
 
       <section className="rail-card">
@@ -40,13 +31,6 @@ export function Rail({ open, findings, approvals, decide, onToggle }: Props) {
             {finding.tlpLabel && <span className="finding-tlp">{finding.tlpLabel}</span>}
           </div>
         )) : <p className="rail-empty">No findings yet.</p>}
-      </section>
-
-      <section className="rail-card">
-        <h2 className="rail-title"><Icon name="alert" size={13} /> Needs a decision</h2>
-        {approvals.length ? approvals.map((approval) => (
-          <ApprovalCard key={approval.id} approval={approval} decide={decide} />
-        )) : <p className="rail-empty">Nothing waiting.</p>}
       </section>
     </aside>
   );

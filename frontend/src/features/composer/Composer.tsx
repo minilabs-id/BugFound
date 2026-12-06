@@ -14,13 +14,17 @@ interface Props {
   setInput: (value: string) => void;
   onModeChange: (mode: string) => void;
   onModelChange: (model: string) => void;
+  onReloadModels: () => void;
   onSubmit: () => void;
-  onStartEngagement: () => void;
   onSteer: () => void;
   onStop: () => void;
-  onOpenSettings: () => void;
 }
 
+/**
+ * One input, one action. Enter sends a message (or steers the running turn),
+ * a bare target URL starts an engagement, and the single button turns into
+ * Stop while a turn runs — no second button for the same intent.
+ */
 export function Composer({
   mode,
   models,
@@ -32,11 +36,10 @@ export function Composer({
   setInput,
   onModeChange,
   onModelChange,
+  onReloadModels,
   onSubmit,
-  onStartEngagement,
   onSteer,
   onStop,
-  onOpenSettings,
 }: Props) {
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey) {
@@ -60,7 +63,7 @@ export function Composer({
         budget={budget}
         onModeChange={onModeChange}
         onModelChange={onModelChange}
-        onOpenSettings={onOpenSettings}
+        onReloadModels={onReloadModels}
       />
       <div className="composer-box">
         <textarea
@@ -68,7 +71,7 @@ export function Composer({
           value={input}
           onChange={(event) => setInput(event.target.value)}
           onKeyDown={onKeyDown}
-          placeholder="Message BugFound…"
+          placeholder="Message BugFound, or paste a target URL to start an engagement…"
           aria-label="Message BugFound"
           rows={2}
         />
@@ -82,26 +85,6 @@ export function Composer({
             disabled={stopping || (!busy && !input.trim())}
           >
             <Icon name={busy ? "stop" : "send"} size={16} />
-          </button>
-          <button
-            className="icon-button"
-            type="button"
-            title="Start engagement from this URL"
-            aria-label="Start engagement"
-            onClick={onStartEngagement}
-            disabled={busy || !input.trim()}
-          >
-            <Icon name="target" size={16} />
-          </button>
-          <button
-            className="icon-button"
-            type="button"
-            title="Steer the running turn (Enter)"
-            aria-label="Steer running turn"
-            onClick={onSteer}
-            disabled={!busy || !input.trim()}
-          >
-            <Icon name="steer" size={16} />
           </button>
         </div>
       </div>

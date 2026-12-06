@@ -66,16 +66,15 @@ select:focus-visible {
   height: 30px;
   padding: 0;
   background: var(--surface-2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-sm);
   color: var(--muted);
   cursor: pointer;
-  transition: color var(--duration), border-color var(--duration), background var(--duration);
+  transition: color var(--duration), background var(--duration);
 }
 
 .icon-button:hover:not(:disabled) {
-  color: var(--text);
-  border-color: var(--accent);
+  color: var(--text);
 }
 
 .icon-button:disabled {
@@ -84,8 +83,7 @@ select:focus-visible {
 }
 
 .icon-button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent);
   color: #fff;
 }
 
@@ -95,8 +93,7 @@ select:focus-visible {
 }
 
 .icon-button.danger {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger);
   color: #fff;
 }
 
@@ -106,8 +103,7 @@ select:focus-visible {
 }
 
 .icon-button.ghost {
-  background: none;
-  border-color: transparent;
+  background: none;
 }
 
 .button {
@@ -117,19 +113,17 @@ select:focus-visible {
   gap: 6px;
   padding: 6px var(--space-3);
   background: var(--surface-2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-sm);
   color: var(--text);
   cursor: pointer;
 }
 
-.button:hover {
-  border-color: var(--accent);
+.button:hover {
 }
 
 .button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent);
   color: #fff;
 }
 
@@ -145,7 +139,7 @@ select:focus-visible {
 
 input {
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-sm);
   padding: var(--space-2);
   min-width: 0;
@@ -158,7 +152,7 @@ input {
   gap: var(--space-3);
   padding: var(--space-3);
   background: var(--surface);
-  border-right: 1px solid var(--border);
+  border-right: 0;
   min-width: 0;
 }
 
@@ -178,10 +172,9 @@ input {
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  background: linear-gradient(135deg, var(--accent), var(--accent-soft));
-  color: #fff;
+  background: none;
+  color: var(--text);
 }
-
 .new-session {
   display: flex;
   align-items: center;
@@ -190,7 +183,7 @@ input {
   width: 100%;
   padding: var(--space-2);
   background: var(--accent);
-  border: 1px solid var(--accent);
+  border: 0;
   border-radius: var(--radius-sm);
   color: #fff;
   font-weight: 600;
@@ -301,7 +294,7 @@ input {
 }
 
 .sidebar-footer {
-  border-top: 1px solid var(--border);
+  border-top: 0;
   padding-top: var(--space-2);
 }
 
@@ -339,7 +332,7 @@ input {
   justify-content: space-between;
   gap: var(--space-4);
   padding: var(--space-3) var(--space-5);
-  border-bottom: 1px solid var(--border);
+  border-bottom: 0;
 }
 
 .pill {
@@ -367,7 +360,7 @@ input {
   gap: var(--space-2);
   margin: var(--space-3) var(--space-5) 0;
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-sm);
   font-size: var(--text-12);
   overflow-wrap: anywhere;
@@ -375,15 +368,13 @@ input {
 
 .notice > span { flex: 1; }
 
-.notice-warning {
-  border-color: color-mix(in srgb, var(--warning) 40%, transparent);
+.notice-warning {
   background: color-mix(in srgb, var(--warning) 10%, transparent);
 }
 
 .notice-warning > svg { color: var(--warning); }
 
-.notice-error {
-  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+.notice-error {
   background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
 
@@ -415,7 +406,7 @@ input {
   height: 64px;
   border-radius: 18px;
   background: var(--surface-2);
-  border: 1px solid var(--border);
+  border: 0;
   color: var(--accent);
 }
 
@@ -448,7 +439,7 @@ input {
   gap: var(--space-2);
   max-width: 85%;
   padding: var(--space-3);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: 14px 14px 14px 4px;
   background: var(--surface);
   overflow-wrap: anywhere;
@@ -457,8 +448,7 @@ input {
 .message-user {
   margin-left: auto;
   border-radius: 14px 14px 4px 14px;
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 25%, transparent);
+  background: var(--accent-soft);
 }
 
 .message-user .message-icon { display: none; }
@@ -523,7 +513,7 @@ input {
 }
 
 .composer {
-  border-top: 1px solid var(--border);
+  border-top: 0;
   padding: var(--space-2) var(--space-5) var(--space-3);
   background: var(--surface);
 }
@@ -540,7 +530,7 @@ input {
   align-items: center;
   gap: 5px;
   padding: 2px var(--space-2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: 999px;
   background: var(--surface-2);
   color: var(--muted);
@@ -553,7 +543,7 @@ input {
   gap: var(--space-2);
   padding: 6px;
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius);
 }
 
@@ -577,13 +567,13 @@ input {
   padding: var(--space-3);
   overflow: auto;
   background: var(--surface);
-  border-left: 1px solid var(--border);
+  border-left: 0;
 }
 
 .rail-card {
   padding: var(--space-3);
   background: var(--surface-2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius);
 }
 
@@ -620,7 +610,7 @@ input {
   flex-direction: column;
   gap: 6px;
   padding: var(--space-2) 0;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 0;
 }
 
 .approval-card:last-child { border-bottom: 0; }
@@ -650,7 +640,7 @@ input {
   flex-direction: column;
   gap: 1px;
   padding: var(--space-2) 0;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 0;
 }
 
 .finding-row:last-child { border-bottom: 0; }
@@ -680,7 +670,7 @@ input {
   overflow: auto;
   padding: var(--space-4);
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius);
   box-shadow: 0 16px 40px color-mix(in srgb, var(--text) 18%, transparent);
 }
@@ -733,7 +723,7 @@ input {
 
 .field select {
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-sm);
   padding: var(--space-2);
   cursor: pointer;
@@ -752,7 +742,7 @@ input {
   gap: 4px;
   padding: 3px;
   background: var(--surface-2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-sm);
 }
 
@@ -792,7 +782,7 @@ input {
   gap: var(--space-2);
   margin-top: var(--space-4);
   padding-top: var(--space-3);
-  border-top: 1px solid var(--border);
+  border-top: 0;
 }
 
 /* Rebuild A+B ------------------------------------------------------------ */
@@ -869,12 +859,12 @@ input {
 .activity-detail {
   margin-top: 4px;
   padding: var(--space-2);
-  border-left: 2px solid var(--border);
+  border-left: 0;
   font-family: var(--font-mono);
   overflow-wrap: anywhere;
 }
 
-.streaming { border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+.streaming { background: var(--surface); }
 .stream-caret {
   display: inline-block;
   width: 6px;
@@ -894,7 +884,7 @@ input {
 
 .approval-inline {
   padding: var(--space-3);
-  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  border: 0;
   border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--warning) 6%, var(--surface));
 }
@@ -942,7 +932,7 @@ input {
   max-width: 190px;
   padding: 2px var(--space-2);
   background: var(--surface-2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-sm);
   font-size: var(--text-11);
   cursor: pointer;
@@ -953,7 +943,7 @@ input {
   align-items: center;
   gap: 4px;
   padding: 2px var(--space-2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: 999px;
   color: var(--muted);
 }
@@ -984,12 +974,167 @@ input {
 .shortcut-row kbd {
   flex: 0 0 132px;
   padding: 3px 6px;
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: 4px;
   background: var(--surface-2);
   font-family: var(--font-mono);
   font-size: var(--text-11);
   text-align: center;
+}
+
+/* Minimal surfaces -------------------------------------------------------
+   Nothing is outlined. Panels, cards and fields are separated by shades of one
+   palette: panels sit recessed on the app background, content sits raised on
+   the panels, and focus is a soft tinted ring instead of a border. */
+.sidebar,
+.rail {
+  background: var(--surface-2);
+}
+
+.workspace,
+.session-header,
+.composer {
+  background: var(--bg);
+}
+
+.composer-box {
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+}
+
+.message {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.message-user {
+  box-shadow: none;
+}
+
+.rail-card,
+.empty-icon,
+.activity-row summary,
+.approval-inline,
+.settings-dialog {
+  background: var(--surface);
+}
+
+.settings-dialog {
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.18);
+}
+
+.dialog-backdrop {
+  background: color-mix(in srgb, var(--bg) 62%, transparent);
+  backdrop-filter: blur(2px);
+}
+
+.icon-button {
+  background: transparent;
+}
+
+.icon-button:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.icon-button.primary {
+  background: var(--accent);
+  color: #fff;
+}
+
+.icon-button.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 85%, #fff);
+  color: #fff;
+}
+
+.icon-button.danger {
+  background: var(--danger);
+  color: #fff;
+}
+
+.icon-button.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 85%, #fff);
+  color: #fff;
+}
+
+.button {
+  background: var(--surface-3);
+}
+
+.button:hover {
+  background: color-mix(in srgb, var(--surface-3) 82%, var(--text) 8%);
+}
+
+.button.primary {
+  background: var(--accent);
+  color: #fff;
+}
+
+.button.primary:hover {
+  background: color-mix(in srgb, var(--accent) 85%, #fff);
+}
+
+input,
+select {
+  background: var(--surface-2);
+}
+
+.segmented {
+  background: var(--surface-2);
+}
+
+.segmented button.is-active {
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.07);
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.sidebar-footer {
+  margin-top: var(--space-2);
+}
+
+/* Rows that used to be separated by a hairline: spacing and tone instead. */
+.rail-card .finding-row + .finding-row,
+.approval-card + .approval-card {
+  margin-top: var(--space-2);
+}
+
+.activity-detail {
+  padding-left: var(--space-2);
+}
+
+/* Scrollbars: a 4px line, no track, no arrows. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text) 20%, transparent) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text) 16%, transparent);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--text) 30%, transparent);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -998,3 +1143,4 @@ input {
     animation-duration: 0.01ms !important;
   }
 }
+

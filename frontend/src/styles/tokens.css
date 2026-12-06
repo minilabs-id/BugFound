@@ -3,14 +3,15 @@
 
   --bg: #fafafa;
   --surface: #ffffff;
-  --surface-2: #f4f4f5;
+  --surface-2: #f0f0f2;
+  --surface-3: #e5e5ea;
   --border: #e4e4e7;
   --text: #18181b;
-  --muted: #71717a;
+  --muted: #6a6a72;
   --accent: #2563eb;
   --accent-soft: #dbeafe;
-  --success: #15803d;
-  --warning: #b45309;
+  --success: #14722f;
+  --warning: #a04a08;
   --danger: #b91c1c;
 
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto,
@@ -43,7 +44,8 @@
 
   --bg: #0d0f12;
   --surface: #16191e;
-  --surface-2: #1d2128;
+  --surface-2: #1f242c;
+  --surface-3: #2a3038;
   --border: #2a2f38;
   --text: #f4f4f5;
   --muted: #a1a1aa;

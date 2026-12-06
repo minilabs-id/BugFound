@@ -13,7 +13,6 @@ build = "build.rs"
 # production/custom-protocol build. Forward it to the Tauri crate feature.
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
-
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -21,7 +20,7 @@ tauri-build = { version = "2", features = [] }
 # `custom-protocol` makes a plain `cargo build` embed frontend/dist instead of
 # pointing the window at the Vite dev URL. The Tauri CLI also sets this for
 # production builds; keeping it here makes the documented build command honest.
-tauri = { version = "2", features = ["custom-protocol"] }
+tauri = { version = "2", features = [] }
 serde.workspace = true
 serde_json.workspace = true
 bugfound-desktop-core = { path = "../bugfound-desktop-core" }

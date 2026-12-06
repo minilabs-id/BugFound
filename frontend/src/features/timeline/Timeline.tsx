@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { Icon } from "../../components/Icon";
+import { Logo } from "../../components/Logo";
 import type { ApprovalSummary, TimelineItem } from "../../lib/types";
 import type { ViewMode } from "../../state/uiStore";
 import { ApprovalCard } from "../approvals/ApprovalCard";
@@ -58,7 +59,7 @@ export function Timeline({
 
       {visible.length === 0 && !stream && !busy && (
         <div className="empty-state">
-          <span className="empty-icon"><Icon name="brand" size={28} /></span>
+          <span className="empty-icon"><Logo size={26} /></span>
         </div>
       )}
 
@@ -81,7 +82,7 @@ export function Timeline({
             <div key={item.id} className={`message message-${tool ? "tool" : item.kind}`}>
               {!tool && item.kind !== "user" && (
                 <span className="message-icon">
-                  <Icon name={item.kind === "system" ? "alert" : "brand"} size={14} />
+                  {item.kind === "system" ? <Icon name="alert" size={14} /> : <Logo size={13} />}
                 </span>
               )}
               <div className="message-text"><MessageText text={item.text} /></div>
@@ -91,7 +92,7 @@ export function Timeline({
 
         {stream && (
           <div className="message message-assistant streaming">
-            <span className="message-icon"><Icon name="brand" size={14} /></span>
+            <span className="message-icon"><Logo size={13} /></span>
             <div className="message-text"><MessageText text={stream} /><span className="stream-caret" /></div>
           </div>
         )}

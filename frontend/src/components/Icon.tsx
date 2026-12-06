@@ -1,11 +1,9 @@
 import type { ReactNode } from "react";
 
 export type IconName =
-  | "brand"
   | "plus"
   | "send"
   | "target"
-  | "steer"
   | "stop"
   | "settings"
   | "sun"
@@ -28,12 +26,6 @@ export type IconName =
   | "alert";
 
 const paths: Record<IconName, ReactNode> = {
-  brand: (
-    <>
-      <path d="M12 3 5 6v5c0 4.4 2.9 8.3 7 9.6 4.1-1.3 7-5.2 7-9.6V6l-7-3Z" />
-      <path d="m9 12 2 2 4-4" />
-    </>
-  ),
   plus: <path d="M12 5v14M5 12h14" />,
   send: <path d="m21 3-9 18-2.5-7.5L2 11l19-8ZM9.5 13.5 21 3" />,
   target: (
@@ -41,12 +33,6 @@ const paths: Record<IconName, ReactNode> = {
       <circle cx="12" cy="12" r="8" />
       <circle cx="12" cy="12" r="3" />
       <path d="M12 1v3M12 20v3M1 12h3M20 12h3" />
-    </>
-  ),
-  steer: (
-    <>
-      <circle cx="12" cy="12" r="9" />
-      <path d="m15.5 8.5-2 5-5 2 2-5 5-2Z" />
     </>
   ),
   stop: <rect x="6" y="6" width="12" height="12" rx="2" />,

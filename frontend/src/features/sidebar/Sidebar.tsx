@@ -1,4 +1,5 @@
 import { Icon } from "../../components/Icon";
+import { Logo } from "../../components/Logo";
 import type { ApprovalSummary, SessionSummary } from "../../lib/types";
 
 interface Props {
@@ -7,13 +8,11 @@ interface Props {
   approvals: ApprovalSummary[];
   pendingDelete: string | null;
   creatingSession: boolean;
-  open: boolean;
   onSelect: (id: string) => void;
   onNew: () => void;
   onDelete: (id: string) => void;
   onSettings: () => void;
   onShortcuts: () => void;
-  onToggleSidebar: () => void;
 }
 
 export function Sidebar({
@@ -22,14 +21,14 @@ export function Sidebar({
   approvals,
   pendingDelete,
   creatingSession,
-  open,
   onSelect,
   onNew,
   onDelete,
   onSettings,
   onShortcuts,
-  onToggleSidebar,
 }: Props) {
+  // Sessions with a pending approval are the only cross-session signal the
+  // sidebar adds on top of the timeline; everything else lives in one place.
   const needsYou = new Map<string, number>();
   for (const approval of approvals) {
     needsYou.set(approval.sessionId, (needsYou.get(approval.sessionId) ?? 0) + 1);
@@ -38,7 +37,7 @@ export function Sidebar({
   return (
     <aside className="sidebar" aria-label="Sessions">
       <div className="brand">
-        <span className="brand-mark"><Icon name="brand" size={18} /></span>
+        <span className="brand-mark"><Logo size={20} /></span>
         <span className="brand-name">BugFound</span>
       </div>
 
@@ -115,12 +114,8 @@ export function Sidebar({
           <span>Settings</span>
         </button>
         <button className="nav-button" type="button" onClick={onShortcuts}>
-          <Icon name="core" size={16} />
+          <Icon name="key" size={16} />
           <span>Shortcuts</span>
-        </button>
-        <button className="nav-button" type="button" onClick={onToggleSidebar}>
-          <Icon name="monitor" size={16} />
-          <span>{open ? "Hide sidebar" : "Show sidebar"}</span>
         </button>
       </div>
     </aside>

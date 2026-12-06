@@ -38,6 +38,15 @@ claim is made for public targets.
 `research/` holds third-party source clones kept for reference; they are
 git-ignored and are not part of the build.
 
+## Security audit skill
+
+BugFound vendors the [Cloudflare security-audit skill](skills/security-audit/SKILL.md)
+as a pinned, MIT-licensed review methodology and report-validation toolkit. See
+[`skills/security-audit/DEPENDENCY.md`](skills/security-audit/DEPENDENCY.md) for
+the upstream commit, license, verification status, and update process. It is not
+a Rust build dependency and does not authorize testing any target; BugFound's
+scope and operator-approval controls still apply.
+
 ## Behavior implemented in code
 
 - **Runner**: one LLM call per step, then tool execution, then a persisted

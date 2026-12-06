@@ -62,7 +62,7 @@ jobs:
         # silently alter deny.toml behavior (audit F16).
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny@0.18.5
+          tool: cargo-deny@0.22.3
       - run: cargo deny check
 
       - name: Enforce ADR-001 kernel boundary

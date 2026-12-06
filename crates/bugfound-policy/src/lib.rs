@@ -162,16 +162,65 @@ impl ScopeConfig {
             .count()
     }
 
-    /// A path-scoped exclusion (e.g. `clockify.me/help/*`) must not exclude a
-    /// bare host target: that is broader than the rule intends.
+    /// Return true when `rule` is a host/path pattern rather than an IP CIDR.
     fn is_path_scoped_exclusion(rule: &str) -> bool {
         rule.contains('/')
             && rule
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .parse::<std::net::IpAddr>()
-                .is_err()
+                .split_once('/')
+                .map(|(host, _)| host.parse::<std::net::IpAddr>().is_err())
+                .unwrap_or(false)
+    }
+
+    /// Match a host/path rule against an HTTP URL. A host-only target that
+    /// matches the rule's host is denied conservatively because its path is
+    /// unknown to this policy layer.
+    fn path_rule_applies(rule: &str, target: &str) -> bool {
+        let Some((rule_host, rule_path)) = rule.trim().split_once('/') else {
+            return false;
+        };
+        let complete_url = target.contains("://") || target.contains('/');
+        let target_url = if target.contains("://") {
+            match url::Url::parse(target) {
+                Ok(url) if matches!(url.scheme(), "http" | "https") => url,
+                _ => return false,
+            }
+        } else {
+            match url::Url::parse(&format!("https://{target}")) {
+                Ok(url) => url,
+                _ => return false,
+            }
+        };
+        let target_host = target_url.host_str().unwrap_or_default();
+        let host_matches = if let Some(suffix) = rule_host.strip_prefix("*.") {
+            target_host.eq_ignore_ascii_case(suffix)
+                || target_host
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(".{}", suffix.to_ascii_lowercase()))
+        } else {
+            target_host.eq_ignore_ascii_case(rule_host)
+        };
+        if !host_matches {
+            return false;
+        }
+        if !complete_url {
+            return true;
+        }
+        let path = target_url.path();
+        let rule_path = format!("/{}", rule_path.trim_start_matches('/'));
+        if let Some(prefix) = rule_path.strip_suffix('*') {
+            let directory = prefix.trim_end_matches('/');
+            path == directory || path.starts_with(prefix)
+        } else {
+            path == rule_path || path.starts_with(&format!("{}/", rule_path.trim_end_matches('/')))
+        }
+    }
+
+    fn rule_matches(rule: &str, target: &str) -> bool {
+        if Self::is_path_scoped_exclusion(rule) {
+            Self::path_rule_applies(rule, target)
+        } else {
+            Self::matches(rule, target)
+        }
     }
 
     pub fn check_target(&self, target: &str) -> (bool, String) {
@@ -181,9 +230,16 @@ impl ScopeConfig {
         let out_matches: Vec<&String> = self
             .out_of_scope
             .iter()
-            .filter(|rule| !Self::is_path_scoped_exclusion(rule))
-            .filter(|rule| Self::matches(rule, target))
+            .filter(|rule| Self::rule_matches(rule, target))
             .collect();
+        if let Some(rule) = self.out_of_scope.iter().find(|rule| {
+            Self::is_path_scoped_exclusion(rule) && Self::path_rule_applies(rule, target)
+        }) {
+            return (
+                false,
+                format!("target '{target}' matches path-scoped out-of-scope rule '{rule}'"),
+            );
+        }
         if self.in_scope.is_empty() {
             if let Some(rule) = out_matches.first() {
                 return (
@@ -829,6 +885,57 @@ mod provenance_tests {
         // A real CIDR still behaves as a CIDR.
         assert!(ScopeConfig::matches("10.1.2.0/24", "10.1.2.3"));
         assert!(!ScopeConfig::matches("10.1.2.0/24", "11.0.0.1"));
+    }
+
+    #[test]
+    fn path_scoped_exclusions_match_full_urls_and_fail_closed_for_host_only_targets() {
+        let scope = ScopeConfig {
+            in_scope: vec!["example.com".to_string()],
+            out_of_scope: vec!["example.com/admin/*".to_string()],
+            engagement: None,
+            notes: None,
+        };
+        assert!(!scope.check_target("https://example.com/admin").0);
+        assert!(!scope.check_target("https://example.com/admin/users?id=1").0);
+        assert!(scope.check_target("https://example.com/administrator").0);
+        assert!(scope.check_target("https://example.com/account").0);
+        assert!(scope.check_target("https://sub.example.com/account").0);
+
+        let wildcard_scope = ScopeConfig {
+            in_scope: vec!["*.example.com".to_string()],
+            out_of_scope: vec!["*.example.com/admin/*".to_string()],
+            engagement: None,
+            notes: None,
+        };
+        assert!(
+            !wildcard_scope
+                .check_target("https://api.example.com/admin/users")
+                .0
+        );
+        assert!(
+            wildcard_scope
+                .check_target("https://api.example.com/account")
+                .0
+        );
+        // Without a path, the caller cannot prove the request avoids the
+        // excluded path, so a configured path exclusion denies the host-only
+        // policy request.
+        assert!(!scope.check_target("example.com").0);
+        // A path exclusion scoped to an exact host does not apply to sibling
+        // hosts; wildcard path rules have their own host matching behavior.
+        assert!(scope.check_target("sub.example.com").0);
+    }
+
+    #[test]
+    fn path_scoped_exclusion_does_not_change_ip_cidr_matching() {
+        let scope = ScopeConfig {
+            in_scope: vec!["10.0.0.0/8".to_string()],
+            out_of_scope: vec!["10.1.0.0/16".to_string()],
+            engagement: None,
+            notes: None,
+        };
+        assert!(!scope.check_target("10.1.2.3").0);
+        assert!(scope.check_target("10.2.2.3").0);
     }
 
     #[test]

@@ -400,6 +400,49 @@ pub fn engage_with_local_brief_tx_and_roe_and_loop(
     Ok(profile.id)
 }
 
+/// Async read-only evaluation of an already-extracted local brief. This path
+/// is offline: it builds the scope/control plan and returns before constructing
+/// an LLM runner or invoking tools. Async callers should use this to avoid a
+/// nested Tokio runtime.
+pub async fn engage_brief_only_with_local_brief_async(
+    workspace: &Path,
+    db_path: &Path,
+    brief_text: &str,
+    options: EngagementOptions,
+    tx: Sender<EngagementEvent>,
+) -> Result<EngagementProfile> {
+    engage_async(
+        "local://brief-only",
+        workspace,
+        db_path,
+        tx,
+        true,
+        options,
+        EngagementRoeOptions::default(),
+        EngagementLoopOptions::default(),
+        EngagementPlatformOptions::default(),
+        BriefSource::LocalText(brief_text.to_string()),
+    )
+    .await
+}
+
+/// Synchronous wrapper for non-async callers; the CLI should use the async API.
+pub fn engage_brief_only_with_local_brief(
+    workspace: &Path,
+    db_path: &Path,
+    brief_text: &str,
+    options: EngagementOptions,
+    tx: Sender<EngagementEvent>,
+) -> Result<EngagementProfile> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime for local brief-only engagement")?;
+    runtime.block_on(engage_brief_only_with_local_brief_async(
+        workspace, db_path, brief_text, options, tx,
+    ))
+}
+
 /// Read-only evaluation: ingest the public brief, extract scope/ROE and build
 /// the WSTG plan, but do not execute any tool against the target.
 pub fn engage_brief_only(
@@ -473,6 +516,30 @@ pub fn engage_with_platform(
     ))
 }
 
+/// Async brief-only variant for callers already running on Tokio.
+pub async fn engage_brief_only_with_platform_async(
+    program_url: &str,
+    workspace: &Path,
+    db_path: &Path,
+    options: EngagementOptions,
+    platform_options: EngagementPlatformOptions,
+    tx: Sender<EngagementEvent>,
+) -> Result<EngagementProfile> {
+    engage_async(
+        program_url,
+        workspace,
+        db_path,
+        tx,
+        true,
+        options,
+        EngagementRoeOptions::default(),
+        EngagementLoopOptions::default(),
+        platform_options,
+        BriefSource::Url,
+    )
+    .await
+}
+
 /// Brief-only variant of [`engage_with_platform`]: no tools are executed.
 pub fn engage_brief_only_with_platform(
     program_url: &str,
@@ -486,17 +553,13 @@ pub fn engage_brief_only_with_platform(
         .enable_all()
         .build()
         .context("build tokio runtime for platform brief-only engagement")?;
-    runtime.block_on(engage_async(
+    runtime.block_on(engage_brief_only_with_platform_async(
         program_url,
         workspace,
         db_path,
-        tx,
-        true,
         options,
-        EngagementRoeOptions::default(),
-        EngagementLoopOptions::default(),
         platform_options,
-        BriefSource::Url,
+        tx,
     ))
 }
 
@@ -1428,14 +1491,52 @@ async fn run_engagement(
         },
     );
 
-    // 3. Planner â€” 9 WSTG playbooks as durable tasks and hypotheses.
-    let mut statements = Vec::new();
-    for (priority, (playbook_id, statement)) in wstg_playbooks().iter().enumerate() {
-        store.create_task(id, statement, playbook_id, None, priority as i64)?;
-        store.add_structured_hypothesis(id, statement, playbook_id, statement, "", "")?;
-        statements.push((*statement).to_string());
+    // 3. Seed a durable task/hypothesis for every small, auditable control.
+    // The WSTG summaries remain the UI-level plan; execution uses the finer
+    // control rows so coverage gaps and retries are independently addressable.
+    for (priority, control) in security_controls().iter().enumerate() {
+        let task_statement = format!(
+            "{} | Category: {} | Logic: {} | Suggested tools: {} | Required evidence: {} | Oracle: {}",
+            control.goal,
+            control.category,
+            control.logic,
+            control.tools.join(", "),
+            control.evidence,
+            control.oracle
+        );
+        let claim = format!("{} [{}]", control.goal, control.category);
+        let preconditions = format!(
+            "control_id={}; tools={}",
+            control.id,
+            control.tools.join(",")
+        );
+        store.create_task(
+            id,
+            &task_statement,
+            control.playbook_id,
+            None,
+            priority as i64,
+        )?;
+        store.add_structured_hypothesis(
+            id,
+            &task_statement,
+            control.id,
+            &claim,
+            &preconditions,
+            control.oracle,
+        )?;
     }
-    let planned_count = statements.len();
+    let control_count = security_controls().len();
+    let statements: Vec<String> = wstg_playbooks()
+        .into_iter()
+        .map(|(_, statement)| statement.to_string())
+        .chain(std::iter::once(format!(
+            "{} structured security controls across {} WSTG playbooks",
+            control_count,
+            wstg_playbooks().len()
+        )))
+        .collect();
+    let planned_count = control_count;
     update_control(id, |control| control.tasks_total = planned_count);
     emit(
         tx,
@@ -1455,9 +1556,10 @@ async fn run_engagement(
             Some(replay),
             EngagementEvent::Finished {
                 summary: format!(
-                    "Brief-only evaluation for {} completed: {} playbooks planned, no tools executed",
+                    "Brief-only evaluation for {} completed: {} structured controls across {} playbooks planned, no tools executed",
                     profile.engagement,
-                    planned_count
+                    planned_count,
+                    wstg_playbooks().len()
                 ),
             },
         );
@@ -1489,8 +1591,12 @@ async fn run_engagement(
     // A zero value from a programmatic caller is normalised to one round.
     let max_rounds = loop_options.max_rounds.max(1);
     let mut rounds_run = 0usize;
+    let mut provider_no_tool_calls = false;
     'rounds: for round in 1..=max_rounds {
         let round_tasks = search_round_tasks(store, id, round)?;
+        if round_tasks.is_empty() {
+            break;
+        }
         // Round 1 is the original single pass, so nothing is a "retry" yet.
         let retried_tasks: Vec<String> = if round == 1 {
             Vec::new()
@@ -1755,16 +1861,49 @@ async fn run_engagement(
                 .into_iter()
                 .map(|session| session.id)
                 .collect();
-            mark_task_hypotheses(store, id, &task.playbook_id, "running", "", "");
+            let findings_before: HashSet<String> = store
+                .list_findings(id)?
+                .into_iter()
+                .map(|finding| finding.id)
+                .collect();
+            let mut artifacts_before: HashSet<String> = store
+                .list_artifacts(id)?
+                .into_iter()
+                .map(|artifact| artifact.id)
+                .collect();
+            for session_id in &sessions_before {
+                artifacts_before.extend(
+                    store
+                        .list_artifacts(session_id)?
+                        .into_iter()
+                        .map(|artifact| artifact.id),
+                );
+            }
+            mark_task_hypotheses(store, id, &task.playbook_id, "running", "", "")?;
             let run_result = runner.run_goal(&goal).await;
             let mut task_coverage = 0usize;
+            let mut task_covered = 0usize;
+            let mut task_blocked = 0usize;
+            let mut task_skipped = 0usize;
+            let mut task_artifacts = 0usize;
             for session in store.list_sessions(500)? {
                 if sessions_before.contains(&session.id) {
                     continue;
                 }
                 task_coverage += store.coverage_count(&session.id).unwrap_or(0);
+                task_artifacts += store
+                    .list_artifacts(&session.id)?
+                    .into_iter()
+                    .filter(|artifact| !artifacts_before.contains(&artifact.id))
+                    .count();
                 if let Ok(rows) = store.list_coverage(&session.id) {
                     for row in rows {
+                        match row.status.as_str() {
+                            "covered" => task_covered += 1,
+                            "blocked" => task_blocked += 1,
+                            "skipped" | "not-applicable" => task_skipped += 1,
+                            _ => {}
+                        }
                         // Reports read coverage keyed by the engagement id, while
                         // runners record it on their own session id. Mirror the
                         // row so coverage is visible in reports and status.
@@ -1781,7 +1920,7 @@ async fn run_engagement(
                         });
                     }
                 }
-                sync_hypotheses_from_coverage(store, id, &task.playbook_id, &session.id);
+                sync_hypotheses_from_coverage(store, id, &task.playbook_id, &session.id)?;
                 observe_session(store, id, Some(&task.id), &session.id, tx, replay, trace)?;
                 let _ = feedback_hypotheses(store, id, &session.id, &profile.scope.in_scope, trace);
             }
@@ -1791,36 +1930,62 @@ async fn run_engagement(
                     // "Done" must mean evidence, not merely that the runner
                     // returned. A playbook with zero coverage and zero evidence
                     // is incomplete and must be surfaced as such.
-                    let evidence_count =
-                        store.list_findings(id).map(|rows| rows.len()).unwrap_or(0)
-                            + store.list_artifacts(id).map(|rows| rows.len()).unwrap_or(0);
-                    if task_coverage == 0 && evidence_count == 0 {
-                        store.update_task_status(&task.id, "needs-review")?;
+                    let findings_after = store.list_findings(id)?;
+                    let new_findings = findings_after
+                        .iter()
+                        .filter(|finding| !findings_before.contains(&finding.id))
+                        .count();
+                    let evidence_count = new_findings + task_artifacts;
+                    // Artifacts and candidate findings are evidence to review,
+                    // not proof that the control itself is closed. Only an
+                    // explicit covered ledger row closes the task automatically.
+                    let task_outcome = control_task_outcome(
+                        task_covered,
+                        task_blocked,
+                        task_skipped,
+                        evidence_count,
+                    );
+                    let has_valid_progress = task_outcome == "done";
+                    store.update_task_status(&task.id, task_outcome)?;
+                    if !has_valid_progress {
+                        if task_outcome == "needs-review" {
+                            mark_task_hypotheses(
+                                store,
+                                id,
+                                &task.playbook_id,
+                                "open_proof_gap",
+                                "control has no covered result; evidence or prerequisite is still missing",
+                                "",
+                            )?;
+                        }
                         let _ = store.append_trace(
                             id,
                             id,
-                            "playbook.incomplete",
+                            "control.incomplete",
                             &json!({
-                                "playbook_id": task.playbook_id,
-                                "reason": "runner completed without coverage or evidence"
+                                "control_id": task.playbook_id,
+                                "reason": "no covered result or authoritative evidence",
+                                "coverage_rows": task_coverage,
+                                "covered": task_covered,
+                                "blocked": task_blocked,
+                                "skipped": task_skipped,
+                                "outcome": task_outcome,
                             })
                             .to_string(),
                         );
                         emit(
-                        tx,
-                        Some(replay),
-                        EngagementEvent::Error {
-                            message: format!(
-                                "playbook {} completed without coverage or evidence; marked needs-review",
-                                task.playbook_id
-                            ),
-                        },
-                    );
-                    } else {
-                        store.update_task_status(&task.id, "done")?;
+                            tx,
+                            Some(replay),
+                            EngagementEvent::Error {
+                                message: format!(
+                                    "control {} has no covered result/evidence; disposition={task_outcome}",
+                                    task.playbook_id
+                                ),
+                            },
+                        );
                     }
                     update_control(id, |control| {
-                        if task_coverage > 0 || evidence_count > 0 {
+                        if has_valid_progress {
                             control.tasks_done += 1;
                         }
                         control.coverage += task_coverage;
@@ -1828,7 +1993,17 @@ async fn run_engagement(
                 }
                 Err(error) => {
                     let message = format!("{error:#}");
+                    let no_tool_calls = runner_llm.capabilities().tool_calling
+                        && is_tool_call_capability_failure(&message);
                     store.update_task_status(&task.id, "failed")?;
+                    mark_task_hypotheses(
+                        store,
+                        id,
+                        &task.playbook_id,
+                        "open_proof_gap",
+                        &format!("control execution failed: {message}"),
+                        "",
+                    )?;
                     emit(
                         tx,
                         Some(replay),
@@ -1836,6 +2011,21 @@ async fn run_engagement(
                             message: format!("playbook {} failed: {message}", task.playbook_id),
                         },
                     );
+                    if no_tool_calls {
+                        provider_no_tool_calls = true;
+                        let remaining_marked =
+                            mark_remaining_controls_after_provider_failure(store, id, &task.id)?;
+                        trace.record(
+                            store,
+                            "engagement.provider_no_tool_calls",
+                            json!({
+                                "failed_control": task.playbook_id,
+                                "remaining_controls_marked": remaining_marked,
+                                "provider_tool_calling_capability": runner_llm.capabilities().tool_calling,
+                                "failure": message,
+                            }),
+                        );
+                    }
                 }
             }
 
@@ -1875,7 +2065,7 @@ async fn run_engagement(
                                 status,
                                 rationale,
                                 &finding.id,
-                            );
+                            )?;
                         }
                         Err(error) => {
                             let _ = store.append_trace(
@@ -1892,7 +2082,7 @@ async fn run_engagement(
                                 "open_proof_gap",
                                 "verification role incomplete",
                                 &finding.id,
-                            );
+                            )?;
                         }
                     }
                     match capture_evidence(store, &finding) {
@@ -1922,6 +2112,9 @@ async fn run_engagement(
                         },
                     );
                 }
+            }
+            if provider_no_tool_calls {
+                break 'rounds;
             }
         }
     }
@@ -1965,6 +2158,7 @@ async fn run_engagement(
             let _ = store.hypothesis_transition(&hypothesis.id, status, &rationale, &finding.id);
         }
     }
+    reconcile_task_closures(store, id)?;
     let open_hypotheses = store
         .list_hypotheses(id)
         .map(|rows| {
@@ -2090,26 +2284,170 @@ pub fn search_round_tasks(
     round: usize,
 ) -> Result<Vec<bugfound_store::Task>> {
     let tasks = store.list_tasks(engagement_id)?;
-    let pending = |task: &bugfound_store::Task| task.status != "done" && task.status != "completed";
     if round <= 1 {
-        return Ok(tasks.into_iter().filter(pending).collect());
+        return Ok(tasks
+            .into_iter()
+            .filter(|task| !matches!(task.status.as_str(), "done" | "completed"))
+            .collect());
     }
-    // Later rounds deliberately revisit EVERY playbook from a different
-    // angle. A `done` status only means the first pass produced evidence,
-    // not that the search is exhausted; unresolved hypotheses must keep
-    // getting fresh angles until the round budget is spent.
-    let _ = pending;
-    Ok(tasks)
+
+    let hypotheses = store.list_hypotheses(engagement_id)?;
+    let mut hypothesis_scores = HashMap::<String, i64>::new();
+    for hypothesis in hypotheses {
+        let status = hypothesis.status.to_ascii_lowercase();
+        let weight = match status.as_str() {
+            "open_proof_gap" => 100,
+            "needs-review" | "open" => 80,
+            "confirmed-candidate" => 60,
+            "tested" | "in_progress" => 30,
+            "validated" | "ruled_out" | "blocked" | "not-applicable" | "disproved" => 0,
+            _ => 10,
+        };
+        if weight > 0 {
+            hypothesis_scores
+                .entry(hypothesis.requirement_id)
+                .and_modify(|score| *score = (*score).max(weight))
+                .or_insert(weight);
+        }
+    }
+
+    let mut selected: Vec<(i64, i64, i64, bugfound_store::Task)> = tasks
+        .into_iter()
+        .filter_map(|task| {
+            let task_status_score = match task.status.as_str() {
+                "failed" => 3,
+                "needs-review" => 2,
+                "open" | "in_progress" => 1,
+                "done" | "completed" => 0,
+                _ => 1,
+            };
+            let hypothesis_score = hypothesis_scores
+                .get(&task.playbook_id)
+                .copied()
+                .unwrap_or(0);
+            let retryable_status = matches!(task.status.as_str(), "failed" | "needs-review");
+            let unfinished = !matches!(task.status.as_str(), "done" | "completed");
+            if !retryable_status && !unfinished && hypothesis_score < 60 {
+                return None;
+            }
+            if !retryable_status && hypothesis_score == 0 {
+                return None;
+            }
+            Some((hypothesis_score, task_status_score, -task.priority, task))
+        })
+        .collect();
+    selected.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.playbook_id.cmp(&b.3.playbook_id))
+            .then_with(|| a.3.id.cmp(&b.3.id))
+    });
+    Ok(selected.into_iter().map(|(_, _, _, task)| task).collect())
 }
 
 /// Translate a runner's persisted messages into engagement Action events and
 /// durable clues. Tool arguments are read from the matching assistant
 /// tool_calls so scope targets can be reported without guessing.
+fn mark_remaining_controls_after_provider_failure(
+    store: &Store,
+    engagement_id: &str,
+    failed_task_id: &str,
+) -> Result<usize> {
+    let mut marked = 0;
+    for task in store.list_tasks(engagement_id)? {
+        if task.id == failed_task_id
+            || matches!(
+                task.status.as_str(),
+                "done" | "completed" | "blocked" | "not-applicable"
+            )
+        {
+            continue;
+        }
+        store.update_task_status(&task.id, "needs-review")?;
+        mark_task_hypotheses(
+            store,
+            engagement_id,
+            &task.playbook_id,
+            "open_proof_gap",
+            "engagement stopped because the provider returned no tool calls; validate model/tool-call compatibility before retrying",
+            "",
+        )?;
+        marked += 1;
+    }
+    Ok(marked)
+}
+
+fn is_tool_call_capability_failure(message: &str) -> bool {
+    let normalized = message.to_ascii_lowercase();
+    normalized.contains("llm.no_tool_calls")
+        || normalized.contains("provider returned a final response without tool calls")
+        || (normalized.contains("tool_choice")
+            && (normalized.contains("unsupported") || normalized.contains("not supported")))
+}
+
 fn is_terminal_hypothesis(status: &str) -> bool {
     matches!(
         status,
         "validated" | "ruled_out" | "blocked" | "not-applicable"
     )
+}
+
+/// Reconcile durable task disposition from its control hypotheses. A task is
+/// done only after an explicit terminal validation or ruled-out result; blocked
+/// and not-applicable remain visible non-success outcomes.
+fn reconcile_task_closures(store: &Store, engagement_id: &str) -> Result<()> {
+    let tasks = store.list_tasks(engagement_id)?;
+    let hypotheses = store.list_hypotheses(engagement_id)?;
+    for task in tasks {
+        if task.status == "failed" {
+            continue;
+        }
+        let rows: Vec<_> = hypotheses
+            .iter()
+            .filter(|row| row.requirement_id == task.playbook_id)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let all_terminal = rows.iter().all(|row| is_terminal_hypothesis(&row.status));
+        let disposition = if !all_terminal {
+            "needs-review"
+        } else if rows
+            .iter()
+            .any(|row| matches!(row.status.as_str(), "validated" | "ruled_out"))
+        {
+            "done"
+        } else if rows.iter().all(|row| row.status == "not-applicable") {
+            "not-applicable"
+        } else if rows.iter().all(|row| row.status == "blocked") {
+            "blocked"
+        } else {
+            "needs-review"
+        };
+        store.update_task_status(&task.id, disposition)?;
+    }
+    Ok(())
+}
+
+/// A control is automatically complete only with an explicit `covered` ledger
+/// result. Findings/artifacts trigger review; blocked and not-applicable remain
+/// visible dispositions and are never counted as success.
+fn control_task_outcome(
+    covered: usize,
+    blocked: usize,
+    skipped: usize,
+    evidence: usize,
+) -> &'static str {
+    if covered > 0 {
+        "done"
+    } else if blocked > 0 && skipped == 0 && evidence == 0 {
+        "blocked"
+    } else if skipped > 0 && blocked == 0 {
+        "not-applicable"
+    } else {
+        "needs-review"
+    }
 }
 
 /// Advisory verification verdicts. Only `upheld` may mark a hypothesis as a
@@ -2132,14 +2470,13 @@ fn mark_task_hypotheses(
     status: &str,
     rationale: &str,
     evidence_ref: &str,
-) {
-    if let Ok(rows) = store.list_hypotheses(engagement_id) {
-        for row in rows {
-            if row.requirement_id == requirement_id {
-                let _ = store.hypothesis_transition(&row.id, status, rationale, evidence_ref);
-            }
+) -> Result<()> {
+    for row in store.list_hypotheses(engagement_id)? {
+        if row.requirement_id == requirement_id {
+            store.hypothesis_transition(&row.id, status, rationale, evidence_ref)?;
         }
     }
+    Ok(())
 }
 
 fn sync_hypotheses_from_coverage(
@@ -2147,24 +2484,50 @@ fn sync_hypotheses_from_coverage(
     engagement_id: &str,
     requirement_id: &str,
     session_id: &str,
-) {
-    if let Ok(rows) = store.list_coverage(session_id) {
-        for row in rows {
-            let (status, rationale, evidence) = if row.status == "blocked" {
-                ("blocked", row.rationale.clone(), row.evidence_ref.clone())
-            } else {
-                ("tested", row.rationale.clone(), row.evidence_ref.clone())
-            };
-            mark_task_hypotheses(
-                store,
-                engagement_id,
-                requirement_id,
-                status,
-                &rationale,
-                &evidence,
-            );
-        }
+) -> Result<()> {
+    let rows = store.list_coverage(session_id)?;
+    if rows.is_empty() {
+        return Ok(());
     }
+    let has_covered = rows.iter().any(|row| row.status == "covered");
+    let all_not_applicable = rows
+        .iter()
+        .all(|row| matches!(row.status.as_str(), "skipped" | "not-applicable"));
+    let all_blocked = rows.iter().all(|row| row.status == "blocked");
+    let status = if has_covered {
+        "tested"
+    } else if all_blocked {
+        "blocked"
+    } else if all_not_applicable {
+        "not-applicable"
+    } else {
+        "open_proof_gap"
+    };
+    let mut rationales: Vec<&str> = rows
+        .iter()
+        .filter(|row| !row.rationale.is_empty())
+        .map(|row| row.rationale.as_str())
+        .collect();
+    rationales.sort_unstable();
+    rationales.dedup();
+    let rationale = rationales.join("; ");
+    let mut evidence_refs: Vec<&str> = rows
+        .iter()
+        .filter(|row| !row.evidence_ref.is_empty())
+        .map(|row| row.evidence_ref.as_str())
+        .collect();
+    evidence_refs.sort_unstable();
+    evidence_refs.dedup();
+    let evidence = evidence_refs.join(",");
+    mark_task_hypotheses(
+        store,
+        engagement_id,
+        requirement_id,
+        status,
+        &rationale,
+        &evidence,
+    )?;
+    Ok(())
 }
 
 /// Turn discoveries from a finished playbook into open hypotheses for later
@@ -2198,34 +2561,89 @@ fn feedback_hypotheses(
             }
         }
     }
+    targets.sort();
+    targets.dedup();
     targets.truncate(8);
 
-    let existing: HashSet<String> = store
+    let mut existing_hypotheses: HashSet<String> = store
         .list_hypotheses(engagement_id)
         .map(|rows| rows.into_iter().map(|row| row.requirement_id).collect())
         .unwrap_or_default();
+    let mut existing_tasks: HashSet<(String, String)> = store
+        .list_tasks(engagement_id)
+        .map(|rows| {
+            rows.into_iter()
+                .filter_map(|task| task.target.map(|target| (task.playbook_id, target)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let clues = store.list_clues(engagement_id).unwrap_or_default();
+    let has_identity_pair = clues.iter().any(|clue| {
+        let key = clue.key.to_ascii_lowercase();
+        key.contains("identity_pair") || key.contains("test_accounts")
+    });
+    let controls = security_controls();
     let mut created = 0usize;
+    let mut generated = Vec::new();
     for target in targets {
-        let requirement_id = format!("asset:{target}");
-        if existing.contains(&requirement_id) {
+        let looks_http = target.starts_with("http://") || target.starts_with("https://");
+        if !looks_http {
             continue;
         }
-        let statement = format!("Investigate discovered in-scope asset {target}");
-        let _ = store.add_structured_hypothesis(
-            engagement_id,
-            &statement,
-            &requirement_id,
-            &format!("Determine whether {target} exposes a security-relevant behavior"),
-            "discovered from prior playbook",
-            "",
-        );
-        created += 1;
+        for control in controls.iter().filter(|control| {
+            matches!(
+                control.id,
+                "config-exposure" | "api-contract" | "input-context"
+            ) || (control.id == "authz-object-ownership" && has_identity_pair)
+        }) {
+            let requirement_id = format!("{}@{}", control.id, target.to_ascii_lowercase());
+            let key = (requirement_id.clone(), target.clone());
+            if existing_hypotheses.contains(&requirement_id) || existing_tasks.contains(&key) {
+                continue;
+            }
+            let statement = format!(
+                "{} Target: {target}. Logic: {} Required evidence: {} Oracle: {}",
+                control.goal, control.logic, control.evidence, control.oracle
+            );
+            let preconditions = format!(
+                "control_id={}; target={target}; suggested_tools={}",
+                control.id,
+                control.tools.join(",")
+            );
+            store.create_task(
+                engagement_id,
+                &statement,
+                &requirement_id,
+                Some(&target),
+                100 + created as i64,
+            )?;
+            store.add_structured_hypothesis(
+                engagement_id,
+                &statement,
+                &requirement_id,
+                control.goal,
+                &preconditions,
+                control.oracle,
+            )?;
+            existing_hypotheses.insert(requirement_id.clone());
+            existing_tasks.insert(key);
+            generated.push(json!({
+                "control_id": control.id,
+                "requirement_id": requirement_id,
+                "target": target,
+            }));
+            created += 1;
+        }
     }
     if created > 0 {
         trace.record(
             store,
             "feedback",
-            json!({"source_session": session_id, "created": created}),
+            json!({
+                "source_session": session_id,
+                "created": created,
+                "tasks": generated,
+            }),
         );
     }
     Ok(created)
@@ -3254,46 +3672,51 @@ fn auto_approvable_tools(
 // Planner
 // ---------------------------------------------------------------------------
 
-/// The supported WSTG playbook set: (playbook id, task statement).
-pub fn wstg_playbooks() -> Vec<(&'static str, &'static str)> {
+/// A test control decomposes a broad category into an auditable reasoning
+/// obligation. Tool names are suggestions, not authorization grants: the
+/// engagement's existing scope, ROE, allowlist, and approval gates still apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecurityControl {
+    pub id: &'static str,
+    pub playbook_id: &'static str,
+    pub category: &'static str,
+    pub goal: &'static str,
+    pub logic: &'static str,
+    pub tools: &'static [&'static str],
+    pub evidence: &'static str,
+    pub oracle: &'static str,
+}
+
+/// First-version control catalog: multiple basic test logics per WSTG family.
+/// Controls describe what to reason about and what evidence closes the test;
+/// they never imply that an unavailable oracle has verified a finding.
+pub fn security_controls() -> Vec<SecurityControl> {
     vec![
-        (
-            "wstg-info",
-            "WSTG-INFO: Map the in-scope attack surface: enumerate hosts, DNS records, ports and technologies using read-only reconnaissance.",
-        ),
-        (
-            "wstg-config",
-            "WSTG-CONF: Review configuration and deployment exposure: default credentials, verbose errors, directory listings, debug endpoints and security headers.",
-        ),
-        (
-            "wstg-authz",
-            "WSTG-ATHZ: Test authorization and IDOR: reuse one low-privilege identity across object references and role boundaries to find missing access control.",
-        ),
-        (
-            "wstg-auth",
-            "WSTG-ATHN: Test authentication: credential handling, password policy, login bypass, brute-force protections and multi-factor flows.",
-        ),
-        (
-            "wstg-session",
-            "WSTG-SESS: Test session management: cookie flags, session fixation, rotation on login/logout, predictable identifiers and CSRF defences.",
-        ),
-        (
-            "wstg-injection",
-            "WSTG-INPV: Test injection into all discovered inputs: SQL, NoSQL, OS command, template and header injection; confirm with minimal, non-destructive evidence.",
-        ),
-        (
-            "wstg-business",
-            "WSTG-BUSL: Test business logic and race conditions: price/quantity tampering, workflow skipping, negative values and replay of state-changing requests.",
-        ),
-        (
-            "wstg-api",
-            "WSTG-APIT: Test APIs and GraphQL/Swagger endpoints: schema exposure, mass assignment, BOLA/BFLA, rate limiting and excessive data exposure.",
-        ),
-        (
-            "wstg-client",
-            "WSTG-CLNT: Test client-side controls: DOM XSS, reflected/stored XSS, open redirects, CORS misconfiguration and sensitive data in JavaScript or storage.",
-        ),
+        SecurityControl { id: "asset-inventory", playbook_id: "wstg-info", category: "discovery", goal: "Build an inventory of explicitly in-scope hosts, services, routes, and technologies.", logic: "Observe baseline, enumerate one surface at a time, deduplicate assets, and record provenance; do not infer reachability from a name alone.", tools: &["dns_lookup", "http_probe", "subdomain_enum", "content_discovery"], evidence: "Observed host/route/service, source tool, timestamp, and scope decision.", oracle: "observed_inventory" },
+        SecurityControl { id: "config-exposure", playbook_id: "wstg-config", category: "configuration", goal: "Check for unintended public configuration or diagnostic exposure.", logic: "Compare ordinary public routes with known metadata/diagnostic route classes; distinguish a harmless 404/redirect from disclosed sensitive content.", tools: &["http_probe", "http_request", "content_discovery"], evidence: "Exact response capture and the specific exposed configuration or diagnostic data.", oracle: "capture_review" },
+        SecurityControl { id: "authn-state", playbook_id: "wstg-auth", category: "authentication", goal: "Assess authentication state transitions and protections using operator-provided test identities.", logic: "Compare anonymous, valid low-privilege, and invalid-credential outcomes; do not guess credentials or automate brute force.", tools: &["http_request", "http_diff"], evidence: "Paired requests, identity state, response captures, and a demonstrated access/impact difference.", oracle: "differential" },
+        SecurityControl { id: "authz-object-ownership", playbook_id: "wstg-authz", category: "authorization", goal: "Check object-level authorization using two explicitly provided test identities and owned objects.", logic: "Compare owner access with non-owner access to the same object; use benign controls and stop if state or ownership cannot be established.", tools: &["http_request", "http_diff", "validate_poc"], evidence: "Owner/non-owner paired captures, object ownership basis, and the unauthorized data/state delta.", oracle: "differential" },
+        SecurityControl { id: "session-lifecycle", playbook_id: "wstg-session", category: "session", goal: "Review session cookie attributes and lifecycle changes around login/logout when test credentials are provided.", logic: "Compare cookie and session identifiers before/after state transitions; separate attribute observations from exploitability claims.", tools: &["http_request", "http_diff"], evidence: "Captured Set-Cookie/session lifecycle before and after the documented transition.", oracle: "state_delta" },
+        SecurityControl { id: "input-context", playbook_id: "wstg-injection", category: "input-handling", goal: "Check discovered input points for context-appropriate handling with benign markers.", logic: "Establish a baseline, vary one input at a time, compare reflected/parsed output, then falsify with an inert control; never infer code execution from reflection alone.", tools: &["enumerate_insertion_points", "http_diff", "http_fuzz", "active_scan", "validate_poc"], evidence: "Exact parameter, baseline/control/payload captures, and context-specific evidence of unsafe interpretation.", oracle: "differential" },
+        SecurityControl { id: "business-invariant", playbook_id: "wstg-business", category: "business-logic", goal: "Evaluate one documented workflow invariant using a resettable test account or lab fixture.", logic: "Record initial state, perform one authorized transition, compare expected and observed state, then reset; skip if no safe reset/control exists.", tools: &["http_request", "validate_poc", "http_diff"], evidence: "Precondition, expected invariant, paired state snapshots, actual delta, and reset confirmation.", oracle: "state_delta" },
+        SecurityControl { id: "api-contract", playbook_id: "wstg-api", category: "api", goal: "Compare API behavior against its documented or observed schema and caller role.", logic: "Check method, content type, field acceptance, response shape, and role-based object access independently; avoid assuming a schema is authoritative unless sourced.", tools: &["http_request", "http_probe", "http_diff", "content_discovery"], evidence: "Endpoint/method, schema source, role context, and paired response captures.", oracle: "differential" },
+        SecurityControl { id: "client-execution", playbook_id: "wstg-client", category: "client-side", goal: "Assess client-side behavior where a configured browser adapter is available.", logic: "Separate server reflection from browser execution; compare inert and test markers in the same rendering context and record when browser proof is unavailable.", tools: &["browser", "http_request", "http_diff"], evidence: "Page snapshot or browser artifact plus the exact source/sink context and control run.", oracle: "browser_deferred" },
+        SecurityControl { id: "secret-quality", playbook_id: "wstg-config", category: "token-quality", goal: "Evaluate token entropy only when a permitted sample is provided by the operator or lab.", logic: "Use a bounded sample, report statistical indicators as triage only, and do not claim cryptographic weakness from a small sample alone.", tools: &["sequencer", "jwt_decode"], evidence: "Sample size, collection context, metrics, and limitations; no secret values in report.", oracle: "statistical_review" },
     ]
+}
+
+/// Legacy broad WSTG list retained for API compatibility and summary UI.
+pub fn wstg_playbooks() -> Vec<(&'static str, &'static str)> {
+    let mut seen = HashSet::new();
+    security_controls()
+        .into_iter()
+        .filter_map(|control| {
+            if !seen.insert(control.playbook_id) {
+                return None;
+            }
+            Some((control.playbook_id, control.goal))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -4549,6 +4972,27 @@ No DoS testing. Do not modify data. No disclosure.
         let _ = std::fs::remove_file(&db);
     }
 
+    #[tokio::test]
+    async fn token_platform_brief_fetch_refuses_missing_or_empty_key_before_network() {
+        let missing =
+            fetch_engagement_brief(Platform::HackerOne, None, "https://example.test/program")
+                .await
+                .unwrap_err();
+        assert!(missing.to_string().contains("requires --api-key-env"));
+
+        let variable = format!("BUGFOUND_EMPTY_TEST_TOKEN_{}", std::process::id());
+        std::env::set_var(&variable, "  ");
+        let empty = fetch_engagement_brief(
+            Platform::HackerOne,
+            Some(&variable),
+            "https://example.test/program",
+        )
+        .await
+        .unwrap_err();
+        std::env::remove_var(&variable);
+        assert!(empty.to_string().contains("is empty"));
+    }
+
     #[test]
     fn platform_missing_key_is_an_engagement_error_not_a_fallback() {
         let db = temp_db("platform-missing-key");
@@ -4587,6 +5031,34 @@ No DoS testing. Do not modify data. No disclosure.
     /// A local brief authorising both risky classes must keep them authorised
     /// through the whole engagement path (not just through a bare `parse_roe`
     /// call), while the public brief fetcher is bypassed entirely.
+    #[test]
+    fn local_brief_only_builds_plan_without_creating_runner_sessions() {
+        let db = temp_db("brief-only-local");
+        let workspace =
+            std::env::temp_dir().join(format!("bugfound-brief-only-local-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&workspace);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let profile = engage_brief_only_with_local_brief(
+            &workspace,
+            &db,
+            "Program: Local Plan Only\nIn scope:\n- 127.0.0.1\nOut of scope:\n- all other hosts\n",
+            EngagementOptions::default(),
+            tx,
+        )
+        .unwrap();
+        let events: Vec<_> = rx.into_iter().collect();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, EngagementEvent::PlanUpdated { .. })));
+        assert!(events.iter().any(|event| matches!(event, EngagementEvent::Finished { summary } if summary.contains("no tools executed"))));
+        let store = Store::open(&db).unwrap();
+        let engagement = store.get_engagement(&profile.id).unwrap().unwrap();
+        assert_eq!(engagement.state, "brief_only");
+        assert!(store.list_sessions(100).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_file(&db);
+    }
+
     #[test]
     fn local_brief_path_parses_roe_and_marks_offline_source() {
         const LOCAL_BRIEF: &str = r#"
@@ -5770,6 +6242,146 @@ mod r10_tests {
     use super::*;
 
     #[test]
+    fn task_closure_requires_terminal_control_hypotheses() {
+        let store = Store::open(":memory:").unwrap();
+        let engagement = store
+            .create_engagement("https://example.com/program")
+            .unwrap();
+        let cases = [
+            ("validated", "done"),
+            ("ruled_out", "done"),
+            ("blocked", "blocked"),
+            ("not-applicable", "not-applicable"),
+            ("open_proof_gap", "needs-review"),
+        ];
+        let mut tasks = Vec::new();
+        for (index, (hypothesis_status, expected_task_status)) in cases.iter().enumerate() {
+            let playbook_id = format!("control-{index}");
+            let task = store
+                .create_task(&engagement.id, "control", &playbook_id, None, index as i64)
+                .unwrap();
+            store
+                .add_structured_hypothesis(
+                    &engagement.id,
+                    "control claim",
+                    &playbook_id,
+                    "claim",
+                    "precondition",
+                    "differential",
+                )
+                .unwrap();
+            let hypothesis = store
+                .list_hypotheses(&engagement.id)
+                .unwrap()
+                .pop()
+                .unwrap();
+            store
+                .hypothesis_transition(
+                    &hypothesis.id,
+                    hypothesis_status,
+                    "closure test",
+                    "evidence",
+                )
+                .unwrap();
+            tasks.push((task, *expected_task_status));
+        }
+        reconcile_task_closures(&store, &engagement.id).unwrap();
+        let actual = store.list_tasks(&engagement.id).unwrap();
+        for (task, expected) in tasks {
+            assert_eq!(
+                actual.iter().find(|row| row.id == task.id).unwrap().status,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn provider_no_tool_failure_marks_remaining_controls_and_preserves_closed_ones() {
+        let store = Store::open(":memory:").unwrap();
+        let engagement = store
+            .create_engagement("https://example.test/program")
+            .unwrap();
+        let failed = store
+            .create_task(&engagement.id, "failed", "control-failed", None, 0)
+            .unwrap();
+        let closed = store
+            .create_task(&engagement.id, "closed", "control-closed", None, 1)
+            .unwrap();
+        let open = store
+            .create_task(&engagement.id, "open", "control-open", None, 2)
+            .unwrap();
+        let closed_h = store
+            .add_structured_hypothesis(&engagement.id, "closed", "control-closed", "", "", "")
+            .unwrap();
+        store
+            .hypothesis_transition(&closed_h.id, "validated", "verified", "evidence")
+            .unwrap();
+        store.update_task_status(&closed.id, "done").unwrap();
+        let open_h = store
+            .add_structured_hypothesis(&engagement.id, "open", "control-open", "", "", "")
+            .unwrap();
+
+        let marked =
+            mark_remaining_controls_after_provider_failure(&store, &engagement.id, &failed.id)
+                .unwrap();
+        assert_eq!(marked, 1);
+        let tasks = store.list_tasks(&engagement.id).unwrap();
+        assert_eq!(
+            tasks.iter().find(|row| row.id == failed.id).unwrap().status,
+            "open"
+        );
+        assert_eq!(
+            tasks.iter().find(|row| row.id == closed.id).unwrap().status,
+            "done"
+        );
+        assert_eq!(
+            tasks.iter().find(|row| row.id == open.id).unwrap().status,
+            "needs-review"
+        );
+        let hypotheses = store.list_hypotheses(&engagement.id).unwrap();
+        assert_eq!(
+            hypotheses
+                .iter()
+                .find(|row| row.id == closed_h.id)
+                .unwrap()
+                .status,
+            "validated"
+        );
+        let updated_open = hypotheses.iter().find(|row| row.id == open_h.id).unwrap();
+        assert_eq!(updated_open.status, "open_proof_gap");
+        assert!(updated_open
+            .rationale
+            .contains("provider returned no tool calls"));
+    }
+
+    #[test]
+    fn provider_tool_call_failure_classifier_is_narrow_and_actionable() {
+        assert!(is_tool_call_capability_failure(
+            "provider returned a final response without tool calls after 1 recovery turn"
+        ));
+        assert!(is_tool_call_capability_failure(
+            "chat failed 400: tool_choice is not supported"
+        ));
+        assert!(!is_tool_call_capability_failure(
+            "chat failed 401: unauthorized"
+        ));
+        assert!(!is_tool_call_capability_failure(
+            "control has no covered result"
+        ));
+    }
+
+    #[test]
+    fn control_task_outcomes_never_treat_blocked_as_success() {
+        assert_eq!(control_task_outcome(0, 0, 0, 0), "needs-review");
+        assert_eq!(control_task_outcome(0, 1, 0, 0), "blocked");
+        assert_eq!(control_task_outcome(0, 1, 0, 1), "needs-review");
+        assert_eq!(control_task_outcome(0, 0, 1, 0), "not-applicable");
+        assert_eq!(control_task_outcome(0, 1, 1, 0), "needs-review");
+        assert_eq!(control_task_outcome(1, 1, 0, 0), "done");
+        assert_eq!(control_task_outcome(0, 0, 0, 1), "needs-review");
+    }
+
+    #[test]
     fn open_hypotheses_block_completed_outcome() {
         assert!(is_terminal_hypothesis("validated"));
         assert!(is_terminal_hypothesis("ruled_out"));
@@ -5797,7 +6409,8 @@ mod r10_tests {
                 status,
                 rationale,
                 "finding-1",
-            );
+            )
+            .unwrap();
             let rows = store.list_hypotheses(&session.id).unwrap();
             let updated = rows.iter().find(|row| row.id == hypothesis.id).unwrap();
             assert_ne!(updated.status, "confirmed-candidate");
@@ -5810,46 +6423,81 @@ mod r10_tests {
     }
 
     #[test]
-    fn coverage_drives_hypothesis_status() {
+    fn coverage_closure_aggregates_rows_without_last_row_wins() {
         let db = temp_db("r10-coverage-hypothesis");
         let store = Store::open(&db).unwrap();
         let session = store.create_session("goal").unwrap();
         let h = store
             .add_structured_hypothesis(&session.id, "claim", "WSTG-ATHZ", "claim", "", "")
             .unwrap();
+        for (target, status, rationale, evidence) in [
+            ("blocked.example.com", "blocked", "scope boundary", "call-1"),
+            ("api.example.com", "covered", "owner comparison", "call-2"),
+        ] {
+            store
+                .record_coverage_decision(bugfound_store::CoverageDecision {
+                    session_id: &session.id,
+                    target,
+                    method: "GET",
+                    path: "/api/users/1",
+                    requirement_id: "WSTG-ATHZ",
+                    status,
+                    rationale,
+                    evidence_ref: evidence,
+                })
+                .unwrap();
+        }
+        sync_hypotheses_from_coverage(&store, &session.id, "WSTG-ATHZ", &session.id).unwrap();
+        let rows = store.list_hypotheses(&session.id).unwrap();
+        let updated = rows.iter().find(|row| row.id == h.id).unwrap();
+        assert_eq!(updated.status, "tested");
+        assert_eq!(updated.rationale, "owner comparison; scope boundary");
+        assert_eq!(updated.evidence_ref, "call-1,call-2");
+    }
+
+    #[test]
+    fn skipped_coverage_is_not_applicable_not_tested() {
+        let store = Store::open(":memory:").unwrap();
+        let session = store.create_session("goal").unwrap();
+        let h = store
+            .add_structured_hypothesis(&session.id, "claim", "WSTG-CLIENT", "claim", "", "")
+            .unwrap();
         store
             .record_coverage_decision(bugfound_store::CoverageDecision {
                 session_id: &session.id,
                 target: "app.example.com",
                 method: "GET",
-                path: "/api/users/1",
-                requirement_id: "WSTG-ATHZ",
-                status: "blocked",
-                rationale: "scope wildcard",
-                evidence_ref: "call-1",
+                path: "/",
+                requirement_id: "WSTG-CLIENT",
+                status: "skipped",
+                rationale: "browser adapter unavailable",
+                evidence_ref: "",
             })
             .unwrap();
-        sync_hypotheses_from_coverage(&store, &session.id, "WSTG-ATHZ", &session.id);
-        let rows = store.list_hypotheses(&session.id).unwrap();
-        let updated = rows.iter().find(|row| row.id == h.id).unwrap();
-        assert_eq!(updated.status, "blocked");
-        assert_eq!(updated.rationale, "scope wildcard");
-        assert_eq!(updated.evidence_ref, "call-1");
+        sync_hypotheses_from_coverage(&store, &session.id, "WSTG-CLIENT", &session.id).unwrap();
+        let row = store
+            .list_hypotheses(&session.id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == h.id)
+            .unwrap();
+        assert_eq!(row.status, "not-applicable");
+        assert_eq!(row.rationale, "browser adapter unavailable");
     }
 
     #[test]
-    fn feedback_creates_asset_hypotheses_without_widening_scope() {
+    fn feedback_creates_asset_bound_control_tasks_without_widening_scope() {
         let db = temp_db("r10-feedback");
         let store = Store::open(&db).unwrap();
         let session = store.create_session("goal").unwrap();
         store
-            .upsert_asset(&session.id, "host", "api.example.com", None)
+            .upsert_asset(&session.id, "url", "https://api.example.com/v1/users", None)
             .unwrap();
         store
-            .upsert_asset(&session.id, "host", "evil.com", None)
+            .upsert_asset(&session.id, "url", "https://evil.com/", None)
             .unwrap();
         let mut trace = TraceRun::new("e");
-        let n = feedback_hypotheses(
+        let count = feedback_hypotheses(
             &store,
             "e",
             &session.id,
@@ -5857,14 +6505,53 @@ mod r10_tests {
             &mut trace,
         )
         .unwrap();
-        assert!(n >= 1);
-        let rows = store.list_hypotheses("e").unwrap();
-        assert!(rows
+        assert_eq!(
+            count, 3,
+            "config, API, and input controls should be scheduled"
+        );
+        let tasks = store.list_tasks("e").unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks.iter().all(|task| task
+            .target
+            .as_deref()
+            .is_some_and(|target| target.starts_with("https://api.example.com/"))));
+        assert!(!tasks.iter().any(|task| task.statement.contains("evil.com")));
+        let hypotheses = store.list_hypotheses("e").unwrap();
+        assert!(hypotheses
             .iter()
-            .any(|row| row.requirement_id == "asset:api.example.com"));
-        assert!(!rows
+            .any(|row| row.requirement_id == "config-exposure@https://api.example.com/v1/users"));
+        let scheduled = search_round_tasks(&store, "e", 2).unwrap();
+        assert_eq!(scheduled.len(), 3, "feedback controls enter the next round");
+        assert!(scheduled.iter().all(|task| task.target.is_some()));
+
+        let before_identity = store.list_tasks("e").unwrap().len();
+        store
+            .add_clue(
+                "e",
+                None,
+                "operator",
+                "identity_pair",
+                "{\"accounts\":[\"owner\",\"non-owner\"]}",
+            )
+            .unwrap();
+        let with_identity = feedback_hypotheses(
+            &store,
+            "e",
+            &session.id,
+            &["example.com".to_string()],
+            &mut trace,
+        )
+        .unwrap();
+        assert_eq!(
+            with_identity, 1,
+            "authz control requires an identity-pair clue"
+        );
+        let expanded = store.list_tasks("e").unwrap();
+        assert_eq!(expanded.len(), before_identity + 1);
+        assert!(expanded
             .iter()
-            .any(|row| row.requirement_id == "asset:evil.com"));
+            .any(|task| task.playbook_id.starts_with("authz-object-ownership@")));
+
         let again = feedback_hypotheses(
             &store,
             "e",
@@ -5873,7 +6560,7 @@ mod r10_tests {
             &mut trace,
         )
         .unwrap();
-        assert_eq!(again, 0);
+        assert_eq!(again, 0, "replayed feedback must be idempotent");
     }
 }
 

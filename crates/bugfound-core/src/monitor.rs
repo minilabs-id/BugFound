@@ -6,7 +6,7 @@
 //! it is operational telemetry and asserts no benchmark result.
 
 use crate::event::{Event, EventBus};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bugfound_store::Store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -290,7 +290,10 @@ impl Monitor {
         if handle.is_some() {
             return Ok(());
         }
-        self.append_journal("lifecycle", "monitor", None, None);
+        if let Err(err) = self.append_journal("lifecycle", "monitor", None, None) {
+            *self.inner.state.lock().unwrap() = MonitorState::Stopped;
+            return Err(err);
+        }
         let weak = Arc::downgrade(&self.inner);
         let period = self.inner.config.tick_period;
         *handle = Some(tokio::spawn(async move {
@@ -323,8 +326,7 @@ impl Monitor {
         for (session_id, id) in subscriptions {
             let _ = self.inner.bus.unsubscribe(&session_id, id);
         }
-        self.append_journal("lifecycle", "monitor", None, None);
-        Ok(())
+        self.append_journal("lifecycle", "monitor", None, None)
     }
 
     pub fn track(&self, key: &str) {
@@ -459,7 +461,7 @@ impl Monitor {
             no_benchmark_claim: true,
             claim: JOURNAL_CLAIM.to_string(),
         };
-        self.append_journal("evaluate", key, Some(&snapshot), Some(&report));
+        self.append_journal("evaluate", key, Some(&snapshot), Some(&report))?;
         Ok(report)
     }
 
@@ -586,7 +588,7 @@ impl Monitor {
         key: &str,
         snapshot: Option<&MonitorSnapshot>,
         health: Option<&HealthReport>,
-    ) {
+    ) -> Result<()> {
         let mut journal = self.inner.journal.lock().unwrap();
         let ts = now_rfc3339();
         let snapshot = snapshot.cloned().unwrap_or_else(|| self.snapshot(key));
@@ -599,7 +601,7 @@ impl Monitor {
         );
         let hash = format!("{:x}", Sha256::digest(canonical.as_bytes()));
         if journal.seen.contains(&hash) {
-            return;
+            return Ok(());
         }
         let line = JournalLine {
             v: 1,
@@ -615,21 +617,22 @@ impl Monitor {
             no_benchmark_claim: true,
             claim: JOURNAL_CLAIM.to_string(),
         };
-        if let Ok(mut file) = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&journal.path)
-        {
-            if serde_json::to_writer(&mut file, &line).is_ok() {
-                let _ = file.write_all(b"\n");
-                let _ = file.flush();
-            }
-        }
+            .with_context(|| format!("open monitor journal {}", journal.path.display()))?;
+        serde_json::to_writer(&mut file, &line).context("serialize monitor journal line")?;
+        file.write_all(b"\n")
+            .context("append monitor journal newline")?;
+        file.flush().context("flush monitor journal")?;
+        file.sync_all().context("sync monitor journal")?;
         journal.last_hash = hash.clone();
         journal.seen.push_back(hash);
         while journal.seen.len() > 4096 {
             journal.seen.pop_front();
         }
+        Ok(())
     }
 }
 
@@ -702,6 +705,41 @@ mod tests {
         assert_eq!(monitor.snapshot("a").total_suppressed, 1);
         assert_eq!(monitor.snapshot("b").total_observed, 1);
         assert!(monitor.resume("a"));
+    }
+
+    #[test]
+    fn failed_journal_append_does_not_advance_the_hash_chain() {
+        let store = Store::open(":memory:").unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("bugfound-monitor-journal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal_path = dir.join("journal.jsonl");
+        std::fs::create_dir(&journal_path).unwrap();
+        let monitor = Monitor::new(
+            store,
+            EventBus::new(),
+            MonitorConfig {
+                journal_dir: dir.clone(),
+                ..Default::default()
+            },
+        );
+        {
+            let mut journal = monitor.inner.journal.lock().unwrap();
+            journal.path = journal_path.clone();
+        }
+        assert!(monitor
+            .append_journal("failed", "session", None, None)
+            .is_err());
+        assert!(monitor.inner.journal.lock().unwrap().last_hash.is_empty());
+        std::fs::remove_dir(&journal_path).unwrap();
+        monitor
+            .append_journal("recovered", "session", None, None)
+            .unwrap();
+        let lines = std::fs::read_to_string(&journal_path).unwrap();
+        let line: JournalLine = serde_json::from_str(lines.trim()).unwrap();
+        assert!(line.prev_hash.is_empty());
+        assert_eq!(monitor.inner.journal.lock().unwrap().last_hash, line.hash);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

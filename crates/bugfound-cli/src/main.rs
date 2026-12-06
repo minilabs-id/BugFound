@@ -1412,6 +1412,61 @@ async fn main() -> Result<()> {
             if brief_file.is_some() {
                 println!("brief source: local brief file (offline; public brief fetch disabled)");
             }
+            if brief_only {
+                let db_path = db.unwrap_or_else(|| cfg.storage.path.clone());
+                let (tx, rx) = std::sync::mpsc::channel::<bugfound_engagement::EngagementEvent>();
+                let profile = if let Some(brief_text) = local_brief_text.as_deref() {
+                    bugfound_engagement::engage_brief_only_with_local_brief_async(
+                        Path::new(&cwd),
+                        Path::new(&db_path),
+                        brief_text,
+                        engagement_options(&cfg),
+                        tx,
+                    )
+                    .await?
+                } else {
+                    bugfound_engagement::engage_brief_only_with_platform_async(
+                        url.as_deref().unwrap_or_default(),
+                        Path::new(&cwd),
+                        Path::new(&db_path),
+                        engagement_options(&cfg),
+                        bugfound_engagement::EngagementPlatformOptions {
+                            platform: platform.into(),
+                            api_key_env,
+                        },
+                        tx,
+                    )
+                    .await?
+                };
+                for event in rx {
+                    match event {
+                        bugfound_engagement::EngagementEvent::Started { engagement_id } => {
+                            println!("engagement started: id={}", redact(&engagement_id));
+                        }
+                        bugfound_engagement::EngagementEvent::BriefIngested { .. } => {
+                            println!("brief ingested");
+                        }
+                        bugfound_engagement::EngagementEvent::PlanUpdated { tasks } => {
+                            println!("plan updated: {} entries", tasks.len());
+                            for task in tasks {
+                                println!("  - {}", redact(&task));
+                            }
+                        }
+                        bugfound_engagement::EngagementEvent::Finished { summary } => {
+                            println!("{}", redact(&summary));
+                        }
+                        bugfound_engagement::EngagementEvent::Error { message } => {
+                            eprintln!("brief-only error: {}", redact(&message));
+                        }
+                        _ => {}
+                    }
+                }
+                println!(
+                    "brief-only plan ready for {}; no LLM or target tools were run",
+                    redact(&profile.engagement)
+                );
+                return Ok(());
+            }
             // Only the environment-variable NAME is passed down. The CLI never
             // reads, prints or stores the token value.
             let platform_options = bugfound_engagement::EngagementPlatformOptions {
@@ -1844,6 +1899,74 @@ max_tokens_budget = 55
             error.to_string().contains("--url"),
             "unexpected clap error: {error}"
         );
+    }
+
+    #[test]
+    fn engage_accepts_brief_only_with_public_url_or_local_file() {
+        let public = Cli::try_parse_from([
+            "bugfound",
+            "engage",
+            "--url",
+            "https://hackerone.com/program",
+            "--brief-only",
+        ])
+        .expect("brief-only should accept a program URL");
+        assert!(matches!(
+            public.command,
+            Commands::Engage {
+                brief_only: true,
+                brief_file: None,
+                ..
+            }
+        ));
+
+        let local = Cli::try_parse_from([
+            "bugfound",
+            "engage",
+            "--brief-file",
+            "brief.txt",
+            "--brief-only",
+        ])
+        .expect("brief-only should accept a local brief");
+        assert!(matches!(
+            local.command,
+            Commands::Engage {
+                brief_only: true,
+                brief_file: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn brief_only_url_dispatch_uses_read_only_brief_api() {
+        let cli = Cli::try_parse_from([
+            "bugfound",
+            "engage",
+            "--url",
+            "http://127.0.0.1:8080/program",
+            "--brief-only",
+            "--platform",
+            "generic",
+        ])
+        .expect("parse generic URL brief-only request");
+        match cli.command {
+            Commands::Engage {
+                url,
+                brief_file,
+                brief_only,
+                platform,
+                ..
+            } => {
+                assert_eq!(url.as_deref(), Some("http://127.0.0.1:8080/program"));
+                assert!(brief_file.is_none());
+                assert!(brief_only);
+                assert!(matches!(platform, PlatformArg::Generic));
+            }
+            _ => panic!("expected engage command"),
+        }
+        // This assertion covers only argument routing. The actual read-only
+        // HTTP ingestion path is exercised by bugfound-engagement integration tests.
     }
 
     #[test]

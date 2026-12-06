@@ -25,11 +25,20 @@ commands in `docs/PRODUCTION_PLAN.md` §4; no test count is recorded here.
 | `bugfound-engagement` | Brief ingestion, ROE classification, WSTG planning, role-scoped runs, finding verification, report building. |
 | `bugfound-proxy` | Bounded HTTP/CONNECT intercepting proxy with a scope gate. |
 | `bugfound-collaborator` | Self-hosted HTTP/DNS interaction listener for OOB checks. |
-| `bugfound-cli` | Command-line interface. |
-| `bugfound-desktop` | Windows desktop interface (egui/eframe). |
+| `bugfound-cli` | CLI support/automation interface; desktop is the supported end-user entry point. |
+| `bugfound-desktop` | Primary Windows desktop application (egui/eframe). |
 
 `research/` holds third-party source clones kept for reference; they are
 git-ignored and are not part of the build.
+
+## Security audit skill
+
+BugFound vendors the [Cloudflare security-audit skill](skills/security-audit/SKILL.md)
+as a pinned, MIT-licensed review methodology and report-validation toolkit. See
+[`skills/security-audit/DEPENDENCY.md`](skills/security-audit/DEPENDENCY.md) for
+the upstream commit, license, integration boundaries, and update process. It is
+not a Rust build dependency and does not authorize testing any target; BugFound's
+scope and operator-approval controls still apply.
 
 ## Behavior implemented in code
 
@@ -61,32 +70,30 @@ git-ignored and are not part of the build.
   ROE, Methodology, Findings, Coverage, Timeline and Appendices into the
   workspace. Redaction is applied at report and CLI output boundaries.
 
-## Interfaces
+## Primary application: desktop
 
-```sh
-bugfound init --force
-bugfound engage --url <url> --cwd ./engagement
-bugfound engage --brief-file brief.txt --cwd ./engagement --brief-only
-bugfound engage --url <url> --platform hackerone --api-key-env H1_TOKEN
-bugfound engagement --id <id> --status|--pause|--resume|--abort
-bugfound engagement --id <id> --resume --revalidate-brief
-bugfound authorize --url <url> --content-hash <sha> --rule <line> --operator <name>
-bugfound receipt add --program-url <url> --brief-content-hash <sha> --scope-version <v> --terms-hash <sha> --operator <name> --expires-at <iso>
-bugfound receipt list --program-url <url>
-bugfound run --goal "..." --cwd ./engagement
-bugfound resume --session <id> --approve|--deny
-bugfound sessions|logs|findings|assets|artifacts|report|status|approvals
-bugfound hypothesis --session <id> --add "..."
-bugfound plan|tokens|tools|doctor|verify-log --session <id>
-bugfound scope-import --file brief.txt --program "Acme"
+Desktop is the single supported end-user entry point. On Windows, run from the
+repository root:
+
+```bat
+start-desktop.bat
 ```
 
-The desktop build uses the same crates. `start-desktop.bat` launches it on
-Windows. Its surface is a conversation: type a program URL or a follow-up
-message, read streamed assistant text and tool activity in the same timeline,
-and answer approval prompts inline. One long-lived worker owns the Tokio
-runtime, the conversation session and the engagement driver. Configuration is
-read from `bugfound.toml`; see `config/bugfound.example.toml`.
+This builds the release desktop app when needed and opens it. For faster local
+iteration, use `start-desktop.bat dev` to build/run the debug profile. The desktop
+surface provides sessions, engagement, approvals, findings, reports, tools, logs,
+and configuration in one UI. The launcher starts the app from the repository root,
+so configuration is read from `bugfound.toml` there. When that file is absent the
+app falls back to the fail-closed defaults in
+`crates/bugfound-desktop/src/config.rs`.
+
+The CLI crate remains in the workspace for development, automation, and existing
+operational integrations. It is not a second end-user product or a separate
+backend: desktop and CLI use the same core, policy, engagement, tools, and store
+crates. Do not remove those shared crates when simplifying the product entry point.
+
+Run `cargo run -p bugfound-cli -- --help` to list the automation commands; the CLI
+is intentionally absent from the user-facing workflow above.
 
 ## Verification
 

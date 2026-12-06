@@ -1,8 +1,8 @@
 use bugfound_engagement::{
     cvss_base, engage_with_local_brief_tx_and_roe, engage_with_local_brief_tx_and_roe_and_loop,
     extract_profile_from_text, normalize_scope_pattern, parse_roe, roe_classify, roe_overrides,
-    roe_unparsed_constraints, wstg_playbooks, EngagementEvent, EngagementLoopOptions,
-    EngagementOptions, EngagementRoeOptions, RoePolicyMode,
+    roe_unparsed_constraints, security_controls, wstg_playbooks, EngagementEvent,
+    EngagementLoopOptions, EngagementOptions, EngagementRoeOptions, RoePolicyMode,
 };
 use bugfound_policy::Mode;
 use bugfound_store::Store;
@@ -123,13 +123,33 @@ fn engagement_options_default_denies_risk_and_has_no_auto_approval() {
 }
 
 #[test]
-fn planner_has_supported_playbook_count() {
+fn planner_has_multi_angle_security_controls_with_explicit_evidence() {
     let playbooks = wstg_playbooks();
-    assert!((6..=9).contains(&playbooks.len()));
+    assert_eq!(playbooks.len(), 9);
     let ids: Vec<&str> = playbooks.iter().map(|(id, _)| *id).collect();
     assert!(ids.contains(&"wstg-info"));
     assert!(ids.contains(&"wstg-injection"));
     assert!(ids.contains(&"wstg-api"));
+
+    let controls = security_controls();
+    assert!(controls.len() > playbooks.len());
+    let mut control_ids = std::collections::HashSet::new();
+    let mut playbook_ids = std::collections::HashSet::new();
+    for control in &controls {
+        assert!(
+            control_ids.insert(control.id),
+            "duplicate control id {}",
+            control.id
+        );
+        assert!(ids.contains(&control.playbook_id));
+        assert!(!control.goal.is_empty());
+        assert!(!control.logic.is_empty());
+        assert!(!control.tools.is_empty());
+        assert!(!control.evidence.is_empty());
+        assert!(!control.oracle.is_empty());
+        playbook_ids.insert(control.playbook_id);
+    }
+    assert_eq!(playbook_ids.len(), playbooks.len());
 }
 
 #[test]
@@ -697,22 +717,61 @@ fn max_rounds_one_preserves_existing_behavior() {
 }
 
 #[test]
-fn completed_playbooks_are_revisited_in_later_rounds() {
-    // A completed playbook from round 1 must be retried in round 2 with a
-    // different angle when the operator configured more than one round.
+fn later_rounds_select_only_unresolved_or_failed_tasks_in_stable_priority_order() {
     let store = Store::open(":memory:").unwrap();
     let id = store
         .create_engagement("https://example.com/program")
         .unwrap()
         .id;
+    let done_gap = store
+        .create_task(&id, "proof gap", "WSTG-GAP", None, 1)
+        .unwrap();
+    let done_terminal = store
+        .create_task(&id, "terminal", "WSTG-DONE", None, 0)
+        .unwrap();
+    let failed = store
+        .create_task(&id, "failed task", "WSTG-FAIL", None, 2)
+        .unwrap();
+    for task in [&done_gap, &done_terminal] {
+        store.update_task_status(&task.id, "done").unwrap();
+    }
+    store.update_task_status(&failed.id, "failed").unwrap();
     store
-        .create_task(&id, "task", "WSTG-INFO", None, 0)
+        .add_structured_hypothesis(&id, "gap", "WSTG-GAP", "claim", "", "")
+        .unwrap();
+    let terminal = store
+        .add_structured_hypothesis(&id, "done", "WSTG-DONE", "claim", "", "")
         .unwrap();
     store
-        .update_task_status(&store.list_tasks(&id).unwrap()[0].id, "done")
+        .hypothesis_transition(&terminal.id, "validated", "verified", "evidence")
         .unwrap();
-    let tasks = bugfound_engagement::search_round_tasks(&store, &id, 2).unwrap();
-    assert_eq!(tasks.len(), 1);
+
+    let first = bugfound_engagement::search_round_tasks(&store, &id, 2).unwrap();
+    let second = bugfound_engagement::search_round_tasks(&store, &id, 2).unwrap();
+    let ids: Vec<_> = first.iter().map(|task| task.id.as_str()).collect();
+    let second_ids: Vec<_> = second.iter().map(|task| task.id.as_str()).collect();
+    assert_eq!(ids, second_ids, "planner output must be deterministic");
+    assert_eq!(ids, vec![done_gap.id.as_str(), failed.id.as_str()]);
+}
+
+#[test]
+fn round_one_keeps_all_unfinished_tasks_but_skips_terminal_tasks() {
+    let store = Store::open(":memory:").unwrap();
+    let id = store
+        .create_engagement("https://example.com/program")
+        .unwrap()
+        .id;
+    let open = store
+        .create_task(&id, "open", "WSTG-OPEN", None, 0)
+        .unwrap();
+    let done = store
+        .create_task(&id, "done", "WSTG-DONE", None, 1)
+        .unwrap();
+    store.update_task_status(&done.id, "completed").unwrap();
+
+    let selected = bugfound_engagement::search_round_tasks(&store, &id, 1).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].id, open.id);
 }
 
 #[test]

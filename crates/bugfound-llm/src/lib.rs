@@ -291,6 +291,13 @@ impl LlmClient {
 
 #[async_trait]
 impl Llm for LlmClient {
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities {
+            tool_calling: true,
+            ..ModelCapabilities::default()
+        }
+    }
+
     async fn resolve_model(&self) -> Result<String> {
         if let Some(m) = &self.cfg.default_model {
             let m = m.trim();
@@ -359,6 +366,11 @@ impl Llm for LlmClient {
                 })
                 .collect();
             body["tools"] = serde_json::Value::Array(t);
+            // OpenAI-compatible gateways may default to plain text even when
+            // function tools are present. Explicit `auto` asks the model to
+            // choose an available tool when useful without forcing an arbitrary
+            // call; policy enforcement remains in the runner.
+            body["tool_choice"] = serde_json::json!("auto");
         }
 
         let mut candidates = vec![model.to_string()];
@@ -835,6 +847,38 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_enables_automatic_tool_choice_when_tools_are_present() {
+        let (base, server) = serve(vec![(
+            200,
+            r#"{"choices":[{"message":{"content":"ok","tool_calls":[]},"finish_reason":"stop"}]}"#,
+            None,
+        )]);
+        let client = fallback_client(&base, &[]);
+        let tool = ToolSpec::new("http_probe", "probe", serde_json::json!({"type":"object"}));
+        client.chat_full("m-a", &[], &[tool]).await.unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].split("\r\n\r\n").nth(1).unwrap();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["tool_choice"], "auto");
+        assert_eq!(json["tools"][0]["function"]["name"], "http_probe");
+    }
+
+    #[tokio::test]
+    async fn request_omits_tool_choice_without_tools() {
+        let (base, server) = serve(vec![(
+            200,
+            r#"{"choices":[{"message":{"content":"ok","tool_calls":[]},"finish_reason":"stop"}]}"#,
+            None,
+        )]);
+        let client = fallback_client(&base, &[]);
+        client.chat_full("m-a", &[], &[]).await.unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].contains("tool_choice"));
     }
 
     #[tokio::test]

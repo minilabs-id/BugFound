@@ -23,8 +23,13 @@ Only absolute-form HTTP requests are accepted (standard proxy requests).
 
 - At least one `--scope-in` or `--scope-out` entry is required; an empty scope
   configuration fails closed at startup.
-- Every request target is checked with `bugfound_tools::scope_target_allowed`.
-  A denied request returns `403` and is recorded as `decision: "drop"`.
+- Every forwarded request is checked with `bugfound_tools::scope_url_allowed`, so
+  path-scoped out-of-scope rules (`host/admin/*`) are evaluated against the real
+  request URL. A denied request returns `403` and is recorded as
+  `decision: "drop"`.
+- `CONNECT` exposes only a host, so a tunnel is refused
+  (`path_exclusion_unknown_path`) when an out-of-scope path rule names that host;
+  the proxy fails closed instead of forwarding an unchecked path.
 - With `--require-ack`, the operator must answer `y` on stdin. EOF, an empty
   answer, or anything else is a fail-closed drop (`operator_declined`).
 - `--max-requests` is a hard cap; the listener stops after that many requests.

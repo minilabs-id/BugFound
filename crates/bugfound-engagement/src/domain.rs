@@ -9,7 +9,7 @@ use bugfound_kernel_traits::{
 use bugfound_store::{domain_progress_count, persist_tool_result, Hypothesis, MemoryWrite, Store};
 use bugfound_tools::ToolResult;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::roles::{role_profile, RoleId};
 
@@ -87,44 +87,112 @@ impl ProgressObserver for BountyDomain {
     }
 }
 
-/// Coverage-driven target suggestions: expand wildcard scope entries, remove
-/// already covered targets, and rank candidates mentioned by hypotheses.
+/// Coverage-driven target suggestions. Scope entries are the only source of
+/// candidates; hypotheses can change ranking but can never introduce a target.
 pub fn prioritize_targets(
     scope_in: &[String],
     covered: &[String],
     hypotheses: &[Hypothesis],
 ) -> Vec<String> {
-    let mut candidates = Vec::new();
+    let mut candidates = HashSet::new();
     for pattern in scope_in {
-        let pattern = pattern.trim().to_ascii_lowercase();
-        if let Some(suffix) = pattern.strip_prefix("*.") {
-            candidates.push(suffix.to_string());
+        let Some(host) = normalized_host(pattern) else {
+            continue;
+        };
+        if let Some(suffix) = host.strip_prefix("*.") {
+            candidates.insert(suffix.to_string());
             for sub in ["www", "api", "dev", "staging", "mail", "admin"] {
-                candidates.push(format!("{sub}.{suffix}"));
+                candidates.insert(format!("{sub}.{suffix}"));
             }
-        } else if !pattern.is_empty() && !pattern.contains('/') {
-            candidates.push(pattern);
+        } else {
+            candidates.insert(host);
         }
     }
-    let covered: HashSet<String> = covered.iter().map(|c| c.to_ascii_lowercase()).collect();
-    let mut ranked: Vec<(usize, String)> = candidates
+
+    let covered: HashSet<String> = covered
+        .iter()
+        .filter_map(|target| normalized_host(target))
+        .map(|host| host.trim_start_matches("*.").to_string())
+        .collect();
+    let mut scores: HashMap<String, i64> = HashMap::new();
+    for candidate in candidates {
+        let mut score = 0i64;
+        for hypothesis in hypotheses {
+            let status = hypothesis.status.to_ascii_lowercase();
+            // Closed outcomes are not work to schedule again. Proof gaps and
+            // explicitly open hypotheses are the most valuable to revisit.
+            let weight = match status.as_str() {
+                "open_proof_gap" | "needs-review" => 8,
+                "open" | "confirmed-candidate" => 5,
+                "tested" | "in_progress" => 2,
+                "validated" | "ruled_out" | "blocked" | "not-applicable" | "disproved" => 0,
+                _ => 1,
+            };
+            if weight == 0 {
+                continue;
+            }
+            let evidence = format!(
+                "{} {} {} {}",
+                hypothesis.statement,
+                hypothesis.claim,
+                hypothesis.preconditions,
+                hypothesis.rationale
+            )
+            .to_ascii_lowercase();
+            // Rank assets named in an open hypothesis above generic scope
+            // candidates. Keep the match boundary host-aware to avoid ranking
+            // `api.example.com.attacker.invalid` for `api.example.com`.
+            let mentions = evidence
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-')
+                .any(|token| token == candidate);
+            if mentions {
+                score += weight;
+            }
+        }
+        scores.insert(candidate, score);
+    }
+
+    let mut ranked: Vec<(i64, String)> = scores
         .into_iter()
-        .filter(|candidate| !covered.contains(candidate))
-        .map(|candidate| {
-            let score = hypotheses
-                .iter()
-                .filter(|hypothesis| {
-                    hypothesis
-                        .statement
-                        .to_ascii_lowercase()
-                        .contains(&candidate)
-                })
-                .count();
-            (score, candidate)
-        })
+        .filter(|(candidate, _)| !covered.contains(candidate))
+        .map(|(candidate, score)| (score, candidate))
         .collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     ranked.into_iter().map(|(_, candidate)| candidate).collect()
+}
+
+/// Canonical host key for scope, URL, and coverage inputs. URLs are reduced to
+/// their hostname; wildcard prefixes are preserved for scope rules.
+fn normalized_host(value: &str) -> Option<String> {
+    let raw = value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (wildcard, candidate) = if let Some(suffix) = raw.strip_prefix("*.") {
+        (true, suffix)
+    } else {
+        (false, raw)
+    };
+    let candidate = if candidate.contains("://") {
+        url::Url::parse(candidate).ok()?.host_str()?.to_string()
+    } else {
+        candidate
+            .split_once('/')
+            .map(|(host, _)| host)
+            .unwrap_or(candidate)
+            .trim_end_matches('.')
+            .to_string()
+    };
+    if candidate.is_empty() || candidate.contains('*') || candidate.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let candidate = candidate.to_ascii_lowercase();
+    Some(if wildcard {
+        format!("*.{candidate}")
+    } else {
+        candidate
+    })
 }
 
 #[cfg(test)]
@@ -140,6 +208,87 @@ mod tests {
         assert!(targets.contains(&"api.example.com".to_string()));
         assert!(targets.contains(&"api.internal".to_string()));
         assert!(!targets.contains(&"www.example.com".to_string()));
+    }
+
+    fn hypothesis(status: &str, statement: &str) -> Hypothesis {
+        Hypothesis {
+            id: "h1".into(),
+            session_id: "s1".into(),
+            statement: statement.into(),
+            status: status.into(),
+            created_at: String::new(),
+            requirement_id: "asset-test".into(),
+            claim: String::new(),
+            preconditions: String::new(),
+            oracle_type: String::new(),
+            rationale: String::new(),
+            evidence_ref: String::new(),
+            updated_at: None,
+        }
+    }
+
+    #[test]
+    fn planner_prioritizes_open_proof_gaps_and_ignores_terminal_hypotheses() {
+        let scope = vec!["*.example.com".to_string()];
+        let hypotheses = vec![
+            hypothesis("open", "Investigate www.example.com"),
+            hypothesis(
+                "open_proof_gap",
+                "Recheck api.example.com with a paired control",
+            ),
+            hypothesis("validated", "Already confirmed on admin.example.com"),
+            hypothesis("ruled_out", "Rule out mail.example.com"),
+        ];
+        let targets = prioritize_targets(&scope, &[], &hypotheses);
+        assert_eq!(targets[0], "api.example.com");
+        assert_eq!(targets[1], "www.example.com");
+        assert!(
+            targets
+                .iter()
+                .position(|t| t == "admin.example.com")
+                .unwrap()
+                > 1
+        );
+        assert!(
+            targets
+                .iter()
+                .position(|t| t == "mail.example.com")
+                .unwrap()
+                > 1
+        );
+    }
+
+    #[test]
+    fn planner_normalizes_covered_urls_and_deduplicates_candidates() {
+        let scope = vec![
+            "API.Example.com/api/".to_string(),
+            "https://api.example.com/v1".to_string(),
+            "api.example.com".to_string(),
+        ];
+        let covered = vec!["https://API.EXAMPLE.COM/health".to_string()];
+        let targets = prioritize_targets(&scope, &covered, &[]);
+        assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn planner_hypotheses_cannot_add_out_of_scope_targets() {
+        let scope = vec!["api.example.com".to_string()];
+        let hypotheses = vec![hypothesis(
+            "open_proof_gap",
+            "Investigate api.example.com and attacker.invalid",
+        )];
+        assert_eq!(
+            prioritize_targets(&scope, &[], &hypotheses),
+            vec!["api.example.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn planner_keeps_host_from_wildcard_path_scope() {
+        let scope = vec!["*.api.example.com/api/".to_string()];
+        let targets = prioritize_targets(&scope, &[], &[]);
+        assert!(targets.contains(&"api.example.com".to_string()));
+        assert!(targets.contains(&"staging.api.example.com".to_string()));
     }
 
     #[test]

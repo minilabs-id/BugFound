@@ -97,6 +97,8 @@ const DEFAULT_LEASE_SECS: i64 = 120;
 const DEFAULT_APPROVAL_TTL_SECS: i64 = 900;
 /// A tool call may repeat this many times before the duplicate guard skips it.
 const MAX_DUPLICATE_REPEATS: usize = 2;
+/// One bounded recovery turn when a tool-capable provider answers without using tools.
+const MAX_NO_TOOL_CALL_RETRIES: usize = 1;
 /// Number of recent successful low-risk results considered for repeat echo.
 const REPEAT_ECHO_WINDOW: i64 = 4;
 /// Window during which a 429/403 target stays on cooldown.
@@ -2386,6 +2388,55 @@ impl Runner {
             }
 
             let final_text = resp.content.unwrap_or_else(|| "(no content)".to_string());
+            let prior_tool_call = self
+                .store
+                .list_messages(session_id)?
+                .iter()
+                .filter(|message| message.role == "assistant")
+                .filter_map(|message| message.tool_calls_json.as_deref())
+                .filter_map(|raw| serde_json::from_str::<Vec<bugfound_llm::ToolCall>>(raw).ok())
+                .any(|calls| !calls.is_empty());
+            if !tool_specs.is_empty() && self.llm.capabilities().tool_calling && !prior_tool_call {
+                let retries = self
+                    .store
+                    .list_events(session_id, 1000)?
+                    .iter()
+                    .filter(|event| event.kind == "llm.no_tool_calls_retry")
+                    .count();
+                if retries < MAX_NO_TOOL_CALL_RETRIES {
+                    self.store
+                        .add_message(session_id, "assistant", &final_text)?;
+                    let retry_prompt = "Your previous response did not invoke any tools. Continue the assigned task by choosing one applicable tool from the available tool list. Use only targets and evidence present in the task and scope; do not invent targets. If a prerequisite is missing, state the precise blocker and stop.".to_string();
+                    self.log_event(
+                        session_id,
+                        "warn",
+                        "llm.no_tool_calls_retry",
+                        &format!(
+                            "provider returned text without tool calls; issuing bounded recovery turn {}/{}",
+                            retries + 1,
+                            MAX_NO_TOOL_CALL_RETRIES
+                        ),
+                    );
+                    self.store.add_message(session_id, "user", &retry_prompt)?;
+                    continue;
+                }
+                let diagnosis = format!(
+                    "provider returned a final response without tool calls after {} recovery turn(s) while {} tools were available; check model tool-calling support, provider tool_choice handling, and prompt/tool-schema compatibility",
+                    retries,
+                    tool_specs.len()
+                );
+                self.store
+                    .add_message(session_id, "assistant", &final_text)?;
+                self.log_event(session_id, "error", "llm.no_tool_calls", &diagnosis);
+                self.finish(
+                    session_id,
+                    "failed",
+                    "error",
+                    "llm.no_tool_calls",
+                    &diagnosis,
+                );
+                return Err(anyhow!(diagnosis));
+            }
             self.store
                 .add_message(session_id, "assistant", &final_text)?;
             self.finish(

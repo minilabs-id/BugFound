@@ -72,7 +72,9 @@ struct DesktopApp {
     cwd: String,
     status: String,
     last_output: String,
+    session_filter: String,
     selected: Option<String>,
+    confirm_abort: bool,
     sessions: Vec<bugfound_store::Session>,
     messages: Vec<bugfound_store::Message>,
     events: Vec<bugfound_store::Event>,
@@ -86,6 +88,7 @@ struct DesktopApp {
     cfg_default_model: String,
     cfg_system_prompt: String,
     cfg_proxy_url: String,
+    show_api_key: bool,
     scope_engagement: String,
     scope_notes: String,
     scope_in_text: String,
@@ -128,7 +131,9 @@ impl DesktopApp {
             cwd: ".".into(),
             status: "ready".into(),
             last_output: String::new(),
+            session_filter: String::new(),
             selected: None,
+            confirm_abort: false,
             sessions: Vec::new(),
             messages: Vec::new(),
             events: Vec::new(),
@@ -142,6 +147,7 @@ impl DesktopApp {
             cfg_default_model: String::new(),
             cfg_system_prompt: String::new(),
             cfg_proxy_url: String::new(),
+            show_api_key: false,
             scope_engagement: String::new(),
             scope_notes: String::new(),
             scope_in_text: String::new(),
@@ -417,6 +423,18 @@ impl DesktopApp {
     }
 }
 
+fn app_status_badge(status: &str, busy: bool) -> (&'static str, egui::Color32) {
+    if busy {
+        ("Running", egui::Color32::from_rgb(240, 178, 70))
+    } else if status.to_ascii_lowercase().contains("error")
+        || status.to_ascii_lowercase().contains("invalid")
+    {
+        ("Needs attention", egui::Color32::from_rgb(231, 95, 95))
+    } else {
+        ("Ready", egui::Color32::from_rgb(93, 190, 145))
+    }
+}
+
 fn lines(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -439,34 +457,52 @@ impl eframe::App for DesktopApp {
                 Some(ctx.load_texture("bugfound_logo", image, egui::TextureOptions::LINEAR));
         }
 
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(texture) = &self.logo_texture {
-                    ui.add(egui::Image::from_texture(texture).max_size([34.0, 44.0].into()));
-                }
-                ui.heading("bugfound Desktop");
-                ui.separator();
-                for (tab, label) in [
-                    (Tab::Sessions, "Sessions"),
-                    (Tab::Run, "New Run"),
-                    (Tab::Approvals, "Approvals"),
-                    (Tab::Config, "Config"),
-                    (Tab::Tools, "Tools"),
-                    (Tab::Logs, "Logs"),
-                    (Tab::Engagement, "Engagement"),
-                ] {
-                    if ui.selectable_label(self.tab == tab, label).clicked() {
-                        self.tab = tab;
-                        self.refresh();
+        egui::TopBottomPanel::top("top")
+            .exact_height(68.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(texture) = &self.logo_texture {
+                        ui.add(egui::Image::from_texture(texture).max_size([30.0, 40.0].into()));
                     }
-                }
-                ui.separator();
-                ui.label(redact(&self.status));
-                if ui.button("Refresh").clicked() {
-                    self.refresh();
-                }
+                    ui.vertical(|ui| {
+                        ui.heading("BugFound");
+                        ui.small("Desktop control room");
+                    });
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        for (tab, label) in [
+                            (Tab::Sessions, "Sessions"),
+                            (Tab::Run, "New Run"),
+                            (Tab::Approvals, "Approvals"),
+                            (Tab::Engagement, "Engagement"),
+                            (Tab::Config, "Settings"),
+                            (Tab::Tools, "Tools"),
+                            (Tab::Logs, "Logs"),
+                        ] {
+                            let label = if tab == Tab::Approvals && !self.pending.is_empty() {
+                                format!("Approvals ({})", self.pending.len())
+                            } else {
+                                label.to_string()
+                            };
+                            if ui.selectable_label(self.tab == tab, label).clicked() {
+                                self.tab = tab;
+                                self.refresh();
+                            }
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Refresh").clicked() {
+                            self.refresh();
+                            self.refresh_engagement_status();
+                        }
+                        let (status, color) = app_status_badge(
+                            &self.status,
+                            self.worker.is_some() || self.engage_worker.is_some(),
+                        );
+                        ui.colored_label(color, format!("● {status}"));
+                    });
+                });
             });
-        });
 
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Sessions => self.ui_sessions(ui),
@@ -485,6 +521,13 @@ impl DesktopApp {
         ui.horizontal(|ui| {
             ui.heading("Sessions");
             ui.label(format!("{} total", self.sessions.len()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_sized(
+                    [220.0, 28.0],
+                    egui::TextEdit::singleline(&mut self.session_filter)
+                        .hint_text("Filter by goal or status"),
+                );
+            });
         });
         ui.separator();
         egui::SidePanel::left("session_list")
@@ -493,11 +536,20 @@ impl DesktopApp {
             .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for session in self.sessions.clone() {
+                        let goal = redact(&session.goal);
+                        let query = self.session_filter.trim().to_ascii_lowercase();
+                        if !query.is_empty()
+                            && !session.state.to_ascii_lowercase().contains(&query)
+                            && !goal.to_ascii_lowercase().contains(&query)
+                            && !session.id.to_ascii_lowercase().contains(&query)
+                        {
+                            continue;
+                        }
                         let label = format!(
-                            "{}\n{} | {}",
+                            "{}  ·  {}\n{}",
                             &session.id[..session.id.len().min(8)],
                             session.state,
-                            redact(&session.goal).chars().take(60).collect::<String>()
+                            goal.chars().take(68).collect::<String>()
                         );
                         if ui
                             .selectable_label(
@@ -514,7 +566,11 @@ impl DesktopApp {
             });
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let Some(id) = self.selected.clone() else {
-                ui.label("select a session");
+                ui.vertical_centered(|ui| {
+                    ui.add_space(70.0);
+                    ui.heading("Choose a session");
+                    ui.label("Select a session on the left to inspect its messages, findings, and evidence.");
+                });
                 return;
             };
             ui.horizontal(|ui| {
@@ -612,61 +668,132 @@ impl DesktopApp {
     }
 
     fn ui_run(&mut self, ui: &mut egui::Ui) {
-        ui.heading("New engagement run");
-        ui.label("Goal:");
-        ui.text_edit_multiline(&mut self.goal);
-        ui.horizontal(|ui| {
-            ui.label("Workspace:");
-            ui.text_edit_singleline(&mut self.cwd);
+        ui.heading("Start a run");
+        ui.label(
+            "Describe the authorized task. Scope and tool policy still apply to every action.",
+        );
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.group(|ui| {
+                ui.heading("1 · Task");
+                ui.label("Goal");
+                ui.add_sized(
+                    [ui.available_width(), 110.0],
+                    egui::TextEdit::multiline(&mut self.goal)
+                        .hint_text("Example: Review the authorized API for access-control gaps…"),
+                );
+                ui.add_space(6.0);
+                ui.label("Workspace folder");
+                ui.add_sized(
+                    [ui.available_width(), 28.0],
+                    egui::TextEdit::singleline(&mut self.cwd).hint_text("./engagement"),
+                );
+            });
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.heading("2 · Autonomy");
+                ui.radio_value(
+                    &mut self.run_mode_choice,
+                    ModeChoice::Ask,
+                    "Ask before approval-gated actions",
+                );
+                ui.radio_value(
+                    &mut self.run_mode_choice,
+                    ModeChoice::FullAuto,
+                    "Full auto within configured policy and budgets",
+                );
+                if self.run_mode_choice == ModeChoice::FullAuto {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(240, 178, 70),
+                        "Review scope, policy, and opt-ins in Settings before starting.",
+                    );
+                }
+            });
+            ui.add_space(8.0);
+            let can_start = !self.goal.trim().is_empty()
+                && !self.cwd.trim().is_empty()
+                && self.worker.is_none();
+            if ui
+                .add_enabled(can_start, egui::Button::new("Start run"))
+                .clicked()
+            {
+                let job = Job::Run {
+                    goal: self.goal.trim().to_string(),
+                    cwd: self.cwd.trim().to_string(),
+                    mode: self.run_mode_choice.into(),
+                };
+                self.spawn(job, "run");
+            }
+            if !self.goal.trim().is_empty() && self.cwd.trim().is_empty() {
+                ui.colored_label(egui::Color32::LIGHT_RED, "Choose a workspace folder first.");
+            }
+            ui.add_space(12.0);
+            ui.group(|ui| {
+                ui.heading("Latest result");
+                if self.last_output.is_empty() {
+                    ui.weak("Run output will appear here.");
+                } else {
+                    ui.add_sized(
+                        [ui.available_width(), 180.0],
+                        egui::TextEdit::multiline(&mut self.last_output).interactive(false),
+                    );
+                }
+            });
         });
-        ui.horizontal(|ui| {
-            ui.radio_value(
-                &mut self.run_mode_choice,
-                ModeChoice::Ask,
-                "ask (require approval)",
-            );
-            ui.radio_value(
-                &mut self.run_mode_choice,
-                ModeChoice::FullAuto,
-                "full_auto (policy bounded)",
-            );
-        });
-        if ui.button("Start run").clicked() {
-            let job = Job::Run {
-                goal: self.goal.trim().to_string(),
-                cwd: self.cwd.clone(),
-                mode: self.run_mode_choice.into(),
-            };
-            self.spawn(job, "run");
-        }
-        ui.separator();
-        ui.label("Last output:");
-        ui.text_edit_multiline(&mut self.last_output);
     }
 
     fn ui_approvals(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Pending approvals");
+        ui.horizontal(|ui| {
+            ui.heading("Approvals");
+            ui.colored_label(
+                if self.pending.is_empty() {
+                    egui::Color32::from_rgb(93, 190, 145)
+                } else {
+                    egui::Color32::from_rgb(240, 178, 70)
+                },
+                format!("{} pending", self.pending.len()),
+            );
+        });
+        ui.label("Review the requested tool, risk, and arguments before deciding.");
         if self.pending.is_empty() {
-            ui.label("(none)");
+            ui.add_space(18.0);
+            ui.group(|ui| {
+                ui.heading("All clear");
+                ui.weak("There are no pending approval requests.");
+            });
             return;
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
             let pending = self.pending.clone();
             for (session, approval) in pending {
                 ui.group(|ui| {
-                    ui.label(format!(
-                        "session {} | tool {} | risk {}",
-                        &session[..session.len().min(8)],
-                        redact(&approval.tool_name),
-                        redact(&approval.risk)
-                    ));
+                    ui.horizontal(|ui| {
+                        ui.strong(redact(&approval.tool_name));
+                        ui.colored_label(
+                            if approval.risk.contains("intrusive")
+                                || approval.risk.contains("write")
+                            {
+                                egui::Color32::from_rgb(231, 95, 95)
+                            } else {
+                                egui::Color32::from_rgb(240, 178, 70)
+                            },
+                            format!("{} risk", redact(&approval.risk)),
+                        );
+                    });
+                    ui.small(format!("Session {}", &session[..session.len().min(8)]));
                     ui.label(format!(
                         "expires: {}",
                         approval.expires_at.as_deref().unwrap_or("-")
                     ));
-                    ui.label(format!("args: {}", redact(&approval.args_json)));
+                    ui.collapsing("Requested arguments", |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), 88.0],
+                            egui::TextEdit::multiline(&mut redact(&approval.args_json))
+                                .interactive(false),
+                        );
+                    });
                     ui.horizontal(|ui| {
-                        if ui.button("Approve").clicked() {
+                        if ui.button("Approve once").clicked() {
                             let job = Job::Approve {
                                 session: session.clone(),
                                 decision: "approve".into(),
@@ -675,7 +802,7 @@ impl DesktopApp {
                             };
                             self.spawn(job, "approve");
                         }
-                        if ui.button("Deny").clicked() {
+                        if ui.button("Deny request").clicked() {
                             let job = Job::Approve {
                                 session: session.clone(),
                                 decision: "deny".into(),
@@ -691,21 +818,36 @@ impl DesktopApp {
     }
 
     fn ui_config(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Configuration");
-        ui.separator();
+        ui.heading("Settings");
+        ui.label("Configure the model, autonomy, scope, and optional adapters.");
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::CollapsingHeader::new("Model connection")
+            .default_open(true)
+            .show(ui, |ui| {
         ui.label("LLM");
+        ui.label("API base URL");
+        ui.add_sized(
+            [ui.available_width(), 28.0],
+            egui::TextEdit::singleline(&mut self.config.llm.base_url)
+                .hint_text("https://api.example.com"),
+        );
         ui.horizontal(|ui| {
-            ui.label("base_url");
-            ui.text_edit_singleline(&mut self.config.llm.base_url);
+            ui.label("API key");
+            let mut field = egui::TextEdit::singleline(&mut self.config.llm.api_key)
+                .hint_text("literal key or env:VARIABLE");
+            if !self.show_api_key {
+                field = field.password(true);
+            }
+            ui.add_sized([ui.available_width() - 64.0, 28.0], field);
+            ui.checkbox(&mut self.show_api_key, "Show");
         });
-        ui.horizontal(|ui| {
-            ui.label("api_key");
-            ui.text_edit_singleline(&mut self.config.llm.api_key);
-        });
-        ui.horizontal(|ui| {
-            ui.label("model");
-            ui.text_edit_singleline(&mut self.cfg_default_model);
-        });
+        ui.label("Model name");
+        ui.add_sized(
+            [ui.available_width(), 28.0],
+            egui::TextEdit::singleline(&mut self.cfg_default_model)
+                .hint_text("Leave blank to discover a default model"),
+        );
         ui.horizontal(|ui| {
             ui.label("timeout_ms");
             ui.add(egui::DragValue::new(&mut self.config.llm.timeout_ms).speed(100));
@@ -716,7 +858,10 @@ impl DesktopApp {
             ui.label("out");
             ui.add(egui::DragValue::new(&mut self.config.llm.cost_per_1k_output).speed(0.0001));
         });
-        ui.separator();
+        });
+        egui::CollapsingHeader::new("Agent behavior and budgets")
+            .default_open(true)
+            .show(ui, |ui| {
         ui.label("Agent");
         ui.horizontal(|ui| {
             ui.radio_value(&mut self.mode_choice, ModeChoice::Ask, "ask");
@@ -750,23 +895,46 @@ impl DesktopApp {
         ));
         ui.checkbox(
             &mut self.config.agent.auto_approve_all,
-            "auto approve all (skip every approval prompt)",
+            "Auto-approve every prompt (advanced)",
         );
-        ui.separator();
+        if self.config.agent.auto_approve_all {
+            ui.colored_label(
+                egui::Color32::from_rgb(231, 95, 95),
+                "High impact: this bypasses approval prompts. Keep disabled unless explicitly required.",
+            );
+        }
+        });
+        egui::CollapsingHeader::new("Scope and authorization")
+            .default_open(true)
+            .show(ui, |ui| {
         ui.label("Scope (one pattern per line)");
-        ui.horizontal(|ui| {
-            ui.label("engagement");
-            ui.text_edit_singleline(&mut self.scope_engagement);
+        ui.label("Program / engagement name");
+        ui.add_sized(
+            [ui.available_width(), 28.0],
+            egui::TextEdit::singleline(&mut self.scope_engagement),
+        );
+        ui.columns(2, |columns| {
+            columns[0].label("In scope · one pattern per line");
+            columns[0].add_sized(
+                [columns[0].available_width(), 92.0],
+                egui::TextEdit::multiline(&mut self.scope_in_text),
+            );
+            columns[1].label("Out of scope · one pattern per line");
+            columns[1].add_sized(
+                [columns[1].available_width(), 92.0],
+                egui::TextEdit::multiline(&mut self.scope_out_text),
+            );
         });
-        ui.horizontal(|ui| {
-            ui.label("in scope");
-            ui.text_edit_multiline(&mut self.scope_in_text);
-            ui.label("out of scope");
-            ui.text_edit_multiline(&mut self.scope_out_text);
+        ui.label("Authorization notes");
+        ui.add_sized(
+            [ui.available_width(), 64.0],
+            egui::TextEdit::multiline(&mut self.scope_notes)
+                .hint_text("ROE notes for the operator; these do not expand scope."),
+        );
         });
-        ui.label("notes");
-        ui.text_edit_multiline(&mut self.scope_notes);
-        ui.separator();
+        egui::CollapsingHeader::new("Network and adapters")
+            .default_open(false)
+            .show(ui, |ui| {
         ui.label("Network / adapters");
         ui.checkbox(
             &mut self.config.network.allow_proxy,
@@ -796,8 +964,9 @@ impl DesktopApp {
             &mut self.config.external_tools.auto_detect,
             "auto-detect binaries",
         );
-        ui.separator();
-        if ui.button("Save config").clicked() {
+        });
+        ui.add_space(8.0);
+        if ui.button("Save settings").clicked() {
             self.apply_config_fields();
             match self
                 .config
@@ -811,6 +980,7 @@ impl DesktopApp {
                 Err(e) => self.status = format!("config error: {e:#}"),
             }
         }
+        });
     }
 
     fn ui_tools(&mut self, ui: &mut egui::Ui) {
@@ -843,20 +1013,34 @@ impl DesktopApp {
     }
 
     fn ui_engagement(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Engagement mission control");
-        ui.horizontal(|ui| {
-            ui.label("Brief URL:");
-            ui.text_edit_singleline(&mut self.engage_url);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Workspace:");
-            ui.text_edit_singleline(&mut self.engage_cwd);
+        ui.heading("Engagement");
+        ui.label("Run a scoped bounty assessment and monitor its progress.");
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("Program brief");
+            ui.label("Brief URL");
+            ui.add_sized(
+                [ui.available_width(), 28.0],
+                egui::TextEdit::singleline(&mut self.engage_url)
+                    .hint_text("https://bugbounty.example/program"),
+            );
+            ui.add_space(4.0);
+            ui.label("Workspace folder");
+            ui.add_sized(
+                [ui.available_width(), 28.0],
+                egui::TextEdit::singleline(&mut self.engage_cwd).hint_text("./engagement"),
+            );
         });
         let running = self.engage_worker.is_some();
         let has_id = self.engagement_id.is_some();
         ui.horizontal(|ui| {
+            let valid_brief = self.engage_url.trim().starts_with("http://")
+                || self.engage_url.trim().starts_with("https://");
             if ui
-                .add_enabled(!running, egui::Button::new("Start Engagement"))
+                .add_enabled(
+                    !running && valid_brief && !self.engage_cwd.trim().is_empty(),
+                    egui::Button::new("Start assessment"),
+                )
                 .clicked()
             {
                 self.start_engagement();
@@ -870,17 +1054,46 @@ impl DesktopApp {
             {
                 self.engage_action(EngageAction::Resume);
             }
-            if ui.add_enabled(has_id, egui::Button::new("Abort")).clicked() {
-                self.engage_action(EngageAction::Abort);
+            if ui
+                .add_enabled(has_id, egui::Button::new("Abort…"))
+                .clicked()
+            {
+                self.confirm_abort = true;
             }
             if ui.button("Refresh").clicked() {
                 self.refresh_engagement_status();
             }
         });
-        ui.label(if running {
-            "engagement running"
-        } else {
-            "engagement idle"
+        let brief_url = self.engage_url.trim();
+        let brief_url_valid = brief_url.starts_with("http://") || brief_url.starts_with("https://");
+        if !running && !brief_url.is_empty() && !brief_url_valid {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                "Enter a valid http:// or https:// brief URL.",
+            );
+        }
+        ui.horizontal(|ui| {
+            let (label, color) = if running {
+                ("RUNNING", egui::Color32::from_rgb(240, 178, 70))
+            } else if self
+                .engage_status
+                .as_ref()
+                .is_some_and(|s| s.state == "completed")
+            {
+                ("COMPLETED", egui::Color32::from_rgb(93, 190, 145))
+            } else if self
+                .engage_status
+                .as_ref()
+                .is_some_and(|s| s.state == "incomplete")
+            {
+                ("INCOMPLETE", egui::Color32::from_rgb(240, 178, 70))
+            } else {
+                ("IDLE", egui::Color32::GRAY)
+            };
+            ui.colored_label(color, format!("● {label}"));
+            if running {
+                ui.spinner();
+            }
         });
         if let Some(id) = &self.engagement_id {
             ui.label(format!("engagement id: {}", redact(id)));
@@ -912,7 +1125,7 @@ impl DesktopApp {
         });
 
         ui.separator();
-        ui.heading("Events");
+        ui.heading("Activity");
         let mut open_path: Option<PathBuf> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for event in &self.engage_events {
@@ -991,8 +1204,35 @@ impl DesktopApp {
         }
 
         ui.separator();
-        ui.heading("Report");
-        ui.text_edit_multiline(&mut self.engage_report);
+        ui.collapsing("Report preview", |ui| {
+            if self.engage_report.is_empty() {
+                ui.weak("The report appears here after an engagement finishes.");
+            } else {
+                ui.add_sized(
+                    [ui.available_width(), 220.0],
+                    egui::TextEdit::multiline(&mut self.engage_report).interactive(false),
+                );
+            }
+        });
+        if self.confirm_abort && has_id {
+            egui::Window::new("Confirm abort")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    ui.label("The engagement will stop at its next control boundary. This cannot be undone.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep running").clicked() {
+                            self.confirm_abort = false;
+                        }
+                        if ui.button("Abort engagement").clicked() {
+                            self.engage_action(EngageAction::Abort);
+                            self.confirm_abort = false;
+                        }
+                    });
+                });
+        }
     }
 }
 
@@ -1019,6 +1259,19 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_badge_prioritizes_running_and_surfaces_errors() {
+        assert_eq!(
+            app_status_badge("config error: invalid URL", true).0,
+            "Running"
+        );
+        assert_eq!(
+            app_status_badge("config error: invalid URL", false).0,
+            "Needs attention"
+        );
+        assert_eq!(app_status_badge("ready", false).0, "Ready");
+    }
 
     #[test]
     fn engagement_options_carry_policy_budgets() {

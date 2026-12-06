@@ -427,6 +427,9 @@ async fn write_forbidden<S: AsyncWrite + Unpin>(stream: &mut S, reason: &str) ->
         "max_requests_reached" => "max requests reached",
         "connect_host_mismatch" => "CONNECT host mismatch",
         "unsupported_connect_port" => "only CONNECT port 443 is supported",
+        "path_exclusion_unknown_path" => {
+            "an out-of-scope path rule names this host; an HTTPS tunnel cannot be path-checked"
+        }
         _ => reason,
     };
     write_response(stream, "403 Forbidden", message).await
@@ -520,8 +523,10 @@ where
         parsed
     };
     let host = parsed.host_str().unwrap_or_default().to_string();
+    // Path-scoped out-of-scope rules must be evaluated against the full URL;
+    // a host-only check would forward an explicitly excluded path.
     let allowed =
-        bugfound_tools::scope_target_allowed(&host, &proxy.args.scope_in, &proxy.args.scope_out);
+        bugfound_tools::scope_url_allowed(&parsed, &proxy.args.scope_in, &proxy.args.scope_out);
     record["method"] = json!(method);
     record["url"] = json!(bugfound_tools::redact(&target));
     record["host"] = json!(host);
@@ -640,6 +645,10 @@ where
         &proxy.args.scope_out,
     ) {
         Some("out_of_scope")
+    } else if bugfound_tools::host_has_path_scoped_exclusion(&host, &proxy.args.scope_out) {
+        // A tunnel exposes only the host, so an excluded path cannot be checked.
+        // Refuse instead of forwarding traffic that may target that path.
+        Some("path_exclusion_unknown_path")
     } else {
         None
     };
@@ -749,6 +758,19 @@ mod tests {
         );
         assert!(parse_connect_authority("user@example.com:443").is_err());
         assert!(parse_connect_authority("example.com:notaport").is_err());
+    }
+
+    #[test]
+    fn connect_gate_fails_closed_for_hosts_with_path_exclusions() {
+        let out = vec!["example.com/admin/*".to_string()];
+        assert!(bugfound_tools::host_has_path_scoped_exclusion(
+            "example.com",
+            &out
+        ));
+        assert!(!bugfound_tools::host_has_path_scoped_exclusion(
+            "other.com",
+            &out
+        ));
     }
 
     #[test]

@@ -478,63 +478,48 @@ def compute_metrics(results, ground_truth, replay_events):
     precision = len(true_positives) / denominator if not precision_reason else None
     status["precision"] = _status(not precision_reason, precision_reason)
 
-    # FPR: explicit tested hypotheses first, then verifier rejections, then
-    # failed actions carrying a hypothesis identifier. A bare failed tool call
-    # (e.g. fs_read) is not a security negative.
+    # FPR is defined over tested negatives with ground-truth labels. Do not
+    # substitute 1 - precision: that is the false-discovery rate, not FPR.
+    # Failed actions and rejected candidate findings are not necessarily
+    # negative examples, so they cannot establish true negatives.
     tested_negatives = []
-    verifier_negatives = []
-    action_negatives = []
     for event in replay_events:
         kind = event["kind"]
         if kind == "tested":
             identifiers = identifiers_from([event.get("type"), event.get("id"), event.get("cwe")])
             if identifiers:
                 tested_negatives.append(identifiers)
-        elif kind == "verifier" and _explicit_verdict(event) is False:
-            identifiers = identifiers_from([
-                event.get("type"), event.get("cwe"), event.get("id"),
-                event.get("finding_id"), event.get("candidate"),
-            ])
-            if identifiers:
-                verifier_negatives.append(identifiers)
-        elif kind == "action" and _is_false(event.get("ok", True)):
-            identifiers = identifiers_from([
-                event.get("type"), event.get("hypothesis"), event.get("cwe"),
-            ])
-            if identifiers:
-                action_negatives.append(identifiers)
 
+    # A true negative requires an explicitly tested hypothesis that is absent
+    # from both the ground truth and verified reports. Rejected reported findings
+    # contribute to false discovery rate, not true negatives.
     reported_identifiers = [item["identifiers"] for item in reported]
-    negatives = []
-    fpr_basis = "not_measured"
-    for candidates, basis in (
-        (tested_negatives, "replay_tested_hypotheses"),
-        (verifier_negatives, "replay_verifier_verdicts"),
-        (action_negatives, "replay_failed_actions"),
-    ):
-        if candidates:
-            negatives = candidates
-            fpr_basis = basis
-            break
     fpr = None
-    if detection_ready and negatives:
-        fp_negatives = sum(
-            1 for identifiers in negatives
-            if any(identifiers & candidate for candidate in reported_identifiers)
-        )
-        tn = len(negatives) - fp_negatives
-        fpr = fp_negatives / (fp_negatives + tn) if (fp_negatives + tn) else None
-    elif detection_ready and precision is not None:
-        fpr = 1.0 - precision
-        fpr_basis = "reported_findings_fdr_proxy"
+    fpr_basis = "not_measured"
+    if detection_ready and tested_negatives:
+        labelled_negatives = [
+            identifiers for identifiers in tested_negatives
+            if not _match_keys(identifiers, index)
+        ]
+        if labelled_negatives:
+            fp_negatives = sum(
+                1 for identifiers in labelled_negatives
+                if any(identifiers & candidate for candidate in reported_identifiers)
+            )
+            tn = len(labelled_negatives) - fp_negatives
+            fpr = fp_negatives / (fp_negatives + tn)
+            fpr_basis = "ground_truth_labelled_tested_hypotheses"
     if not detection_ready:
         fpr_reason = detection_reason
     elif fpr is None:
-        fpr_reason = "no negative hypotheses or verified findings"
-        fpr_basis = "not_measured"
+        fpr_reason = "no ground-truth-labelled negative hypotheses"
     else:
         fpr_reason = ""
     status["false_positive_rate"] = _status(not fpr_reason, fpr_reason)
+    status["false_discovery_rate"] = _status(
+        denominator > 0,
+        "no verified findings to score" if denominator == 0 else "",
+    )
     status["false_positive_count"] = _status(detection_ready, detection_reason)
 
     # Reproducibility: findings reproduced in every run and modal report hash.
@@ -546,8 +531,21 @@ def compute_metrics(results, ground_truth, replay_events):
         run_id = str(event.get("run_id") or "default")
         run = runs[run_id]  # count run_start boundaries even without findings/hashes
         if kind == "finding":
+            # Reproducibility means repeatable *verified* outcomes; candidates
+            # without a positive verifier verdict must not count as discoveries.
+            finding_id = event.get("id") or event.get("finding_id")
+            verdict = _explicit_verdict(event)
+            if verdict is None:
+                verdict = _resolve_verdict(
+                    identifiers_from([finding_id, event.get("type"), event.get("cwe")]),
+                    finding_id,
+                    verdict_by_id,
+                    verdict_by_identifier,
+                )
+            if verdict is not True:
+                continue
             identifiers = identifiers_from(
-                [event.get("id"), event.get("type"), event.get("cwe")]
+                [finding_id, event.get("type"), event.get("cwe")]
             )
             keys = _match_keys(identifiers, index)
             marker = "gt:" + ",".join(sorted(keys)) if keys else "raw:" + "|".join(sorted(identifiers))
@@ -613,6 +611,9 @@ def compute_metrics(results, ground_truth, replay_events):
         "recall": recall,
         "precision": precision,
         "false_positive_rate": fpr,
+        "false_discovery_rate": (
+            len(false_positives) / denominator if denominator else None
+        ),
         "false_positive_count": len(false_positives) if detection_ready else None,
         "false_positive_basis": fpr_basis,
         "reproducibility": reproducibility,
@@ -663,6 +664,7 @@ def print_summary(results, metrics, notes):
         "recall",
         "precision",
         "false_positive_rate",
+        "false_discovery_rate",
         "false_positive_count",
         "reproducibility",
         "reproducibility_findings",
@@ -749,6 +751,9 @@ def self_test():
         check("explicit false verdict is rejected", m["rejected_findings"] == 1)
         check("explicit false verdict is not a true positive", m["true_positives"] == 0)
         check("explicit false verdict is counted as FP", m["false_positive_count"] == 1)
+        check("false discovery rate is measured", m["false_discovery_rate"] == 1.0)
+        check("rejected finding does not fabricate an FPR negative",
+              m["measurement_status"]["false_positive_rate"]["status"] == "not_measured")
 
         # 3. A verifier event with an explicit true verdict is a true positive;
         #    absent usage keeps tokens_per_finding not_measured.
@@ -765,7 +770,34 @@ def self_test():
         check("no usage -> tokens_per_finding is not_measured",
               m["measurement_status"]["tokens_per_finding"]["status"] == "not_measured")
 
-        # 4. A forged extra finding heading in a report is not promoted.
+        # 4. FPR uses only explicitly tested, ground-truth-negative hypotheses.
+        replay = load([
+            {"kind": "tested", "run_id": "r1", "id": "TN-1", "type": "open redirect"},
+            {"kind": "tested", "run_id": "r1", "id": "TN-2", "type": "xxe"},
+            {"kind": "finding", "run_id": "r1", "id": "F-5",
+             "type": "open redirect", "verified": True},
+        ], directory, "labelled_negatives")
+        m = compute_metrics([], [xss], replay)
+        check("ground-truth-labelled FPR is 1/2", m["false_positive_rate"] == 0.5)
+        check("FPR reports correct basis",
+              m["false_positive_basis"] == "ground_truth_labelled_tested_hypotheses")
+        check("tested ground-truth positive is excluded from FPR denominator",
+              m["measurement_status"]["false_positive_rate"]["status"] == "measured")
+
+        # 5. Unverified findings do not inflate per-run reproducibility.
+        replay = load([
+            {"kind": "run_start", "run_id": "r1"},
+            {"kind": "finding", "run_id": "r1", "id": "F-6",
+             "type": "reflected XSS", "cwe": "CWE-79"},
+            {"kind": "run_start", "run_id": "r2"},
+            {"kind": "finding", "run_id": "r2", "id": "F-7",
+             "type": "reflected XSS", "cwe": "CWE-79", "verified": True},
+        ], directory, "verified_reproducibility")
+        m = compute_metrics([], [xss], replay)
+        check("unverified finding does not count as repeatable",
+              m["reproducibility_findings"] == 1.0)
+
+        # 6. A forged extra finding heading in a report is not promoted.
         report_path = os.path.join(directory, "forged-report.md")
         with open(report_path, "w", encoding="utf-8") as handle:
             handle.write(SELF_TEST_REPORT)

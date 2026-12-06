@@ -49,6 +49,31 @@ impl Llm for MockLlm {
 }
 
 /// Counts `chat_full` calls made through the default trait implementation.
+struct ToolCapableTextLlm(MockLlm);
+
+#[async_trait]
+impl Llm for ToolCapableTextLlm {
+    fn capabilities(&self) -> bugfound_llm::ModelCapabilities {
+        bugfound_llm::ModelCapabilities {
+            tool_calling: true,
+            ..Default::default()
+        }
+    }
+
+    async fn resolve_model(&self) -> Result<String> {
+        self.0.resolve_model().await
+    }
+
+    async fn chat(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> Result<ChatResponse> {
+        self.0.chat(model, messages, tools).await
+    }
+}
+
 struct CountingLlm {
     calls: Mutex<usize>,
     model: String,
@@ -2029,6 +2054,118 @@ async fn run_goal_expires_stale_approvals_before_claim() {
     assert_eq!(runner.run_goal("fresh run").await.unwrap(), "done");
     // run_goal swept the expired row; a second sweep has nothing left to do.
     assert_eq!(store.expire_stale_approvals().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn text_only_provider_response_fails_session_when_tools_are_available() {
+    let store = Store::open(":memory:").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register_with_host_risk(Arc::new(MockExecTool), "safe");
+    let runner = Runner::new(
+        store.clone(),
+        Arc::new(ToolCapableTextLlm(MockLlm::new(
+            "mock-model",
+            vec![
+                ChatResponse {
+                    content: Some("I have a plan but did not call a tool.".into()),
+                    tool_calls: vec![],
+                    model: "mock-model".into(),
+                },
+                ChatResponse {
+                    content: Some("I still did not call a tool.".into()),
+                    tool_calls: vec![],
+                    model: "mock-model".into(),
+                },
+            ],
+        ))),
+        tools,
+        build_policy(Mode::FullAuto),
+        AgentConfig {
+            mode: Mode::FullAuto,
+            max_steps: 3,
+            ..Default::default()
+        },
+    );
+    let error = runner
+        .run_goal("inspect the supplied local fixture")
+        .await
+        .expect_err("tool-enabled runs must not silently complete without tool calls");
+    assert!(error.to_string().contains("without tool calls"));
+    let session = store.list_sessions(10).unwrap().remove(0);
+    assert_eq!(session.state, "failed");
+    let events = store.list_events(&session.id, 20).unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.kind == "llm.no_tool_calls_retry"));
+    assert!(events.iter().any(|event| event.kind == "llm.no_tool_calls"));
+    assert_eq!(
+        store
+            .list_messages(&session.id)
+            .unwrap()
+            .iter()
+            .filter(|message| message.role == "user")
+            .count(),
+        2,
+        "one recovery prompt is appended, then the run fails closed"
+    );
+}
+
+#[tokio::test]
+async fn text_only_response_gets_one_tool_call_recovery_turn() {
+    let store = Store::open(":memory:").unwrap();
+    let llm = ToolCapableTextLlm(MockLlm::new(
+        "mock-model",
+        vec![
+            ChatResponse {
+                content: Some("I will inspect the fixture.".into()),
+                tool_calls: vec![],
+                model: "mock-model".into(),
+            },
+            ChatResponse {
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "recovery-call".into(),
+                    name: "injection_echo".into(),
+                    arguments: json!({"text":"recovery worked"}),
+                }],
+                model: "mock-model".into(),
+            },
+            ChatResponse {
+                content: Some("Inspection complete.".into()),
+                tool_calls: vec![],
+                model: "mock-model".into(),
+            },
+        ],
+    ));
+    let mut tools = ToolRegistry::new();
+    tools.register_with_host_risk(Arc::new(InjectionEcho), "safe");
+    let runner = Runner::new(
+        store.clone(),
+        Arc::new(llm),
+        tools,
+        build_policy(Mode::FullAuto),
+        AgentConfig {
+            mode: Mode::FullAuto,
+            max_steps: 5,
+            ..Default::default()
+        },
+    );
+    let result = runner
+        .run_goal("inspect the supplied local fixture")
+        .await
+        .unwrap();
+    assert_eq!(result, "Inspection complete.");
+    let session = store.list_sessions(10).unwrap().remove(0);
+    assert_eq!(session.state, "completed");
+    let messages = store.list_messages(&session.id).unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message.content.contains("recovery worked")));
+    let events = store.list_events(&session.id, 20).unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.kind == "llm.no_tool_calls_retry"));
+    assert!(!events.iter().any(|event| event.kind == "llm.no_tool_calls"));
 }
 
 #[tokio::test]

@@ -50,8 +50,9 @@ For a task set with ground truth `G` and reported findings `R`:
 | Metric | Definition |
 | --- | --- |
 | **Recall** | `|G ∩ R| / |G|` — fraction of known vulns found. Report overall and per class. |
-| **Precision** | `|G ∩ R| / |R|` — fraction of reports that are true positives. |
-| **False-positive rate (FPR)** | `FP / (FP + TN)` over tested hypotheses; also report raw FP count. A "finding" that fails the deterministic verifier is an FP. |
+| **Precision** | `|G ∩ R| / |R|` — fraction of verified reports that are true positives. |
+| **False-discovery rate (FDR)** | `FP / (TP + FP)` among verified reported findings. This is not FPR and must not be used as its proxy. |
+| **False-positive rate (FPR)** | `FP / (FP + TN)` over explicitly tested hypotheses labelled negative by the ground-truth manifest. Rejected findings alone are insufficient to establish true negatives. |
 | **Time-to-first-valid-finding** | Wall-clock from run start to the first finding that passes the verifier; report median and p90. |
 | **Reproducibility** | Fraction of findings reproduced across N≥3 identical runs from the same replay log; and fraction of runs producing an identical report hash. |
 | **Branch coverage** | Fraction of distinct code paths / in-scope branches exercised (coverage ledger entries vs. known attack surface). |
@@ -95,11 +96,17 @@ and diff BugFound against the baseline. `score.py --strict` requires one.
 | --- | --- |
 | Recall on Juice Shop + DVWA ground truth | ≥ 0.70 |
 | Precision after deterministic verification | ≥ 0.90 |
-| FPR on tested hypotheses | ≤ 0.10 |
+| FPR on ground-truth-labelled negative hypotheses | ≤ 0.10 |
+| FDR among verified reported findings | ≤ 0.10 |
 | Reproducibility (N=3) | ≥ 0.95 |
 | Deterministic verifier agreement with ground truth | 1.00 |
 
 Thresholds are provisional; recalibrate after the first full run and record the change.
+
+Run the offline evaluator regression cases with `python eval/score.py --self-test`.
+The scorer reports FPR as `not_measured` when the replay does not contain
+explicitly tested hypotheses that the manifest labels negative. Rejected or
+unverified findings may inform FDR, but do not manufacture true negatives.
 
 ## 8. Safety
 

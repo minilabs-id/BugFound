@@ -612,6 +612,84 @@ fn scope_entry_matches(entry: &str, target: &str) -> bool {
     ip_match || target == entry || target.ends_with(&format!(".{entry}"))
 }
 
+fn path_scope_entry_matches(entry: &str, url: &url::Url) -> bool {
+    let entry = entry.trim();
+    let Some((rule_host, rule_path)) = entry.split_once('/') else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let rule_host = rule_host.trim_start_matches("*.").to_ascii_lowercase();
+    let host_matches = if entry.starts_with("*.") {
+        host == rule_host || host.ends_with(&format!(".{rule_host}"))
+    } else {
+        host == rule_host
+    };
+    if !host_matches {
+        return false;
+    }
+    let path = url.path();
+    let rule_path = format!("/{}", rule_path.trim_start_matches('/'));
+    if let Some(prefix) = rule_path.strip_suffix('*') {
+        let directory = prefix.trim_end_matches('/');
+        path == directory || path.starts_with(prefix)
+    } else {
+        path == rule_path || path.starts_with(&format!("{}/", rule_path.trim_end_matches('/')))
+    }
+}
+
+/// Check a complete HTTP URL against host and path scope entries.
+/// Path exclusions fail closed for host-only callers via `scope_target_allowed`.
+pub fn scope_url_allowed(target: &url::Url, in_scope: &[String], out_of_scope: &[String]) -> bool {
+    if !scope_target_allowed(
+        target.host_str().unwrap_or_default(),
+        in_scope,
+        out_of_scope,
+    ) {
+        return false;
+    }
+    !out_of_scope.iter().any(|entry| {
+        entry.contains('/')
+            && entry
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .parse::<IpAddr>()
+                .is_err()
+            && path_scope_entry_matches(entry, target)
+    })
+}
+
+/// Whether a path-scoped out-of-scope entry names `host`. Callers that only
+/// know the host (for example a CONNECT tunnel) cannot evaluate the path, so
+/// they must fail closed instead of forwarding when this returns true.
+pub fn host_has_path_scoped_exclusion(host: &str, out_of_scope: &[String]) -> bool {
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return false;
+    }
+    out_of_scope.iter().any(|entry| {
+        let entry = entry.trim();
+        let Some((rule_host, _)) = entry.split_once('/') else {
+            return false;
+        };
+        if rule_host.parse::<IpAddr>().is_ok() {
+            return false;
+        }
+        let rule_host = rule_host.trim_start_matches("*.").to_ascii_lowercase();
+        if rule_host.is_empty() {
+            return false;
+        }
+        if entry.starts_with("*.") {
+            host == rule_host || host.ends_with(&format!(".{rule_host}"))
+        } else {
+            host == rule_host
+        }
+    })
+}
+
 /// Count host labels in a scope entry, ignoring any path (and a leading `*.`).
 /// Used only to compare how specific two matching entries are.
 fn scope_specificity(entry: &str) -> usize {
@@ -643,9 +721,8 @@ pub fn scope_target_allowed(target: &str, in_scope: &[String], out_of_scope: &[S
         .collect();
     let out_matches: Vec<&String> = out_of_scope
         .iter()
-        // A path-scoped exclusion (e.g. "clockify.me/help/*") cannot apply to
-        // a host-only target. Its host portion would otherwise exclude the
-        // entire asset, which is broader than the rule intends.
+        // Path exclusions are evaluated against full URLs by
+        // `scope_url_allowed`; this host-only matcher handles host rules.
         .filter(|entry| {
             !(entry.contains('/')
                 && entry
@@ -1430,7 +1507,7 @@ impl Tool for HttpRequestTool {
                 .host_str()
                 .ok_or_else(|| anyhow!("url has no host"))?
                 .to_string();
-            if !scope_target_allowed(&host, &self.options.scope_in, &self.options.scope_out) {
+            if !scope_url_allowed(&current, &self.options.scope_in, &self.options.scope_out) {
                 if is_first {
                     anyhow::bail!("target '{host}' is not permitted by scope policy");
                 }
@@ -1721,11 +1798,8 @@ impl Tool for HttpRequestTool {
                     ));
                 }
                 let next_host = next.host_str().unwrap_or("").to_string();
-                let in_scope = scope_target_allowed(
-                    &next_host,
-                    &self.options.scope_in,
-                    &self.options.scope_out,
-                );
+                let in_scope =
+                    scope_url_allowed(&next, &self.options.scope_in, &self.options.scope_out);
                 let host_allowed = validate_host_with_options(&next_host, &self.options).is_ok();
                 redirect_chain.push(json!({
                     "from": current.as_str(),
@@ -6680,11 +6754,46 @@ mod tests {
             "clockify.me/help/*".to_string(),
             "*.clockify.me".to_string(),
         ];
-        // A path-scoped exclusion must not exclude the host itself, and the
-        // specific in-scope asset still beats the broad wildcard exclusion.
+        // Host-only matching ignores path-scoped rules; HTTP requests use the
+        // complete URL-aware guard instead.
         assert!(scope_target_allowed("api.clockify.me", &in_scope, &out));
         // A genuinely excluded host remains excluded.
         assert!(!scope_target_allowed("nope.clockify.me", &empty, &out));
+    }
+
+    #[test]
+    fn url_scope_enforces_path_exclusions_and_redirect_hops() {
+        let in_scope = vec!["example.com".to_string()];
+        let out = vec!["example.com/admin/*".to_string()];
+        let excluded_root = url::Url::parse("https://example.com/admin").unwrap();
+        let excluded_child = url::Url::parse("https://example.com/admin/users?q=1").unwrap();
+        let lookalike = url::Url::parse("https://example.com/administrator").unwrap();
+        let allowed = url::Url::parse("https://example.com/account").unwrap();
+        assert!(!scope_url_allowed(&excluded_root, &in_scope, &out));
+        assert!(!scope_url_allowed(&excluded_child, &in_scope, &out));
+        assert!(scope_url_allowed(&lookalike, &in_scope, &out));
+        assert!(scope_url_allowed(&allowed, &in_scope, &out));
+
+        let wildcard_out = vec!["*.example.com/admin/*".to_string()];
+        let subdomain = url::Url::parse("https://api.example.com/admin/users").unwrap();
+        assert!(!scope_url_allowed(&subdomain, &in_scope, &wildcard_out));
+    }
+
+    #[test]
+    fn host_path_exclusion_detection_is_conservative() {
+        let out = vec![
+            "example.com/admin/*".to_string(),
+            "*.example.org/support/*".to_string(),
+            "10.0.0.0/8".to_string(),
+            "2001:db8::/32".to_string(),
+        ];
+        assert!(host_has_path_scoped_exclusion("example.com", &out));
+        assert!(host_has_path_scoped_exclusion("example.org", &out));
+        assert!(host_has_path_scoped_exclusion("api.example.org", &out));
+        assert!(!host_has_path_scoped_exclusion("other.com", &out));
+        // CIDR entries are address rules, not path rules.
+        assert!(!host_has_path_scoped_exclusion("10.1.2.3", &out));
+        assert!(!host_has_path_scoped_exclusion("2001:db8::1", &out));
     }
 
     #[test]

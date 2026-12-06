@@ -4,7 +4,7 @@
   "version": "0.2.4",
   "identifier": "com.bugfound.desktop",
   "build": {
-    "beforeDevCommand": "node ../../frontend/node_modules/vite/bin/vite.js ../../frontend",
+    "beforeDevCommand": "node ../frontend/node_modules/vite/bin/vite.js ../frontend",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "",
     "frontendDist": "../../frontend/dist"

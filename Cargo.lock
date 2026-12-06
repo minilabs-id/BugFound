@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-app"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bugfound-desktop-core",
  "bugfound-llm",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-cli"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "bugfound-core",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-collaborator"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-desktop"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "bugfound-core",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-desktop-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "bugfound-core",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-engagement"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-kernel-traits"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bugfound-store",
  "bugfound-tools",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-llm"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-policy"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "serde",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-proxy"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "bugfound-tools",
@@ -909,14 +909,14 @@ dependencies = [
 
 [[package]]
 name = "bugfound-redact"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "bugfound-store"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "bugfound-redact",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "bugfound-tools"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",

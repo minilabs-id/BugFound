@@ -96,4 +96,16 @@ jobs:
         with:
           toolchain: 1.90.0
       - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Build frontend for tauri::generate_context!
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend build
       - run: cargo check -p bugfound-app

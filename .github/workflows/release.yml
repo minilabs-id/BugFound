@@ -156,6 +156,9 @@ jobs:
                   print(f.as_posix())
           PY
           while IFS= read -r bundle; do
+            # Git Bash on Windows writes the redirected Python output as CRLF;
+            # a trailing CR makes gh's path matching report "no matches found".
+            bundle="${bundle%$'\r'}"
             [ -z "$bundle" ] && continue
             gh release upload "$GITHUB_REF_NAME" "$bundle" --clobber
           done < bundle_paths.txt

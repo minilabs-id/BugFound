@@ -235,14 +235,10 @@ fn settings_save(
     base_url: String,
     api_key: String,
     default_model: Option<String>,
+    keep_api_key: bool,
 ) -> AppResult<()> {
     let base_url = base_url.trim().to_string();
     let api_key = api_key.trim().to_string();
-    if api_key.is_empty() {
-        return Err(AppError::Config(
-            "API key wajib diisi (literal atau env:NAMA_VAR)".into(),
-        ));
-    }
     let model = default_model
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -252,8 +248,22 @@ fn settings_save(
         .lock()
         .map_err(|error| AppError::Config(error.to_string()))?
         .clone();
+    if keep_api_key {
+        // "Keep" only means something when a key is already stored; otherwise
+        // saving the endpoint alone leaves the app unusable with no clue why.
+        if config.llm.api_key.trim().is_empty() {
+            return Err(AppError::Config(
+                "no API key is stored; enter a key or env:NAME".into(),
+            ));
+        }
+    } else if api_key.is_empty() {
+        return Err(AppError::Config(
+            "an API key is required (a literal key or env:NAME)".into(),
+        ));
+    } else {
+        config.llm.api_key = api_key;
+    }
     config.llm.base_url = base_url;
-    config.llm.api_key = api_key;
     config.llm.default_model = model;
     config
         .validate_shape()

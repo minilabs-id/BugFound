@@ -60,6 +60,7 @@ pub fn session_history(state: &AppState, session_id: &str) -> AppResult<Vec<Time
             kind: kind.into(),
             role: message.role,
             text: redact(&message.content),
+            // `messages` has no timestamp column; only event rows carry one.
             ts: None,
             meta: None,
         });

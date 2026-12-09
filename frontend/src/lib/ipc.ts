@@ -90,21 +90,28 @@ export function pendingApprovals(): Promise<ApprovalSummary[]> {
   return call<ApprovalSummary[]>("pending_approvals");
 }
 
-/** Models advertised by the configured provider, for the Settings picker. */
+/** Models advertised by the configured provider, for the model picker. */
 export function modelsList(): Promise<string[]> {
   return call<string[]>("models_list");
 }
 
-/** Save LLM endpoint/key from Settings. The key is never echoed back. */
+/**
+ * Save LLM endpoint/key from Settings.
+ *
+ * The renderer never receives a stored key, so an untouched field must not be
+ * read as "erase it": `keepApiKey` says explicitly that the stored value stays.
+ */
 export function settingsSave(
   baseUrl: string,
   apiKey: string,
   defaultModel: string | null,
+  keepApiKey: boolean,
 ): Promise<void> {
   return call<void>("settings_save", {
     baseUrl,
     apiKey,
     defaultModel,
+    keepApiKey,
   });
 }
 

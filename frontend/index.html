@@ -5,6 +5,19 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <!-- CSP is injected by Tauri from tauri.conf.json (csp + devCsp). -->
     <title>BugFound</title>
+    <script>
+      // Resolve the palette before the first paint. Without this, an explicit
+      // dark choice renders one light frame while the bundle loads. "system"
+      // sets nothing and the CSS media query takes over.
+      try {
+        var theme = localStorage.getItem("bugfound.theme");
+        if (theme === "light" || theme === "dark") {
+          document.documentElement.dataset.theme = theme;
+        }
+      } catch (error) {
+        /* A blocked localStorage must not stop the app from booting. */
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

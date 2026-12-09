@@ -27,6 +27,11 @@ export const useAppStore = create<AppStore>((set) => ({
   error: null,
   theme: storedTheme(),
   initialize: async () => {
+    // A retry after a failed first connect is the only way back into the app,
+    // so a new attempt must show progress instead of a stale error screen.
+    set((state) =>
+      state.connection === "connected" ? state : { ...state, connection: "connecting", error: null },
+    );
     try {
       const snapshot = await appReady();
       set({ snapshot, connection: "connected", error: null });
@@ -43,9 +48,16 @@ export const useAppStore = create<AppStore>((set) => ({
   },
 }));
 
+/**
+ * Write the resolved palette to the root element. An explicit choice is written
+ * as a data attribute (and the pre-paint script in index.html already did it on
+ * boot); "system" clears the attribute so the CSS media query owns the palette.
+ */
 export function applyTheme(theme: Theme): void {
-  const dark =
-    theme === "dark" ||
-    (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  const root = document.documentElement;
+  if (theme === "system") {
+    delete root.dataset.theme;
+    return;
+  }
+  root.dataset.theme = theme;
 }

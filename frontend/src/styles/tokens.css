@@ -5,14 +5,16 @@
   --surface: #ffffff;
   --surface-2: #f0f0f2;
   --surface-3: #e5e5ea;
+  --panel: #f4f4f6;
   --border: #e4e4e7;
   --text: #18181b;
-  --muted: #6a6a72;
+  --muted: #62626b;
   --accent: #2563eb;
   --accent-soft: #dbeafe;
   --success: #14722f;
-  --warning: #a04a08;
+  --warning: #8a4408;
   --danger: #b91c1c;
+  --danger-soft: #fee2e2;
 
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto,
     "Helvetica Neue", Arial, sans-serif;
@@ -37,6 +39,37 @@
   --radius: 8px;
   --radius-sm: 6px;
   --duration: 160ms;
+
+  /* Sidebar, center, rail. Every floor is reachable at the 900px window
+     minimum (160 + 200 + 540), so the shell never overflows its window. */
+  --sidebar-w: clamp(168px, 18vw, 224px);
+  --rail-w: clamp(208px, 21vw, 264px);
+}
+
+/*
+ * Dark tokens are declared once per selector that can turn them on. The media
+ * query covers "system" before any script runs, and the attribute covers an
+ * explicit choice, so the first paint already has the right palette.
+ */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    --bg: #0d0f12;
+    --surface: #16191e;
+    --surface-2: #1f242c;
+    --surface-3: #2a3038;
+    --panel: #14171c;
+    --border: #2a2f38;
+    --text: #f4f4f5;
+    --muted: #a1a1aa;
+    --accent: #60a5fa;
+    --accent-soft: #1e3a5f;
+    --success: #4ade80;
+    --warning: #fbbf24;
+    --danger: #f87171;
+    --danger-soft: #451a1a;
+  }
 }
 
 :root[data-theme="dark"] {
@@ -46,6 +79,7 @@
   --surface: #16191e;
   --surface-2: #1f242c;
   --surface-3: #2a3038;
+  --panel: #14171c;
   --border: #2a2f38;
   --text: #f4f4f5;
   --muted: #a1a1aa;
@@ -54,4 +88,5 @@
   --success: #4ade80;
   --warning: #fbbf24;
   --danger: #f87171;
+  --danger-soft: #451a1a;
 }

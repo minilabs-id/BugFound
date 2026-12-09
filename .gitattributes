@@ -1,0 +1,6 @@
+# Tauri regenerates the ACL schemas on every build; keep the bytes exactly as
+# the build writes them so a dev run does not show up as a line-ending diff.
+crates/bugfound-app/gen/** -text
+
+# Cargo lockfile: keep LF so `--locked` builds stay reproducible cross-platform.
+Cargo.lock text eol=lf

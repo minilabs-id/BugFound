@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { applyTheme, useAppStore } from "./state/appStore";
 import { useUiStore } from "./state/uiStore";
 import { Icon } from "./components/Icon";
+import { ConfirmDialog } from "./components/Dialog";
 import {
   budgetStatus,
   engagementStart,
@@ -25,9 +26,13 @@ import type {
   BudgetStatus,
   FindingSummary,
   RuntimeEvent,
+  TimelineItem,
 } from "./lib/types";
 import { applyRuntimeEvent, errorMessage, type RuntimeUiState } from "./lib/runtimeEvents";
-import { looksLikeTargetUrl } from "./lib/format";import { Sidebar } from "./features/sidebar/Sidebar";
+import { looksLikeTargetUrl, summarizeError } from "./lib/format";
+import { echoItem, mergeEchoes } from "./lib/timeline";
+import { turnIsElsewhere, turnShowsActivity, visibleStream } from "./lib/turn";
+import { Sidebar } from "./features/sidebar/Sidebar";
 import { Timeline } from "./features/timeline/Timeline";
 import { Composer } from "./features/composer/Composer";
 import { Rail } from "./features/rail/Rail";
@@ -49,22 +54,23 @@ export default function App() {
   const shortcutsOpen = useUiStore((s) => s.shortcutsOpen);
   const viewMode = useUiStore((s) => s.viewMode);
   const toggleRail = useUiStore((s) => s.toggleRail);
+  const setRailOpen = useUiStore((s) => s.setRailOpen);
   const toggleSidebar = useUiStore((s) => s.toggleSidebar);
   const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen);
   const toggleViewMode = useUiStore((s) => s.toggleViewMode);
 
-  useEffect(() => { void initialize(); }, [initialize]);
+  useEffect(() => {
+    void initialize();
+  }, [initialize]);
 
+  // "system" clears the attribute, so the CSS media query owns the palette and
+  // no listener is needed. An explicit choice is written once.
   useEffect(() => {
     applyTheme(theme);
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = () => applyTheme(theme);
-    media.addEventListener("change", onChange);
-    return () => media.removeEventListener("change", onChange);
   }, [theme]);
 
+  const connected = connection === "connected" && snapshot !== null;
   const workspace = snapshot?.settings.workspace ?? ".";
-  const firstSession = snapshot?.sessions[0]?.id ?? null;
 
   const [findings, setFindings] = useState<FindingSummary[]>([]);
   const [input, setInput] = useState("");
@@ -75,25 +81,49 @@ export default function App() {
     events: [],
   });
   const [approvals, setApprovals] = useState<ApprovalSummary[]>([]);
+  const [deciding, setDeciding] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [messages, setMessages] = useState<{ id: string; kind: string; role: string; text: string; ts: string | null; meta: string | null }[]>([]);
-  const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+  const [messages, setMessages] = useState<TimelineItem[]>([]);
+  const [echoes, setEchoes] = useState<TimelineItem[]>([]);
   const [creatingSession, setCreatingSession] = useState(false);
   const [stopping, setStopping] = useState(false);
-  const [stream, setStream] = useState<string | null>(null);
+  /** When the visible turn started, for the elapsed counter in the status line. */
+  const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
+  const [stream, setStream] = useState<{ sessionId: string; text: string } | null>(null);
   const [budget, setBudget] = useState<BudgetStatus | null>(null);
   const [models, setModels] = useState<string[]>([]);
+  // Bumped when a turn ends so the evidence surfaces read the store again.
+  const [dataEpoch, setDataEpoch] = useState(0);
+  const [pendingEngagement, setPendingEngagement] = useState<string | null>(null);
+  const [confirmNewSession, setConfirmNewSession] = useState(false);
+  /** Transient, non-fatal message shown as a warning notice. */
+  const [notice, setNotice] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
 
   const turnActiveRef = useRef(false);
   const turnSessionRef = useRef<string | null>(null);
   const actionsRef = useRef({ newSession: async () => {}, stopTurn: () => {} });
+  // Approvals decided in this window. The poll keeps returning them until the
+  // backend acknowledges, and re-inserting a card the operator already answered
+  // is the bug this set prevents.
+  const decidedRef = useRef<Set<string>>(new Set());
+  // The visible session, readable from event callbacks created once at mount.
+  const activeSessionRef = useRef<string | null>(null);
 
   const { status: runStatus, events } = runtime;
+  const firstSession = snapshot?.sessions[0]?.id ?? null;
   const activeSession = pendingNew
     ? null
     : (selectedSession ?? runStatus.activeSession ?? firstSession);
+  const sessionLabel = (id: string) =>
+    snapshot?.sessions.find((item) => item.id === id)?.title ?? id.slice(0, 8);
   const activeTitle = snapshot?.sessions.find((s) => s.id === activeSession)?.title ?? "New session";
+  activeSessionRef.current = activeSession;
+  const visibleMessages = useMemo(() => mergeEchoes(messages, echoes), [messages, echoes]);
   const sessionApprovals = approvals.filter((approval) => approval.sessionId === activeSession);
+  // The runtime runs one turn at a time; when it belongs to another session the
+  // composer must not pretend Enter steers or stops what the operator sees.
+  const busyElsewhere = turnIsElsewhere(runStatus, activeSession);
   const latestError = events
     .slice()
     .reverse()
@@ -103,47 +133,74 @@ export default function App() {
     if (event.kind === "started") {
       turnActiveRef.current = true;
       turnSessionRef.current = event.sessionId;
+      // The turn belongs to one session and the stream is rendered in the
+      // visible timeline, so the visible session must be the one that started.
       setSelectedSession(event.sessionId);
       setPendingNew(false);
-      setMessages([]);
-      setStream("");
+      setStopping(false);
+      setNotice(null);
+      setTurnStartedAt((current) => current ?? Date.now());
+      setStream({ sessionId: event.sessionId, text: "" });
+      return;
     }
     if (event.kind === "delta") {
       const owner = turnSessionRef.current ?? event.sessionId;
+      // Stream text carries its session: a turn running in the background must
+      // never paint into the conversation the operator is looking at.
       if (event.sessionId === owner) {
-        setStream((current) => (current ?? "") + event.text);
+        setStream((current) =>
+          current && current.sessionId === event.sessionId
+            ? { ...current, text: current.text + event.text }
+            : { sessionId: event.sessionId, text: event.text },
+        );
       }
+      setRuntime((current) => applyRuntimeEvent(current, event));
+      return;
     }
     if (event.kind === "finished" || event.kind === "error") {
       turnActiveRef.current = false;
       turnSessionRef.current = null;
       setStopping(false);
       setStream(null);
+      setTurnStartedAt(null);
+      setDeciding(null);
     }
     if (event.kind === "finished" && event.text.trim()) {
-      setMessages((current) => [...current, {
-        id: `live-${Date.now()}`,
-        kind: "assistant",
-        role: "assistant",
-        text: event.text,
-        ts: null,
-        meta: null,
-      }]);
+      // Only the visible conversation may receive the row. A reply for another
+      // session is picked up when that session's history is loaded again.
+      const visible = activeSessionRef.current;
+      if (!event.sessionId || event.sessionId === visible) {
+        setMessages((current) => [
+          ...current,
+          {
+            id: `live-${Date.now()}`,
+            kind: "assistant",
+            role: "assistant",
+            text: event.text,
+            ts: new Date().toISOString(),
+            meta: null,
+          },
+        ]);
+      }
     }
+    // A finished turn can add findings and a report; both surfaces read on
+    // demand, so they need a reason to read again.
+    if (event.kind === "finished") setDataEpoch((value) => value + 1);
     setRuntime((current) => applyRuntimeEvent(current, event));
   }, []);
 
   const reportError = useCallback(
-    (error: unknown, options: { sessionId?: string | null; preserveStatus?: boolean } = {}) => {
+    (cause: unknown, options: { sessionId?: string | null; preserveStatus?: boolean } = {}) => {
       const event: RuntimeEvent = {
         kind: "error",
-        text: errorMessage(error),
+        text: errorMessage(cause),
         ...(options.sessionId ? { sessionId: options.sessionId } : {}),
       };
       if (!options.preserveStatus) {
         turnActiveRef.current = false;
         turnSessionRef.current = null;
         setStopping(false);
+        setTurnStartedAt(null);
         setStream(null);
       }
       setRuntime((current) => {
@@ -160,78 +217,132 @@ export default function App() {
   // One poll owns status, approvals and budget. A stale poll must never flip
   // the composer back to "send" while an optimistic turn is in flight.
   useEffect(() => {
+    if (connection !== "connected") return undefined;
     const timer = window.setInterval(() => {
       runtimeStatus()
-        .then((status) =>
+        .then((status) => {
+          // The server decides whether anything is still running. A stop that
+          // raced with a finished turn must not leave the composer disabled
+          // behind a "Stopping…" label forever.
+          if (!status.busy) setStopping(false);
           setRuntime((current) => {
             if (turnActiveRef.current && !status.busy) {
               return {
                 ...current,
-                status: { ...current.status, activeSession: status.activeSession ?? current.status.activeSession },
+                status: {
+                  ...current.status,
+                  activeSession: status.activeSession ?? current.status.activeSession,
+                },
               };
             }
+            const sameSession = status.activeSession === current.status.activeSession;
+            // An idle, unchanged status must not re-render the app: doing so
+            // re-ran the whole transcript twice a second for no gain. While
+            // busy the re-render is kept, because the elapsed counter reads it.
+            if (sameSession && !status.busy && !current.status.busy) return current;
             return { ...current, status };
-          }),
-        )
-        .catch((error: unknown) => reportError(error, { preserveStatus: true }));
+          });
+        })
+        .catch((cause: unknown) => reportError(cause, { preserveStatus: true }));
+
       pendingApprovals()
-        .then(setApprovals)
-        .catch((error: unknown) => reportError(error, { preserveStatus: true }));
+        .then((items) => {
+          const known = new Set(items.map((item) => item.id));
+          // Forget decided ids the backend has already dropped, so the set does
+          // not grow for the lifetime of the window.
+          for (const id of decidedRef.current) {
+            if (!known.has(id)) decidedRef.current.delete(id);
+          }
+          setApprovals(items.filter((item) => !decidedRef.current.has(item.id)));
+        })
+        .catch((cause: unknown) => reportError(cause, { preserveStatus: true }));
+
       if (activeSession) {
         budgetStatus(activeSession)
           .then(setBudget)
-          .catch((error: unknown) => reportError(error, { preserveStatus: true }));
+          .catch((cause: unknown) => reportError(cause, { preserveStatus: true }));
       } else {
         setBudget(null);
       }
     }, 1500);
     return () => window.clearInterval(timer);
-  }, [activeSession, reportError]);
+  }, [activeSession, connection, reportError]);
 
   useEffect(() => {
     let active = true;
     if (!activeSession) {
       setMessages([]);
-      return;
+      setStream(null);
+      return undefined;
     }
-    setStream(null);
+    // A message the operator just sent is echoed locally; the store is the
+    // source of truth, so a reloaded history replaces the echoes it contains.
     sessionHistory(activeSession)
       .then((items) => {
-        if (active) setMessages(items);
+        if (!active) return;
+        setMessages(items);
+        // Anything the store now holds must not also linger as an echo.
+        setEchoes((current) => mergeEchoes(items, current).slice(items.length));
       })
-      .catch(() => { if (active) setMessages([]); });
-    return () => { active = false; };
-  }, [activeSession]);
+      .catch((cause: unknown) => {
+        if (!active) return;
+        setMessages([]);
+        reportError(cause, { preserveStatus: true });
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeSession, reportError]);
 
   useEffect(() => {
     let active = true;
     if (!activeSession) {
       setFindings([]);
-      return;
+      return undefined;
     }
     findingsList(activeSession)
-      .then((items) => { if (active) setFindings(items); })
-      .catch((error: unknown) => {
-        if (active) {
-          setFindings([]);
-          reportError(error, { preserveStatus: true });
-        }
+      .then((items) => {
+        if (active) setFindings(items);
+      })
+      .catch((cause: unknown) => {
+        if (!active) return;
+        setFindings([]);
+        reportError(cause, { preserveStatus: true });
       });
-    return () => { active = false; };
-  }, [activeSession, reportError]);
+    return () => {
+      active = false;
+    };
+  }, [activeSession, dataEpoch, reportError]);
 
   useEffect(() => {
-    modelsList().then(setModels).catch(() => setModels([]));
-  }, []);
-  const reloadModels = () => {
-    modelsList().then(setModels).catch(() => setModels([]));
-  };
+    if (connection !== "connected") return;
+    modelsList()
+      .then(setModels)
+      .catch(() => setModels([]));
+  }, [connection]);
 
-  const newSession = async () => {
+  // The model list refreshes itself: once when the app connects and again
+  // whenever the settings dialog closes, so no reload button is needed.
+  const settingsWasOpen = useRef(false);
+  useEffect(() => {
+    if (settingsOpen) {
+      settingsWasOpen.current = true;
+    } else if (settingsWasOpen.current) {
+      settingsWasOpen.current = false;
+      modelsList()
+        .then(setModels)
+        .catch(() => setModels([]));
+    }
+  }, [settingsOpen]);
+
+  const createSession = useCallback(async () => {
     if (creatingSession) return;
     setCreatingSession(true);
     setInput("");
-    setRuntime({ status: { activeSession: null, busy: false }, events: [] });
+    setNotice(null);
+    setEchoes([]);
+    // Runtime state is global and still describes a turn that may be running in
+    // another session; creating a view must never erase it.
     try {
       const id = await sessionCreate();
       await initialize();
@@ -239,78 +350,133 @@ export default function App() {
       setPendingNew(false);
       setMessages([]);
       setStream(null);
-    } catch (error) {
-      reportError(error);
+    } catch (cause) {
+      reportError(cause);
       setPendingNew(true);
       setSelectedSession(null);
     } finally {
       setCreatingSession(false);
     }
-  };
+  }, [creatingSession, initialize, reportError]);
 
-  const stopTurn = () => {
+  // Ctrl+N and the New session button share one guard: a draft is work, and
+  // silently discarding it is not an acceptable way to start a session.
+  const requestNewSession = useCallback(async () => {
+    if (creatingSession) return;
+    if (input.trim()) {
+      setConfirmNewSession(true);
+      return;
+    }
+    await createSession();
+  }, [createSession, creatingSession, input]);
+
+  const stopTurn = useCallback(() => {
     const session = turnSessionRef.current ?? activeSession;
-    if (session) {
-      setStopping(true);
-      runtimeStop(session).catch((error: unknown) => reportError(error, { sessionId: session }));
-    } else {
+    if (!session) {
       turnActiveRef.current = false;
       turnSessionRef.current = null;
       setRuntime((current) => ({ ...current, status: { ...current.status, busy: false } }));
+      return;
     }
+    setStopping(true);
+    runtimeStop(session).catch((cause: unknown) => reportError(cause, { sessionId: session }));
+  }, [activeSession, reportError]);
+
+  const beginTurn = (request: Promise<void>, session: string | null) => {
+    turnActiveRef.current = true;
+    turnSessionRef.current = session;
+    setStopping(false);
+    setTurnStartedAt(Date.now());
+    setRuntime((current) => ({ ...current, status: { ...current.status, busy: true } }));
+    request.catch((cause: unknown) => reportError(cause, { sessionId: session }));
   };
 
   const submit = () => {
+    if (!connected) return;
     if (runStatus.busy) {
+      // Enter means "stop the turn you are watching". A turn in another session
+      // must never be stopped by keystrokes aimed at this one.
+      if (busyElsewhere) {
+        setNotice(
+          `A turn is running in ${sessionLabel(runStatus.activeSession ?? "")}. Open it to steer or stop it.`,
+        );
+        return;
+      }
       stopTurn();
       return;
     }
     const text = input.trim();
     if (!text) return;
+    // A bare target URL is an engagement, which is not undoable: confirm first
+    // instead of turning a paste into an action.
+    if (looksLikeTargetUrl(text)) {
+      setPendingEngagement(text);
+      return;
+    }
     setInput("");
-    turnActiveRef.current = true;
-    turnSessionRef.current = activeSession;
-    setStopping(false);
-    setRuntime((current) => ({ ...current, status: { ...current.status, busy: true } }));
+    setNotice(null);
+    setEchoes((current) => [...current, echoItem("user", text)]);
     setPendingNew(false);
-    // A bare target URL starts an engagement; anything else is a chat turn.
-    const request = looksLikeTargetUrl(text)
-      ? engagementStart(text, workspace, handleEvent)
-      : activeSession
-        ? runtimeChatSend(activeSession, text, workspace, handleEvent)
-        : runtimeChat(text, handleEvent);
-    request.catch((error: unknown) => reportError(error, { sessionId: activeSession }));
+    const request = activeSession
+      ? runtimeChatSend(activeSession, text, workspace, handleEvent)
+      : runtimeChat(text, handleEvent);
+    beginTurn(request, activeSession);
+  };
+
+  const startEngagement = (url: string) => {
+    setPendingEngagement(null);
+    setInput("");
+    setNotice(null);
+    setEchoes((current) => [...current, echoItem("user", url)]);
+    setPendingNew(false);
+    beginTurn(engagementStart(url, workspace, handleEvent), activeSession);
   };
 
   const steer = () => {
     const session = turnSessionRef.current ?? activeSession;
     const text = input.trim();
     if (!session || !text) return;
-    runtimeSteer(session, text).catch((error: unknown) => reportError(error, { sessionId: session }));
+    // A steer is delivered to the running turn. If that turn is in another
+    // session, the acknowledgement would land in the conversation on screen
+    // while the instruction went somewhere else.
+    if (busyElsewhere) {
+      setNotice(
+        `A turn is running in ${sessionLabel(runStatus.activeSession ?? "")}. Open it to steer it.`,
+      );
+      return;
+    }
+    const note = echoItem("steer", text);
+    setEchoes((current) => [...current, note]);
     setInput("");
+    runtimeSteer(session, text).catch((cause: unknown) => {
+      // The instruction never landed: hand the operator their words back and
+      // drop the acknowledgement instead of leaving an empty box.
+      setInput((current) => (current.trim() ? current : text));
+      setEchoes((current) => current.filter((item) => item.id !== note.id));
+      reportError(cause, { sessionId: session });
+    });
   };
 
   const deleteSession = async (id: string) => {
-    if (pendingDelete !== id) {
-      setPendingDelete(id);
-      return;
-    }
-    setPendingDelete(null);
+    setDeleteTarget(null);
     try {
       await sessionDelete(id);
       if (activeSession === id) {
         setSelectedSession(null);
         setPendingNew(true);
         setMessages([]);
+        setEchoes([]);
         setStream(null);
       }
       await initialize();
-    } catch (error) {
-      reportError(error);
+    } catch (cause) {
+      reportError(cause);
     }
   };
 
   const decide = (approval: ApprovalSummary, decision: "approve" | "deny") => {
+    decidedRef.current.add(approval.id);
+    setDeciding(approval.id);
     turnActiveRef.current = true;
     turnSessionRef.current = approval.sessionId;
     // A decision resumes that session: make it the visible one so its reply
@@ -318,25 +484,36 @@ export default function App() {
     setSelectedSession(approval.sessionId);
     setPendingNew(false);
     setStopping(false);
+    setTurnStartedAt(Date.now());
     setApprovals((current) => current.filter((item) => item.id !== approval.id));
     setRuntime((current) => ({
       ...current,
       status: { activeSession: approval.sessionId, busy: true },
     }));
     runtimeDecide(approval.sessionId, decision, handleEvent, approval.id)
-      .catch((error: unknown) => reportError(error, { sessionId: approval.sessionId }));
+      .catch((cause: unknown) => {
+        // The card is gone from the screen, so a failed decision has to come
+        // back somewhere visible: the notice bar and the next poll.
+        decidedRef.current.delete(approval.id);
+        setDeciding(null);
+        // Put the card back at once instead of waiting up to 1.5s for the poll.
+        pendingApprovals()
+          .then((items) => setApprovals(items.filter((item) => !decidedRef.current.has(item.id))))
+          .catch(() => undefined);
+        reportError(cause, { sessionId: approval.sessionId });
+      });
   };
 
   const changeMode = (mode: string) => {
     void modeSet(mode)
       .then(() => initialize())
-      .catch((error: unknown) => reportError(error, { preserveStatus: true }));
+      .catch((cause: unknown) => reportError(cause, { preserveStatus: true }));
   };
 
   const changeModel = (model: string) => {
     void modelSet(model)
       .then(() => initialize())
-      .catch((error: unknown) => reportError(error, { preserveStatus: true }));
+      .catch((cause: unknown) => reportError(cause, { preserveStatus: true }));
   };
 
   const dismissError = () => {
@@ -346,7 +523,7 @@ export default function App() {
     });
   };
 
-  actionsRef.current = { newSession, stopTurn };
+  actionsRef.current = { newSession: requestNewSession, stopTurn };
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -366,7 +543,7 @@ export default function App() {
       }
       if (mod && event.shiftKey && key === "m") {
         event.preventDefault();
-        document.querySelector<HTMLSelectElement>(".control-select select")?.focus();
+        document.querySelector<HTMLButtonElement>(".footer-model button")?.focus();
       }
       if (mod && key === "j") {
         event.preventDefault();
@@ -378,17 +555,32 @@ export default function App() {
   }, [setShortcutsOpen, toggleSidebar, toggleRail]);
 
   return (
-    <div className={`app-shell${railOpen ? " rail-open" : " rail-closed"}${sidebarOpen ? "" : " sidebar-closed"}`}>
+    <div
+      className={`app-shell${railOpen ? " rail-open" : " rail-closed"}${sidebarOpen ? "" : " sidebar-closed"}`}
+    >
       {sidebarOpen && (
         <Sidebar
           sessions={snapshot?.sessions ?? []}
           activeSession={activeSession}
           approvals={approvals}
-          pendingDelete={pendingDelete}
+          busySession={runStatus.activeSession}
+          busy={runStatus.busy}
           creatingSession={creatingSession}
-          onSelect={(id) => { setPendingNew(false); setSelectedSession(id); }}
-          onNew={() => void newSession()}
-          onDelete={(id) => void deleteSession(id)}
+          onSelect={(id) => {
+            setPendingNew(false);
+            setSelectedSession(id);
+            // Echoes belong to the session that produced them; switching must
+            // not carry one operator line into another conversation.
+            if (id !== activeSession) setEchoes([]);
+            setNotice(null);
+          }}
+          onNew={() => void requestNewSession()}
+          onDelete={(id) =>
+            setDeleteTarget({
+              id,
+              title: snapshot?.sessions.find((session) => session.id === id)?.title ?? id.slice(0, 8),
+            })
+          }
           onSettings={() => setSettingsOpen(true)}
           onShortcuts={() => setShortcutsOpen(true)}
         />
@@ -401,24 +593,36 @@ export default function App() {
             className="icon-button ghost"
             title="Toggle sidebar (Ctrl+B)"
             aria-label="Toggle sidebar"
+            aria-pressed={sidebarOpen}
             onClick={toggleSidebar}
           >
             <Icon name="sessions" size={16} />
           </button>
-          <span className="session-header-title" title={activeTitle}>{activeTitle}</span>
-          <span className="header-spacer" />
+          <span className="session-header-title" title={activeTitle}>
+            {activeTitle}
+          </span>
+          <span className="header-status">
+            {runStatus.busy
+              ? stopping
+                ? "Stopping…"
+                : runStatus.activeSession && runStatus.activeSession !== activeSession
+                  ? `Running in ${sessionLabel(runStatus.activeSession)}`
+                  : "Running"
+              : connected
+                ? "Ready"
+                : "Connecting…"}
+          </span>
           {!railOpen && (
             <button
               type="button"
               className="icon-button ghost"
               title="Show session rail (Ctrl+J)"
               aria-label="Show session rail"
-              onClick={toggleRail}
+              onClick={() => setRailOpen(true)}
             >
               <Icon name="core" size={16} />
             </button>
           )}
-          <ConnectionPill connection={connection} />
         </header>
 
         {snapshot?.startupWarnings.map((warning, index) => (
@@ -439,9 +643,31 @@ export default function App() {
               aria-label="Copy error details"
               onClick={() => void navigator.clipboard.writeText(latestError.text)}
             >
-              <Icon name="link" size={14} />
+              <Icon name="copy" size={14} />
             </button>
-            <button type="button" className="icon-button ghost" aria-label="Dismiss error" onClick={dismissError}>
+            <button
+              type="button"
+              className="icon-button ghost"
+              title="Dismiss"
+              aria-label="Dismiss error"
+              onClick={dismissError}
+            >
+              <Icon name="close" size={14} />
+            </button>
+          </div>
+        )}
+
+        {notice && (
+          <div className="notice notice-warning" role="status">
+            <Icon name="alert" size={14} />
+            <span>{notice}</span>
+            <button
+              type="button"
+              className="icon-button ghost"
+              title="Dismiss"
+              aria-label="Dismiss message"
+              onClick={() => setNotice(null)}
+            >
               <Icon name="close" size={14} />
             </button>
           </div>
@@ -453,16 +679,21 @@ export default function App() {
               <Icon name="alert" size={32} />
               <h1>Core connection failed</h1>
               <p>{error}</p>
+              <button type="button" className="button primary" onClick={() => void initialize()}>
+                <Icon name="refresh" size={14} /> Retry
+              </button>
             </div>
           </div>
         ) : (
           <Timeline
-            messages={messages}
-            stream={stream}
-            busy={runStatus.busy}
+            messages={visibleMessages}
+            stream={visibleStream(stream, activeSession)}
+            busy={turnShowsActivity(runStatus, activeSession)}
             stopping={stopping}
             viewMode={viewMode}
             approvals={sessionApprovals}
+            deciding={deciding}
+            elapsedMs={turnStartedAt ? Date.now() - turnStartedAt : null}
             decide={decide}
             onToggleViewMode={toggleViewMode}
           />
@@ -475,18 +706,26 @@ export default function App() {
           budget={budget}
           busy={runStatus.busy}
           stopping={stopping}
+          connected={connected}
+          busyElsewhere={busyElsewhere}
           input={input}
           setInput={setInput}
           onModeChange={changeMode}
           onModelChange={changeModel}
-          onReloadModels={reloadModels}
           onSubmit={submit}
           onSteer={steer}
           onStop={stopTurn}
         />
       </main>
 
-      <Rail open={railOpen} findings={findings} />
+      {railOpen && (
+        <Rail
+          sessionId={activeSession}
+          findings={findings}
+          epoch={dataEpoch}
+          onClose={() => setRailOpen(false)}
+        />
+      )}
 
       {settingsOpen && snapshot && (
         <SettingsDialog
@@ -497,21 +736,40 @@ export default function App() {
         />
       )}
       {shortcutsOpen && <ShortcutsOverlay onClose={() => setShortcutsOpen(false)} />}
+
+      {pendingEngagement && (
+        <ConfirmDialog
+          title="Start an engagement?"
+          message={`This starts a supervised engagement against ${pendingEngagement} with the current policy and workspace. It is not a chat message.`}
+          confirmLabel="Start engagement"
+          onConfirm={() => startEngagement(pendingEngagement)}
+          onCancel={() => setPendingEngagement(null)}
+        />
+      )}
+      {confirmNewSession && (
+        <ConfirmDialog
+          title="Discard this draft?"
+          message="Starting a new session clears the message you have typed."
+          confirmLabel="Discard and start"
+          tone="danger"
+          onConfirm={() => {
+            setConfirmNewSession(false);
+            setInput("");
+            void createSession();
+          }}
+          onCancel={() => setConfirmNewSession(false)}
+        />
+      )}
+      {deleteTarget && (
+        <ConfirmDialog
+          title="Delete this session?"
+          message={`“${deleteTarget.title}” and its messages are removed permanently. A running turn is stopped first.`}
+          confirmLabel="Delete"
+          tone="danger"
+          onConfirm={() => void deleteSession(deleteTarget.id)}
+          onCancel={() => setDeleteTarget(null)}
+        />
+      )}
     </div>
-  );
-}
-
-function summarizeError(text: string): string {
-  const first = text.split("\n")[0].trim();
-  return first.length > 120 ? `${first.slice(0, 120)}…` : first;
-}
-
-function ConnectionPill({ connection }: { connection: string }) {
-  const tone = connection === "connected" ? "ok" : connection === "error" ? "bad" : "wait";
-  const label = tone === "ok" ? "Connected" : tone === "bad" ? "Disconnected" : "Connecting";
-  return (
-    <span className={`pill pill-${tone}`} title={label} aria-label={label}>
-      <span className="pill-dot" aria-hidden="true" />
-    </span>
   );
 }

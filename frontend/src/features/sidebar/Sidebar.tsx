@@ -1,12 +1,14 @@
 import { Icon } from "../../components/Icon";
-import { Logo } from "../../components/Logo";
+import { formatTime, shortId } from "../../lib/format";
 import type { ApprovalSummary, SessionSummary } from "../../lib/types";
 
 interface Props {
   sessions: SessionSummary[];
   activeSession: string | null;
   approvals: ApprovalSummary[];
-  pendingDelete: string | null;
+  /** Session id the runtime is currently working on, if any. */
+  busySession: string | null;
+  busy: boolean;
   creatingSession: boolean;
   onSelect: (id: string) => void;
   onNew: () => void;
@@ -15,11 +17,30 @@ interface Props {
   onShortcuts: () => void;
 }
 
+/**
+ * State is never carried by colour alone: the dot gets a text label beside it,
+ * so "running" and "blocked" survive a colour-blind reader and a screenshot.
+ */
+function stateLabel(state: string, running: boolean): string {
+  if (running) return "running";
+  switch (state) {
+    case "completed":
+    case "done":
+      return "done";
+    case "failed":
+    case "blocked":
+      return "failed";
+    default:
+      return "";
+  }
+}
+
 export function Sidebar({
   sessions,
   activeSession,
   approvals,
-  pendingDelete,
+  busySession,
+  busy,
   creatingSession,
   onSelect,
   onNew,
@@ -34,16 +55,16 @@ export function Sidebar({
     needsYou.set(approval.sessionId, (needsYou.get(approval.sessionId) ?? 0) + 1);
   }
 
+  // Titles are the operator's only way to tell two sessions apart, so a session
+  // that needs a decision is named, not shown as a truncated id.
+  const titleOf = (id: string) =>
+    sessions.find((session) => session.id === id)?.title || shortId(id);
+
   return (
     <aside className="sidebar" aria-label="Sessions">
-      <div className="brand">
-        <span className="brand-mark"><Logo size={20} /></span>
-        <span className="brand-name">BugFound</span>
-      </div>
-
       <button className="new-session" type="button" onClick={onNew} disabled={creatingSession}>
         <Icon name="plus" size={16} />
-        <span>New session</span>
+        <span>{creatingSession ? "Creating…" : "New session"}</span>
       </button>
 
       {needsYou.size > 0 && (
@@ -58,11 +79,13 @@ export function Sidebar({
                   type="button"
                   className="session-item"
                   onClick={() => onSelect(id)}
-                  title={`Open session ${id.slice(0, 8)}`}
+                  title={titleOf(id)}
                 >
                   <span className="state-dot state-blocked" aria-hidden="true" />
-                  <span className="session-title mono">{id.slice(0, 8)}</span>
-                  <span className="needs-count">{count}</span>
+                  <span className="session-title">{titleOf(id)}</span>
+                  <span className="needs-count" aria-label={`${count} waiting`}>
+                    {count}
+                  </span>
                 </button>
               </li>
             ))}
@@ -78,6 +101,8 @@ export function Sidebar({
           <ul className="session-list">
             {sessions.map((session) => {
               const selected = session.id === activeSession;
+              const running = busy && busySession === session.id;
+              const label = stateLabel(session.state, running);
               return (
                 <li className="session-row" key={session.id}>
                   <button
@@ -87,17 +112,24 @@ export function Sidebar({
                     onClick={() => onSelect(session.id)}
                     title={session.title}
                   >
-                    <span className={`state-dot state-${session.state}`} aria-hidden="true" />
+                    <span
+                      className={`state-dot ${running ? "state-running" : `state-${session.state}`}`}
+                      aria-hidden="true"
+                    />
                     <span className="session-title">{session.title}</span>
+                    {label && <span className="session-state">{label}</span>}
+                    {session.updatedAt && (
+                      <span className="session-time">{formatTime(session.updatedAt)}</span>
+                    )}
                   </button>
                   <button
                     type="button"
-                    className={`icon-button ghost session-delete${pendingDelete === session.id ? " is-armed" : ""}`}
-                    title={pendingDelete === session.id ? "Confirm delete" : "Delete session"}
-                    aria-label={pendingDelete === session.id ? "Confirm delete session" : "Delete session"}
+                    className="icon-button ghost session-delete"
+                    title="Delete session"
+                    aria-label={`Delete session ${session.title}`}
                     onClick={() => onDelete(session.id)}
                   >
-                    <Icon name={pendingDelete === session.id ? "check" : "trash"} size={13} />
+                    <Icon name="trash" size={13} />
                   </button>
                 </li>
               );

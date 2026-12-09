@@ -11,10 +11,8 @@ export type IconName =
   | "monitor"
   | "key"
   | "link"
-  | "model"
   | "core"
   | "sessions"
-  | "gauge"
   | "finding"
   | "check"
   | "close"
@@ -22,8 +20,13 @@ export type IconName =
   | "eyeOff"
   | "clock"
   | "trash"
-  | "shield"
-  | "alert";
+  | "alert"
+  | "copy"
+  | "chevronDown"
+  | "external"
+  | "refresh"
+  | "file"
+  | "arrowDown";
 
 const paths: Record<IconName, ReactNode> = {
   plus: <path d="M12 5v14M5 12h14" />,
@@ -67,12 +70,6 @@ const paths: Record<IconName, ReactNode> = {
       <path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1.2-1.2" />
     </>
   ),
-  model: (
-    <>
-      <rect x="6" y="6" width="12" height="12" rx="2" />
-      <path d="M9 10h6M9 14h6M10 2v4M14 2v4M10 18v4M14 18v4M2 10h4M2 14h4M18 10h4M18 14h4" />
-    </>
-  ),
   core: (
     <>
       <path d="M3 12h4l3-7 4 14 3-7h4" />
@@ -82,13 +79,6 @@ const paths: Record<IconName, ReactNode> = {
     <>
       <rect x="3" y="4" width="18" height="16" rx="2" />
       <path d="M3 9h18M8 4v5" />
-    </>
-  ),
-  gauge: (
-    <>
-      <path d="M4 18a9 9 0 1 1 16 0" />
-      <path d="m12 14 4-4" />
-      <circle cx="12" cy="14" r="1" />
     </>
   ),
   finding: (
@@ -123,17 +113,33 @@ const paths: Record<IconName, ReactNode> = {
       <path d="M10 11v5M14 11v5" />
     </>
   ),
-  shield: (
-    <>
-      <path d="M12 3 5 6v5c0 4.4 2.9 8.3 7 9.6 4.1-1.3 7-5.2 7-9.6V6l-7-3Z" />
-    </>
-  ),
   alert: (
     <>
       <path d="M12 3 2 20h20L12 3Z" />
       <path d="M12 9v5M12 17h.01" />
     </>
   ),
+  copy: (
+    <>
+      <rect x="9" y="9" width="12" height="12" rx="2" />
+      <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+    </>
+  ),
+  chevronDown: <path d="m6 9 6 6 6-6" />,
+  external: <path d="M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4" />,
+  refresh: (
+    <>
+      <path d="M21 12a9 9 0 1 1-3-6.7" />
+      <path d="M21 3v6h-6" />
+    </>
+  ),
+  file: (
+    <>
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
+      <path d="M14 3v5h5M9 13h6M9 17h4" />
+    </>
+  ),
+  arrowDown: <path d="M12 5v14M6 13l6 6 6-6" />,
 };
 
 interface IconProps {

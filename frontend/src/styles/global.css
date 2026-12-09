@@ -1236,7 +1236,6 @@ textarea {
   background: var(--surface);
   color: var(--text);
   font-size: var(--text-12);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
   cursor: pointer;
 }
 
@@ -1255,16 +1254,13 @@ textarea {
   padding: 6px;
   border-radius: var(--radius);
   background: var(--surface);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
-  transition: box-shadow var(--duration) ease;
+  transition: background var(--duration) ease;
 }
 
-/* UX fix: the composer must visibly take focus — a soft accent ring on the
-   whole box, matching the global focus language. */
+/* Flat focus cue: the whole box warms to an accent tint. No outline, no
+   shadow — color only, like everything else in this design system. */
 .composer-box:focus-within {
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.08),
-    0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-soft);
 }
 
 .composer-box.is-disabled {
@@ -1391,13 +1387,8 @@ textarea {
   min-width: 0;
 }
 
-.footer-pill .caret {
-  width: 0;
-  height: 0;
+.footer-pill .model-caret {
   margin-left: 5px;
-  border-left: 3px solid transparent;
-  border-right: 3px solid transparent;
-  border-top: 4px solid currentColor;
   opacity: 0.55;
 }
 
@@ -1427,7 +1418,6 @@ textarea {
   padding: 4px;
   border-radius: var(--radius-sm);
   background: var(--surface);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
 }
 
 .model-popover button {
@@ -1665,7 +1655,6 @@ textarea {
   padding: var(--space-4);
   border-radius: var(--radius);
   background: var(--surface);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
   transform: translate(-50%, -50%);
 }
 
@@ -1794,7 +1783,6 @@ textarea {
 .segmented button.is-active {
   background: var(--surface);
   color: var(--accent);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .shortcuts-dialog {
@@ -1827,7 +1815,8 @@ textarea {
   text-align: center;
 }
 
-/* Focus: one visible ring everywhere, including <summary> rows. */
+/* Focus: flat and outline-free like everything else. The focused control
+   warms to an accent tint (color only — no ring, no shadow). */
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
@@ -1837,7 +1826,7 @@ summary:focus-visible,
 [role="option"]:focus-visible,
 [role="dialog"]:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-soft);
 }
 
 /* Scrollbars: a thin tone, no track, no buttons. The standard properties are

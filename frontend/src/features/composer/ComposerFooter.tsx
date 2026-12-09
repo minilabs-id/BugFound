@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { formatTokens } from "../../lib/format";
+import { Icon } from "../../components/Icon";
 
 interface Props {
   mode: string;
@@ -135,7 +136,7 @@ export function ComposerFooter({
           onKeyDown={onTriggerKeyDown}
         >
           {model || "Auto"}
-          <span className="caret" aria-hidden="true" />
+          <Icon name="chevronDown" size={10} className="model-caret" />
         </button>
         {open && (
           <div

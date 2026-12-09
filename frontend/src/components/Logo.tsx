@@ -1,23 +1,14 @@
 /**
- * The single BugFound mark.
- *
- * The path is the project's own logo (`assets/bugfound-logo.svg`) inlined with
- * `currentColor`, so exactly one asset is used everywhere and its tone follows
- * whatever surface it sits on (light or dark) without a second colour variant.
+ * The single BugFound mark, rendered with Bootstrap Icons like every other
+ * icon in the app (no custom SVG). The filled bug variant is the brand;
+ * the outline `bi-bug` remains the "finding" glyph in the rail.
  */
 export function Logo({ size = 18, className }: { size?: number; className?: string }) {
-  const width = Math.round((size * 8574.52) / 11054.07);
   return (
-    <svg
-      className={className}
-      width={width}
-      height={size}
-      viewBox="0 0 8574.52 11054.07"
-      fill="currentColor"
+    <i
+      className={`bi bi-bug-fill${className ? ` ${className}` : ""}`}
+      style={{ fontSize: size, lineHeight: 1 }}
       aria-hidden="true"
-      focusable="false"
-    >
-      <path d="M56.89 4694.13c237.36,-776.87 1215.52,-657.44 1833.33,-553.08 199.69,33.74 1971.15,280.29 1971.15,380.17l0 6532.85c-1412.61,0 -2959.43,-930.85 -3545.32,-2014.61 -294.09,-714.41 -316.05,-1178.91 -316.05,-2181.98 0,-739.5 -2.1,-1422.89 56.88,-2163.35zm4207.74 -864.85c-822.28,-183.79 -1567.19,-370.04 -2419.67,-534.57 -177.22,-34.2 -384.1,-69.77 -594.64,-82.23 36.92,-152.37 86.58,-319.17 112.67,-423.54 154.26,-617.16 247.46,-1388.85 1061.9,-1578.59l-207.79 -1142 872.73 -68.35c83.53,411.08 168.53,817.96 188.88,924.38 18.6,101.7 33.89,229.19 111.52,229.19l868.62 0 11.55 0 868.62 0c77.63,0 92.92,-127.49 111.52,-229.19 20.35,-106.41 105.35,-513.3 188.88,-924.38l872.73 68.35 -207.79 1142c814.44,189.74 907.64,961.42 1061.9,1578.59 26.09,104.37 75.75,271.17 112.67,423.54 -210.54,12.46 -417.41,48.03 -594.64,82.23 -852.48,164.53 -1597.39,350.78 -2419.67,534.57zm4253 864.85c-237.36,-776.87 -1215.52,-657.44 -1833.33,-553.08 -199.69,33.74 -1971.15,280.29 -1971.15,380.17l0 6532.85c1412.61,0 2959.43,-930.85 3545.32,-2014.61 294.09,-714.41 316.05,-1178.91 316.05,-2181.98 0,-739.5 2.1,-1422.89 -56.88,-2163.35z" />
-    </svg>
+    />
   );
 }

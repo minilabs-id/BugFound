@@ -169,13 +169,21 @@ export function ComposerFooter({
       </div>
 
       <span
-        className={`footer-context${pressure > 0.8 ? " is-tight" : ""}`}
+        className={`footer-context${pressure > 0.9 ? " is-critical" : pressure > 0.8 ? " is-tight" : ""}`}
         title={
           tokensMax
             ? `${tokensUsed ?? 0} of ${tokensMax} tokens used by this session`
             : "Tokens spent by this session"
         }
       >
+        {tokensMax ? (
+          <span className="budget-meter" aria-hidden="true">
+            <span
+              className="budget-meter-fill"
+              style={{ width: `${Math.min(100, Math.max(0, pressure * 100))}%` }}
+            />
+          </span>
+        ) : null}
         {formatTokens(tokensUsed)}
         {tokensMax ? ` / ${formatTokens(tokensMax)}` : ""}
       </span>

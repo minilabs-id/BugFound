@@ -35,6 +35,7 @@ import { turnIsElsewhere, turnShowsActivity, visibleStream } from "./lib/turn";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { Timeline } from "./features/timeline/Timeline";
 import { Composer } from "./features/composer/Composer";
+import { StatusLine } from "./features/status/StatusLine";
 import { Rail } from "./features/rail/Rail";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { ShortcutsOverlay } from "./features/shortcuts/ShortcutsOverlay";
@@ -601,7 +602,14 @@ export default function App() {
           <span className="session-header-title" title={activeTitle}>
             {activeTitle}
           </span>
-          <span className="header-status">
+          <span
+            className={`header-status${runStatus.busy ? " is-busy" : ""}`}
+            title={
+              runStatus.busy && runStatus.activeSession && runStatus.activeSession !== activeSession
+                ? `Running in ${sessionLabel(runStatus.activeSession)}`
+                : undefined
+            }
+          >
             {runStatus.busy
               ? stopping
                 ? "Stopping…"
@@ -696,8 +704,24 @@ export default function App() {
             elapsedMs={turnStartedAt ? Date.now() - turnStartedAt : null}
             decide={decide}
             onToggleViewMode={toggleViewMode}
+            onPromptPick={(prompt) => setInput(prompt)}
           />
         )}
+
+        <StatusLine
+          phase={
+            stopping
+              ? "stopping"
+              : runStatus.busy
+                ? sessionApprovals.length
+                  ? "waiting-approval"
+                  : "working"
+                : null
+          }
+          startedAt={turnStartedAt}
+          budget={budget}
+          onStop={stopTurn}
+        />
 
         <Composer
           mode={snapshot?.settings.mode ?? "full_auto"}

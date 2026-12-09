@@ -20,6 +20,8 @@ interface Props {
   elapsedMs: number | null;
   decide: (approval: ApprovalSummary, decision: "approve" | "deny") => void;
   onToggleViewMode: () => void;
+  /** Fill the composer with a starter prompt (empty-state cards). */
+  onPromptPick?: (prompt: string) => void;
 }
 
 function isToolFailure(text: string): boolean {
@@ -79,6 +81,7 @@ export function Timeline({
   elapsedMs,
   decide,
   onToggleViewMode,
+  onPromptPick,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [stuck, setStuck] = useState(true);
@@ -142,6 +145,43 @@ export function Timeline({
             <span className="empty-icon">
               <Logo size={26} />
             </span>
+            <h1>Start with a target or a question</h1>
+            <p>Paste a URL to run a supervised engagement, or ask anything.</p>
+            <div className="starter-cards">
+              <button
+                type="button"
+                className="starter-card"
+                onClick={() => onPromptPick?.("https://")}
+              >
+                <Icon name="target" size={16} />
+                <span>
+                  <strong>Paste a target URL</strong>
+                  <small>Starts a supervised engagement — you confirm first</small>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="starter-card"
+                onClick={() => onPromptPick?.("Summarize what this session has found so far.")}
+              >
+                <Icon name="finding" size={16} />
+                <span>
+                  <strong>Review findings</strong>
+                  <small>Ask for a summary of proven findings and open leads</small>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="starter-card"
+                onClick={() => onPromptPick?.("Show me the current scope and budget.")}
+              >
+                <Icon name="eye" size={16} />
+                <span>
+                  <strong>Check scope &amp; budget</strong>
+                  <small>What is in bounds, and how much is left</small>
+                </span>
+              </button>
+            </div>
           </div>
         )}
 

@@ -13,6 +13,7 @@
   --accent-soft: #dbeafe;
   --success: #14722f;
   --warning: #8a4408;
+  --warning-soft: #fdeeda;
   --danger: #b91c1c;
   --danger-soft: #fee2e2;
 
@@ -67,6 +68,7 @@
     --accent-soft: #1e3a5f;
     --success: #4ade80;
     --warning: #fbbf24;
+    --warning-soft: #3a2d10;
     --danger: #f87171;
     --danger-soft: #451a1a;
   }
@@ -87,6 +89,7 @@
   --accent-soft: #1e3a5f;
   --success: #4ade80;
   --warning: #fbbf24;
+  --warning-soft: #3a2d10;
   --danger: #f87171;
   --danger-soft: #451a1a;
 }

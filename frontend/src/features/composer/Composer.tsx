@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { Icon } from "../../components/Icon";
 import type { BudgetStatus } from "../../lib/types";
+import { looksLikeTargetUrl } from "../../lib/format";
 import type { KeyboardEvent } from "react";
 import { ComposerFooter } from "./ComposerFooter";
 
@@ -78,6 +79,17 @@ export function Composer({
   };
 
   const disabled = !connected;
+  // A bare target URL never starts quietly: the draft is labelled as an
+  // engagement before Enter asks for confirmation.
+  const targetHost = !busy && looksLikeTargetUrl(input)
+    ? (() => {
+        try {
+          return new URL(input.trim()).host;
+        } catch {
+          return input.trim();
+        }
+      })()
+    : null;
   const placeholder = disabled
     ? "Connecting to the core…"
     : busyElsewhere
@@ -89,6 +101,15 @@ export function Composer({
   return (
     <footer className="composer">
       <div className={`composer-box${disabled ? " is-disabled" : ""}`}>
+        {targetHost && (
+          <div className="engagement-chip" role="status">
+            <Icon name="target" size={13} />
+            <span>
+              Engagement on <span className="engagement-host">{targetHost}</span> — Enter asks
+              before it starts
+            </span>
+          </div>
+        )}
         <textarea
           ref={inputRef}
           className="composer-input"

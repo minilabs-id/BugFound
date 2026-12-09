@@ -492,6 +492,50 @@ textarea {
   color: var(--danger);
 }
 
+/* Starter cards in the empty state ----------------------------------------- */
+.starter-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: min(420px, 100%);
+  margin-top: var(--space-3);
+}
+
+.starter-card {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration) ease;
+}
+
+.starter-card:hover {
+  background: var(--surface-2);
+}
+
+.starter-card .bi {
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.starter-card strong {
+  display: block;
+  font-size: var(--text-13);
+  font-weight: 600;
+}
+
+.starter-card small {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--text-12);
+  color: var(--muted);
+}
+
 .message-list {
   display: flex;
   flex-direction: column;
@@ -912,6 +956,99 @@ textarea {
   padding: 0;
 }
 
+/* Status line above the composer: phase, elapsed, spend, stop ------------- */
+.status-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  color: var(--muted);
+  font-size: var(--text-12);
+  line-height: 1;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: 0 0 auto;
+}
+
+.status-line.is-working .status-dot {
+  animation: status-pulse 1.6s ease-in-out infinite;
+}
+
+.status-line.is-waiting-approval .status-dot {
+  background: var(--warning);
+  animation: status-pulse 2s ease-in-out infinite;
+}
+
+.status-line.is-stopping .status-dot {
+  background: var(--danger);
+}
+
+@keyframes status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.status-label {
+  color: var(--text);
+  font-weight: 550;
+}
+
+.status-meta {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.status-stop {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+}
+
+.status-stop:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+/* Header presence dot next to "Running" ----------------------------------- */
+.header-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.header-status.is-busy::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: status-pulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-line .status-dot,
+  .header-status.is-busy::before {
+    animation: none;
+  }
+}
+
 .jump-latest {
   position: absolute;
   right: var(--space-4);
@@ -1012,7 +1149,58 @@ textarea {
 }
 
 .footer-pill.is-auto {
-  color: var(--accent);
+  color: var(--warning);
+  background: var(--warning-soft);
+  font-weight: 600;
+}
+
+/* Engagement chip + budget meter ------------------------------------------- */
+.engagement-chip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-2) var(--space-2) 0;
+  padding: 6px var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: var(--text-12);
+}
+
+.engagement-host {
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.budget-meter {
+  display: inline-block;
+  width: 56px;
+  height: 4px;
+  margin-right: var(--space-2);
+  border-radius: 2px;
+  background: var(--surface-3);
+  vertical-align: middle;
+  overflow: hidden;
+}
+
+.budget-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width var(--duration) ease;
+}
+
+.footer-context.is-tight .budget-meter-fill {
+  background: var(--warning);
+}
+
+.footer-context.is-critical {
+  color: var(--danger);
+}
+
+.footer-context.is-critical .budget-meter-fill {
+  background: var(--danger);
 }
 
 .footer-model {

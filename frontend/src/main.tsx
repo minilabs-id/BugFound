@@ -1,5 +1,6 @@
 import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import "bootstrap-icons/font/bootstrap-icons.css";
 import App from "./App";
 
 class AppErrorBoundary extends Component<

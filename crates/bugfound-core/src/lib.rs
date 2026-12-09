@@ -1899,6 +1899,19 @@ impl Runner {
     }
 
     pub async fn resume_session(&self, session_id: &str, decision: &str) -> Result<String> {
+        self.resume_session_for_approval(session_id, decision, None)
+            .await
+    }
+
+    /// Resume bound to a specific approval card (T1): the decision applies
+    /// only if the session's pending approval is still that exact approval.
+    /// A queued decision can therefore never land on a later park.
+    pub async fn resume_session_for_approval(
+        &self,
+        session_id: &str,
+        decision: &str,
+        expected_approval_id: Option<&str>,
+    ) -> Result<String> {
         // opportunistic stale sweep (emits events)
         let _ = self.recover_stale_sessions();
 
@@ -1945,6 +1958,16 @@ impl Runner {
         let approval = self.store.get_pending_approval(session_id)?;
         if session.state == "waiting_approval" && approval.is_none() {
             return Err(anyhow!("no pending approval for session {session_id}"));
+        }
+        if let Some(expected) = expected_approval_id {
+            let matches = approval
+                .as_ref()
+                .is_some_and(|pending| pending.id == expected);
+            if !matches {
+                return Err(anyhow!(
+                    "approval {expected} is no longer the pending approval for session {session_id}; decision discarded"
+                ));
+            }
         }
         let model = session
             .model

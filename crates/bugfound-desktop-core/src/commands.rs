@@ -18,7 +18,13 @@ pub fn app_ready(state: &AppState) -> AppResult<AppSnapshot> {
         .map_err(|e| crate::dto::AppError::Config(format!("config lock poisoned: {e}")))?;
     let mut snapshot = projection::app_snapshot(&state.store, &config)
         .map_err(|e| crate::dto::AppError::Storage(e.to_string()))?;
-    snapshot.startup_warnings = state.startup_warnings.clone();
+    // M4: startup warnings embed absolute paths and raw OS errors; redact
+    // before they cross IPC to the webview.
+    snapshot.startup_warnings = state
+        .startup_warnings
+        .iter()
+        .map(|warning| redact(warning))
+        .collect();
     if !snapshot.startup_warnings.is_empty() {
         snapshot.status = "degraded".into();
     }
@@ -309,6 +315,9 @@ pub fn audit_events(
     engagement_id: &str,
     limit: usize,
 ) -> AppResult<Vec<AuditEventView>> {
+    // M3: the webview-supplied limit is clamped — an unbounded value would
+    // load and serialize the whole table across IPC (local DoS).
+    let limit = limit.clamp(1, 500);
     let events = storage(state.store.list_investigation_events(engagement_id, limit))?;
     Ok(events
         .into_iter()

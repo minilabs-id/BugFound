@@ -202,6 +202,15 @@ export default function App() {
         .then((items) => {
           setApprovals(items.filter((item) => !decidedRef.current.has(item.id)));
           requestAnimationFrame(() => {
+            // T3: never steal focus from someone typing (or from an open
+            // dialog). The a/d shortcut still decides without focus moves.
+            const active = document.activeElement;
+            const typing =
+              active instanceof HTMLInputElement ||
+              active instanceof HTMLTextAreaElement ||
+              active instanceof HTMLSelectElement ||
+              (active instanceof HTMLElement && active.isContentEditable);
+            if (typing || document.querySelector('[role="dialog"]')) return;
             document
               .querySelector<HTMLButtonElement>(".approval-inline .button.primary, .approval-inline .button.danger")
               ?.focus();
@@ -229,6 +238,16 @@ export default function App() {
       setStopping(false);
       setStream(null);
       setTurnStartedAt(null);
+      // T2: a failed resume must resurrect the card. The backend may still
+      // hold the approval pending; forgetting the local decision and
+      // refetching makes the card visible again instead of filtered out
+      // forever by decidedRef.
+      if (event.kind === "error" && decidingRef.current) {
+        decidedRef.current.delete(decidingRef.current);
+        pendingApprovals()
+          .then((items) => setApprovals(items.filter((item) => !decidedRef.current.has(item.id))))
+          .catch(() => undefined);
+      }
       setDeciding(null);
     }
     if (event.kind === "finished" && event.text.trim()) {

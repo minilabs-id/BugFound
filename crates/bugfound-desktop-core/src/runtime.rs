@@ -77,6 +77,7 @@ enum RuntimeCommand {
         session: String,
         decision: String,
         events: mpsc::Sender<RuntimeEvent>,
+        approval_id: Option<String>,
     },
     EngagementStart {
         config: AppConfig,
@@ -222,6 +223,7 @@ impl RuntimeHandle {
                         session,
                         decision,
                         events,
+                        approval_id,
                     } => {
                         // E22: an approval runs a resumed turn, so busy must stay
                         // true until that turn reaches a terminal event.
@@ -239,7 +241,13 @@ impl RuntimeHandle {
                         let forwarder = forward_deltas(delta_rx, &events, session.clone());
                         let outcome = runtime.block_on(async {
                             let runner = build_runner(&store, &config)?;
-                            let text = runner.resume_session(&session, &decision).await?;
+                            let text = runner
+                                .resume_session_for_approval(
+                                    &session,
+                                    &decision,
+                                    approval_id.as_deref(),
+                                )
+                                .await?;
                             Ok((session.clone(), text))
                         });
                         // `resume_session` has no delta sink yet; holding the
@@ -440,6 +448,7 @@ impl RuntimeHandle {
         session: String,
         decision: String,
         events: mpsc::Sender<RuntimeEvent>,
+        approval_id: Option<String>,
     ) {
         // E22: the worker runs a resumed turn with deltas, so `busy` must be
         // visible to the UI before the command is queued.
@@ -452,6 +461,7 @@ impl RuntimeHandle {
                 session,
                 decision,
                 events,
+                approval_id,
             })
             .is_err()
         {
@@ -930,6 +940,7 @@ mod tests {
             "s1".into(),
             "approve".into(),
             events_tx,
+            Some("appr-1".into()),
         );
         assert!(detached.status().busy, "busy must be set before enqueueing");
         match receiver.recv().expect("queued approval") {
@@ -950,6 +961,7 @@ mod tests {
             "s1".into(),
             "approve".into(),
             events_tx,
+            Some("appr-1".into()),
         );
         // T6: Approval now emits Started first; skip non-terminal events
         // until the terminal one arrives.

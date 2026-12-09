@@ -156,19 +156,28 @@ fn runtime_decide(
     channel: tauri::ipc::Channel<RuntimeEvent>,
     approval_id: Option<String>,
 ) -> AppResult<()> {
-    // A decision must target the card the operator clicked. The core still
-    // resumes a session-level approval, so reject stale/mismatched ids here.
-    if let Some(id) = approval_id.as_deref() {
-        bugfound_desktop_core::commands::assert_pending_approval(&state, &session, id)?;
-    }
+    // A decision must target the card the operator clicked. The id is now
+    // required (M1/T1) and is carried through the queue to the worker, which
+    // re-validates it against the session's pending approval before
+    // resuming — a queued decision can never land on a later park.
+    let approval_id = approval_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            AppError::InvalidInput("approval_id is required to decide an approval".into())
+        })?;
+    bugfound_desktop_core::commands::assert_pending_approval(&state, &session, &approval_id)?;
     let config = state
         .config
         .lock()
         .map_err(|error| AppError::Config(error.to_string()))?
         .clone();
-    state
-        .runtime
-        .decide(config, session, decision, event_bridge(channel));
+    state.runtime.decide(
+        config,
+        session,
+        decision,
+        event_bridge(channel),
+        Some(approval_id),
+    );
     Ok(())
 }
 

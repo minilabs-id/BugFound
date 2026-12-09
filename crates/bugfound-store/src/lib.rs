@@ -1628,6 +1628,18 @@ impl Store {
                 params![id],
             )?;
         }
+        // T4: a waiting session whose approval just expired must leave the
+        // waiting state — otherwise it is parked forever with no live
+        // approval and no recovery path. Move it to `interrupted` (the
+        // snapshot-resume path) when no other live approval remains.
+        tx.execute(
+            "UPDATE sessions SET state='interrupted', updated_at=?1 \
+             WHERE state='waiting_approval' AND id IN (\
+               SELECT session_id FROM approvals WHERE status='expired') \
+             AND id NOT IN (\
+               SELECT session_id FROM approvals WHERE status='pending')",
+            params![now()],
+        )?;
         tx.commit()?;
         Ok(affected)
     }
@@ -8616,8 +8628,19 @@ impl Store {
     /// keyset-paginated (D17).
     pub fn verify_investigation_event_chain(&self, engagement_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        // T9 (completed): consult the anchor maintained by
+        // append_investigation_event — without it, deleting trailing events
+        // (or the whole chain) verified cleanly.
+        let anchor: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT head_hash, event_count FROM investigation_chain_anchor WHERE engagement_id=?1",
+                params![engagement_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
         let mut cursor = 0i64;
         let mut expected_prev = String::new();
+        let mut seen: i64 = 0;
         loop {
             let mut stmt = conn.prepare(
                 "SELECT rowid,id,engagement_id,run_id,step_id,call_id,kind,actor,payload_json, \
@@ -8656,6 +8679,7 @@ impl Store {
             }
             for (rowid, event) in batch {
                 cursor = rowid;
+                seen += 1;
                 if event.prev_hash != expected_prev {
                     return Err(anyhow!(
                         "investigation event {} breaks the previous-hash link",
@@ -8695,6 +8719,20 @@ impl Store {
                     return Err(anyhow!("investigation event {} hash mismatch", event.id));
                 }
                 expected_prev = event.hash;
+            }
+        }
+        match anchor {
+            Some((head_hash, event_count)) => {
+                anyhow::ensure!(
+                    event_count == seen && expected_prev == head_hash,
+                    "investigation chain for {engagement_id} diverges from its anchor (tail truncated or anchor tampered)"
+                );
+            }
+            None => {
+                anyhow::ensure!(
+                    seen == 0,
+                    "investigation events exist for {engagement_id} but the chain anchor is missing"
+                );
             }
         }
         Ok(())

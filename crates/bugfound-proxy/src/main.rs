@@ -285,8 +285,10 @@ fn load_or_create_ca(dir: &Path) -> Result<Ca> {
     let certificate = params
         .self_signed(&key)
         .context("generate CA certificate")?;
-    write_secret(&cert_path, &certificate.pem())?;
+    // Key first, then cert: a crash between writes leaves only the public
+    // cert (harmless), never an orphaned private key without its cert.
     write_secret(&key_path, &key.serialize_pem())?;
+    write_secret(&cert_path, &certificate.pem())?;
     verify_ca_key(&key_path, dir)?;
     eprintln!("Generated local MITM CA: {}", cert_path.display());
     eprintln!(
@@ -409,17 +411,18 @@ fn verify_ca_key(path: &Path, dir: &Path) -> Result<()> {
                     ));
                 }
                 Ok(win_acl::DaclStatus::Unavailable(reason)) => {
-                    eprintln!(
-                        "WARNING: could not verify the DACL on {}: {reason}; relying on the verified per-user CA location",
+                    // T13: fail closed. A key whose DACL cannot be inspected
+                    // is indistinguishable from a broadly-readable one.
+                    return Err(anyhow!(
+                        "could not verify the DACL on {}: {reason}; refusing to load",
                         path.display()
-                    );
+                    ));
                 }
                 Err(error) => return Err(error.context("verify CA key DACL")),
             },
             Err(error) => {
-                eprintln!(
-                    "WARNING: could not read the current user SID: {error:#}; relying on the verified per-user CA location"
-                );
+                // T13: without the SID we cannot prove current-user-only.
+                return Err(error.context("read current user SID for CA key verification"));
             }
         }
     }
@@ -519,6 +522,14 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(String, V
         }
     };
     let header = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    // S5: chunked transfer-encoding is not supported by the naive reader;
+    // forwarding it would corrupt the body. Reject explicitly instead.
+    if header.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && line.to_ascii_lowercase().contains("chunked")
+    }) {
+        return Err(anyhow!("chunked transfer-encoding is not supported"));
+    }
     let content_length = header
         .lines()
         .find_map(|line| {
@@ -539,6 +550,11 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(String, V
             break;
         }
         buffer.extend_from_slice(&chunk[..read]);
+        // S5: enforce the cap during the read, not only from the declared
+        // Content-Length — a peer can lie about its length.
+        if buffer.len() > MAX_HEADER_BYTES + MAX_BODY_BYTES {
+            return Err(anyhow!("request body too large"));
+        }
     }
     Ok((header, buffer))
 }
@@ -942,7 +958,10 @@ where
     record["decision"] = json!("tunnel");
     proxy.record(record).await;
 
-    if let Some(index) = proxy.reserve() {
+    // One reserved slot per tunnel: CONNECT already consumed `index` in
+    // handle_plain, so the inner request reuses it instead of burning a
+    // second slot from max_requests.
+    {
         let read = timeout(proxy.request_timeout, read_request(&mut tls))
             .await
             .unwrap_or_else(|_| Err(anyhow!("request timed out")));
@@ -951,7 +970,9 @@ where
                 let input = RequestInput {
                     scheme: "https",
                     tunnel_host: Some(&host),
-                    ack_done: true,
+                    // Approval is per-request, including inside a tunnel:
+                    // the CONNECT ack does not pre-approve inner requests.
+                    ack_done: false,
                     index,
                 };
                 let inner_record = process_request(&mut tls, &header, &raw, &input, proxy).await;

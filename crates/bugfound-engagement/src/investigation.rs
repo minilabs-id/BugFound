@@ -308,6 +308,16 @@ impl Planner for HeuristicPlanner {
                         })
                     })
                     .unwrap_or_default();
+                // R4: never offer a step whose target sits outside the
+                // authorised scope when scope is configured. The execution
+                // gate remains the backstop; the planner stops proposing
+                // out-of-scope work in the first place.
+                if !target.is_empty()
+                    && !ctx.scope_in.is_empty()
+                    && !bugfound_tools::scope_target_allowed(&target, &ctx.scope_in, &[])
+                {
+                    return None;
+                }
                 let hypothesis = state.hypotheses.iter().find(|hypothesis| {
                     value_str(hypothesis, "requirement_id") == playbook_id
                 });

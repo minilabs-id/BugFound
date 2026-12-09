@@ -42,10 +42,22 @@ pub fn reload_history(store: &Store, session_id: &str) -> Result<Vec<ChatMessage
             content: message.content,
             tool_call_id: message.tool_call_id,
             name: message.name,
-            tool_calls: message
-                .tool_calls_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok()),
+            tool_calls: message.tool_calls_json.as_deref().and_then(
+                |raw| match serde_json::from_str(raw) {
+                    Ok(parsed) => Some(parsed),
+                    // R1: corrupt tool_calls_json used to vanish silently,
+                    // orphaning the matching tool result. Surface it.
+                    Err(error) => {
+                        let _ = store.add_event(
+                            session_id,
+                            "runtime",
+                            "history.corrupt_tool_calls",
+                            &format!("unparseable tool_calls_json dropped: {error}"),
+                        );
+                        None
+                    }
+                },
+            ),
         })
         .collect())
 }

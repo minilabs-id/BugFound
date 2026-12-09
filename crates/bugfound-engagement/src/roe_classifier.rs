@@ -218,7 +218,24 @@ const OPERATIONAL: &[&str] = &[
 pub fn classify_line(line: &str) -> ClassifiedLine<'_> {
     let trimmed = line.trim();
     let tokens = tokenize(trimmed);
-    if trimmed.is_empty() || tokens.len() < 3 {
+    if trimmed.is_empty() {
+        return ClassifiedLine {
+            line,
+            class: BriefLineClass::Noise,
+            rule_id: "empty_or_short",
+        };
+    }
+    // S7: a short line is Noise only when it carries no prohibition. Short
+    // imperatives ("Never scan prod", "No fuzzing") used to slip past as
+    // Noise/<3 tokens and never aborted; they are operational restrictions.
+    if tokens.len() < 3 {
+        if has_prohibition_marker(&tokens) || has_technical_action(trimmed) {
+            return ClassifiedLine {
+                line,
+                class: BriefLineClass::ActionableTechnical,
+                rule_id: "operational_marker",
+            };
+        }
         return ClassifiedLine {
             line,
             class: BriefLineClass::Noise,

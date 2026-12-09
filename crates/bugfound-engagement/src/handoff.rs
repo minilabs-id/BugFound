@@ -119,15 +119,24 @@ impl Tool for HandoffTool {
             .lines()
             .find_map(|line| line.strip_prefix(HANDOFF_DEPTH_MARKER))
             .and_then(|value| value.trim().parse::<u32>().ok())
-            .unwrap_or(0);
+            // R3: a present-but-unparseable marker means depth is unknown;
+            // assume the maximum so a corrupt marker cannot reset the limit.
+            .unwrap_or(if parent.goal.contains(HANDOFF_DEPTH_MARKER) {
+                MAX_HANDOFF_DEPTH
+            } else {
+                0
+            });
         if depth >= MAX_HANDOFF_DEPTH {
             return Ok(reject("depth_limit"));
         }
-        let child_count = self
+        let child_count = match self
             .store
             .list_sessions_with_marker(&format!("{HANDOFF_PARENT_MARKER}{}", parent.id), 5000)
-            .map(|sessions| sessions.len())
-            .unwrap_or(0);
+        {
+            Ok(sessions) => sessions.len(),
+            // R3: a store error must not read as "zero children".
+            Err(e) => return Ok(reject(&e.to_string())),
+        };
         if child_count >= MAX_HANDOFF_CHILDREN {
             return Ok(reject("max_children"));
         }

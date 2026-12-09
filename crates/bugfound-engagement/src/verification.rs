@@ -288,10 +288,12 @@ impl Verifier {
         }
         Verification {
             verdict: Verdict::Proven,
+            // S6: no counterevidence is the *stronger* signal — the previous
+            // mapping was inverted (empty → Reasonable, present → Confirmed).
             confidence: if counterevidence.trim().is_empty() {
-                Confidence::Reasonable
-            } else {
                 Confidence::Confirmed
+            } else {
+                Confidence::Reasonable
             },
             reason: "deterministic oracle with paired control".into(),
             ..base
@@ -338,6 +340,24 @@ mod tests {
             "catalog-1",
             "TLP:AMBER",
             "checked benign control",
+            &NoOob,
+            "unused",
+            true,
+        );
+        assert!(verification.is_proven());
+        // S6: counterevidence present (the control result) => Reasonable;
+        // absence of counterevidence is the Confirmed case below.
+        assert_eq!(verification.confidence, Confidence::Reasonable);
+    }
+
+    #[test]
+    fn proven_without_counterevidence_is_confirmed() {
+        let verification = Verifier.decide(
+            OracleOutcome::Differential,
+            ControlOutcome::Passed,
+            "catalog-1",
+            "TLP:AMBER",
+            "",
             &NoOob,
             "unused",
             true,

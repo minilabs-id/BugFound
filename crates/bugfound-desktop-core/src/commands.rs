@@ -336,6 +336,24 @@ pub fn report_read(state: &AppState, engagement_id: &str) -> AppResult<ReportVie
             .map_err(|error| crate::dto::AppError::Storage(error.to_string()))?
             .join(path)
     };
+    // S8: constrain the recorded path to the configured workspace. The hash
+    // check below still applies, but a DB row must not aim the reader at an
+    // arbitrary file outside the engagement tree.
+    let workspace = state
+        .config
+        .lock()
+        .map(|config| config.workspace.clone())
+        .unwrap_or_else(|_| ".".to_string());
+    let root = std::fs::canonicalize(&workspace)
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default());
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|error| crate::dto::AppError::Storage(format!("read report: {error}")))?;
+    if !canonical.starts_with(&root) {
+        return Err(crate::dto::AppError::InvalidInput(
+            "report path escapes the workspace".into(),
+        ));
+    }
+    let path = canonical;
     let bytes = std::fs::read(&path)
         .map_err(|error| crate::dto::AppError::Storage(format!("read report: {error}")))?;
     if !bugfound_store::verify_report_hash(&record.sha256, &bytes) {
@@ -364,9 +382,15 @@ mod tests {
     const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
     fn test_state(store: Store) -> AppState {
+        // S8: report_read confines paths to the configured workspace; point
+        // it at the temp dir the report fixtures live in.
+        let config = AppConfig {
+            workspace: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
         AppState {
             config_path: PathBuf::from("bugfound.toml"),
-            config: Mutex::new(AppConfig::default()),
+            config: Mutex::new(config),
             store: store.clone(),
             startup_warnings: Vec::new(),
             runtime: RuntimeHandle::new(store),

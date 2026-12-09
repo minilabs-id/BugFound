@@ -863,34 +863,34 @@ fn decode_unreserved(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
-        while i < bytes.len() {
-            let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
-                match (
-                    (bytes[i + 1] as char).to_digit(16),
-                    (bytes[i + 2] as char).to_digit(16),
-                ) {
-                    (Some(hi), Some(lo)) => Some(((hi << 4) | lo) as u8),
-                    _ => None,
+    while i < bytes.len() {
+        let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                (Some(hi), Some(lo)) => Some(((hi << 4) | lo) as u8),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match hex {
+            Some(byte) => {
+                let ch = byte as char;
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | '~') {
+                    out.push(ch);
+                } else {
+                    out.push_str(&input[i..i + 3]);
                 }
-            } else {
-                None
-            };
-            match hex {
-                Some(byte) => {
-                    let ch = byte as char;
-                    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | '~') {
-                        out.push(ch);
-                    } else {
-                        out.push_str(&input[i..i + 3]);
-                    }
-                    i += 3;
-                }
-                None => {
-                    out.push(bytes[i] as char);
-                    i += 1;
-                }
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i] as char);
+                i += 1;
             }
         }
+    }
     out
 }
 
@@ -1605,6 +1605,18 @@ fn is_public_suffix_only(domain: &str) -> bool {
             | "org.uk"
             | "ac.uk"
             | "com.au"
+            // R2: well-known multi-tenant suffixes — a tenant must not be
+            // able to set a cookie for every other tenant.
+            | "github.io"
+            | "gitlab.io"
+            | "herokuapp.com"
+            | "azurewebsites.net"
+            | "cloudfront.net"
+            | "s3.amazonaws.com"
+            | "appspot.com"
+            | "firebaseapp.com"
+            | "netlify.app"
+            | "vercel.app"
     )
 }
 
@@ -1791,9 +1803,7 @@ impl Tool for HttpRequestTool {
         // method policy or the operator's network-write opt-in is required;
         // without one a prompt-injected call cannot replay a PUT/DELETE/PATCH.
         // POST with a body is state-changing too; bodyless POST stays allowed.
-        if matches!(method.as_str(), "PUT" | "DELETE" | "PATCH")
-            || (method == "POST" && has_body)
-        {
+        if matches!(method.as_str(), "PUT" | "DELETE" | "PATCH") || (method == "POST" && has_body) {
             let explicitly_allowed = self
                 .options
                 .allowed_methods

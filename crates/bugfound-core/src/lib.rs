@@ -868,7 +868,20 @@ impl Runner {
             let Ok(Some(item)) = self.store.promote_inbox(session_id, true) else {
                 break;
             };
-            let payload: Value = serde_json::from_str(&item.payload_json).unwrap_or(Value::Null);
+            // S10: corrupt payloads are dropped with a warning event instead
+            // of being injected as the literal text "null" into the prompt.
+            let payload: Value = match serde_json::from_str(&item.payload_json) {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = self.store.add_event(
+                        session_id,
+                        "runtime",
+                        "inbox.corrupt",
+                        &format!("dropped corrupt inbox payload: {error}"),
+                    );
+                    continue;
+                }
+            };
             let is_cancel = item.kind == "control" && inbox_control_is_cancel(&payload);
             let visible = if item.kind == "user" || item.kind == "steer" {
                 Some(("user", inbox_payload_text(&payload)))
@@ -1207,6 +1220,18 @@ impl Runner {
             self.store.get_session(session_id),
             self.store.get_goal_lock(session_id),
         ) {
+            (Err(error), _) | (_, Err(error)) => {
+                // S9: a store error is not proof of drift. Stay fail-closed
+                // for this call, but log distinctly so a transient failure
+                // is not mistaken for (or stuck as) a permanent violation.
+                self.log_event(
+                    session_id,
+                    "warn",
+                    "goal_lock.unverifiable",
+                    &format!("goal lock could not be verified due to a store error: {error}"),
+                );
+                true
+            }
             (Ok(Some(session)), Ok(Some(lock))) => {
                 let expected = self.expected_goal_lock(&session.goal);
                 if lock == expected {

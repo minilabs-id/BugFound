@@ -105,6 +105,10 @@ export default function App() {
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
 
   const turnActiveRef = useRef(false);
+  // S12: when the last terminal event was observed locally. The worker can
+  // still report busy=true for a beat after emitting Finished; the poll
+  // ignores busy within this grace window so the UI does not flicker back.
+  const lastTerminalAtRef = useRef(0);
   const turnSessionRef = useRef<string | null>(null);
   const actionsRef = useRef({ newSession: async () => {}, stopTurn: () => {} });
   // Approvals decided in this window. The poll keeps returning them until the
@@ -197,6 +201,7 @@ export default function App() {
     if (event.kind === "finished" || event.kind === "error") {
       turnActiveRef.current = false;
       turnSessionRef.current = null;
+      lastTerminalAtRef.current = Date.now();
       setStopping(false);
       setStream(null);
       setTurnStartedAt(null);
@@ -263,6 +268,16 @@ export default function App() {
           // behind a "Stopping…" label forever.
           if (!status.busy) setStopping(false);
           setRuntime((current) => {
+            // S12 grace: a busy=true read within 750ms of a locally observed
+            // terminal event is the worker's clear lagging the event, not a
+            // new turn. Keep the local (idle) status.
+            if (
+              status.busy &&
+              !turnActiveRef.current &&
+              Date.now() - lastTerminalAtRef.current < 750
+            ) {
+              return current;
+            }
             if (turnActiveRef.current && !status.busy) {
               return {
                 ...current,

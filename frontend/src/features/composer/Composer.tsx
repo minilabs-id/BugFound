@@ -89,7 +89,7 @@ export function Composer({
       ? "A turn is running in another session — open it to steer…"
       : busy
         ? "Steer the running turn, or press Esc to stop…"
-        : "Message BugFound, or paste a target URL to start an engagement…";
+        : "Message BugFound, or paste a target URL…";
 
   return (
     <footer className="composer">

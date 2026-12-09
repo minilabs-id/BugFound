@@ -128,18 +128,23 @@ export function Timeline({
   return (
     <div className="timeline-wrap">
       <section className="timeline" ref={scrollRef} onScroll={onScroll}>
-        <div className="timeline-toolbar">
-          <span className="section-label">Conversation</span>
-          <button
-            type="button"
-            className="text-button"
-            onClick={onToggleViewMode}
-            title="Show or hide every collapsed tool activity row"
-            aria-pressed={viewMode === "verbose"}
-          >
-            {viewMode === "verbose" ? "Hide activity" : "Show activity"}
-          </button>
-        </div>
+        {/* The toolbar describes a conversation that does not exist yet in the
+            empty state: hiding activity is meaningless with zero messages, so
+            the chrome appears only once there is something to describe. */}
+        {messages.length > 0 && (
+          <div className="timeline-toolbar">
+            <span className="section-label">Conversation</span>
+            <button
+              type="button"
+              className="text-button"
+              onClick={onToggleViewMode}
+              title="Show or hide every collapsed tool activity row"
+              aria-pressed={viewMode === "verbose"}
+            >
+              {viewMode === "verbose" ? "Hide activity" : "Show activity"}
+            </button>
+          </div>
+        )}
 
         {messages.length === 0 && !stream && !busy && (
           <div className="empty-state">

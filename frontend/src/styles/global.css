@@ -481,8 +481,12 @@ textarea {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: flex-start;
-  padding-top: 12vh;
+  justify-content: center;
+  /* The empty state is the whole pane: centre it optically. The timeline's
+     top padding is symmetric (space-3), and the composer sits directly below
+     with its own padding, so visual centre ≈ geometric centre here. The
+     earlier `padding-top: 12vh` hack is gone — on short windows it pushed
+     the cards halfway down and left a dead band above them. */
   gap: var(--space-2);
   text-align: center;
   color: var(--muted);
@@ -505,7 +509,8 @@ textarea {
 }
 
 .empty-state p {
-  font-size: var(--text-12);
+  font-size: var(--text-13);
+  max-width: 46ch;
 }
 
 .error-state h1 {
@@ -609,7 +614,9 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  width: min(420px, 100%);
+  /* Wider than the old 420px column so the cards share the reading column's
+     measure with the message list below them instead of looking pasted on. */
+  width: min(480px, 100%);
   margin-top: var(--space-3);
 }
 
@@ -623,11 +630,18 @@ textarea {
   color: var(--text);
   text-align: left;
   cursor: pointer;
-  transition: background var(--duration) ease;
+  transition: background var(--duration) ease, transform var(--duration) ease;
 }
 
 .starter-card:hover {
   background: var(--surface-2);
+  /* A quiet lift toward the pointer; the send affordance should feel
+     reachable, not like a static label. */
+  transform: translateX(2px);
+}
+
+.starter-card:active {
+  transform: translateX(0);
 }
 
 .starter-card .bi {

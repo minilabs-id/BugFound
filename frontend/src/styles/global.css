@@ -13,8 +13,8 @@ body {
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-sans);
-  font-size: var(--text-13);
-  line-height: 1.5;
+  font-size: var(--text-14);
+  line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
 }
@@ -227,6 +227,8 @@ textarea {
 .needs-section {
   flex: 0 0 auto;
   padding-bottom: var(--space-2);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 7%, transparent);
 }
 
 .needs-section .section-label {
@@ -330,13 +332,15 @@ textarea {
 .session-state {
   flex: 0 0 auto;
   color: var(--muted);
-  font-size: var(--text-11);
+  font-size: var(--text-12);
+  font-weight: 550;
 }
 
 .session-time {
   flex: 0 0 auto;
   color: var(--muted);
-  font-size: var(--text-11);
+  font-size: var(--text-12);
+  font-variant-numeric: tabular-nums;
 }
 
 .sidebar-empty,
@@ -384,8 +388,8 @@ textarea {
 .session-header {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-4);
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
 }
 
 .session-header-title {
@@ -468,7 +472,7 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  max-width: 760px;
+  max-width: 920px;
   margin: 0 auto var(--space-2);
 }
 
@@ -477,7 +481,8 @@ textarea {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
+  padding-top: 12vh;
   gap: var(--space-2);
   text-align: center;
   color: var(--muted);
@@ -647,7 +652,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  max-width: 760px;
+  max-width: 920px;
   margin: 0 auto;
   padding-bottom: var(--space-4);
 }
@@ -1247,9 +1252,9 @@ textarea {
 
 .composer-box {
   display: flex;
-  align-items: flex-end;
+  align-items: flex-start;
   gap: var(--space-2);
-  max-width: 760px;
+  max-width: 920px;
   margin: 0 auto;
   padding: 6px;
   border-radius: var(--radius);
@@ -1273,6 +1278,13 @@ textarea {
   padding: 6px var(--space-2);
   background: none;
   border: 0;
+  /* Height owned by CSS: one line by default, native auto-grow where
+     supported (`field-sizing`), JS only for explicit newlines. This kills
+     the tall-empty-hole failure mode entirely. */
+  height: 36px;
+  min-height: 36px;
+  max-height: 200px;
+  field-sizing: content;
   line-height: 1.45;
   resize: none;
   overflow-y: auto;
@@ -1289,15 +1301,16 @@ textarea {
 .composer-actions {
   display: flex;
   align-items: center;
+  align-self: flex-start;
   gap: var(--space-1);
-  padding-bottom: 2px;
+  padding-top: 2px;
 }
 
 .composer-footer {
   display: flex;
   align-items: center;
   gap: var(--space-1);
-  max-width: 760px;
+  max-width: 920px;
   margin: 0 auto;
   padding: 6px 2px 0;
 }

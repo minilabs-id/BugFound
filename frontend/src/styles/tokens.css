@@ -8,7 +8,7 @@
   --panel: #f4f4f6;
   --border: #e4e4e7;
   --text: #18181b;
-  --muted: #62626b;
+  --muted: #4b4b54;
   --accent: #2563eb;
   --accent-soft: #dbeafe;
   --success: #14722f;
@@ -43,8 +43,8 @@
 
   /* Sidebar, center, rail. Every floor is reachable at the 900px window
      minimum (160 + 200 + 540), so the shell never overflows its window. */
-  --sidebar-w: clamp(168px, 18vw, 224px);
-  --rail-w: clamp(208px, 21vw, 264px);
+  --sidebar-w: clamp(168px, 18vw, 208px);
+  --rail-w: clamp(208px, 21vw, 240px);
 }
 
 /*

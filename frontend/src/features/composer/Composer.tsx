@@ -52,11 +52,16 @@ export function Composer({
 }: Props) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
-  // Grow with the draft instead of scrolling inside a two-line box. The height
-  // is reset first so deleting text shrinks the box again.
+  // The box height is owned by CSS (one-line 36px, `field-sizing: content`
+  // where supported). No JS measurement: scrollHeight in the webview proved
+  // to inflate the composer into a tall empty hole on load.
   useEffect(() => {
     const node = inputRef.current;
     if (!node) return;
+    if (!input.includes("\n")) {
+      node.style.height = "";
+      return;
+    }
     node.style.height = "auto";
     node.style.height = `${Math.min(node.scrollHeight, MAX_HEIGHT)}px`;
   }, [input]);
@@ -140,7 +145,7 @@ export function Composer({
             onClick={busy ? onStop : onSubmit}
             disabled={disabled || stopping || (!busy && !input.trim())}
           >
-            <Icon name={busy ? "stop" : "send"} size={16} />
+            <Icon name={busy ? "stop" : "send"} size={18} />
           </button>
         </div>
       </div>

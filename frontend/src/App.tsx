@@ -183,6 +183,17 @@ export default function App() {
       setRuntime((current) => applyRuntimeEvent(current, event));
       return;
     }
+    if (event.kind === "status") {
+      // S1: loopback warnings and finding notifications were dropped on the
+      // floor. Warnings become a visible notice; findings refresh the rail.
+      if (event.state.startsWith("warning:")) {
+        setNotice(event.state.slice("warning:".length).trim());
+      } else if (event.state.startsWith("finding ")) {
+        setDataEpoch((value) => value + 1);
+      }
+      setRuntime((current) => applyRuntimeEvent(current, event));
+      return;
+    }
     if (event.kind === "finished" || event.kind === "error") {
       turnActiveRef.current = false;
       turnSessionRef.current = null;

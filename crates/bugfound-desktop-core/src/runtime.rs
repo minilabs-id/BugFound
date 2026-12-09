@@ -26,11 +26,23 @@ use std::sync::{mpsc, Arc, Mutex};
     rename_all_fields = "camelCase"
 )]
 pub enum RuntimeEvent {
-    Started { session_id: String },
-    Delta { session_id: String, text: String },
-    Finished { session_id: String, text: String },
-    Error { text: String },
-    Status { state: String },
+    Started {
+        session_id: String,
+    },
+    Delta {
+        session_id: String,
+        text: String,
+    },
+    Finished {
+        session_id: String,
+        text: String,
+    },
+    Error {
+        text: String,
+    },
+    Status {
+        state: String,
+    },
     /// One supervised tool call in an engagement, for the timeline step rows.
     /// `detail` is already redacted by the caller.
     ToolAction {
@@ -137,15 +149,28 @@ impl RuntimeHandle {
                     } => {
                         set_busy(&worker_busy, true);
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
+                        let (session_tx, mut session_rx) =
+                            tokio::sync::mpsc::unbounded_channel::<String>();
+                        // T6: forward the prepared session id as Started before
+                        // any delta, so the UI binds the stream correctly.
+                        let started_events = events.clone();
+                        let started_forwarder = std::thread::spawn(move || {
+                            if let Some(session_id) = session_rx.blocking_recv() {
+                                let _ = started_events.send(RuntimeEvent::Started { session_id });
+                            }
+                        });
                         let forwarder = forward_deltas(delta_rx, &events, String::new());
                         let outcome = runtime.block_on(async {
                             let runner = build_runner(&store, &config)?;
-                            let text = runner.run_goal_stream(&text, Some(delta_tx)).await?;
+                            let text = runner
+                                .run_goal_stream_reported(&text, Some(delta_tx), Some(session_tx))
+                                .await?;
                             let session = newest_session(&store);
                             set_active(&worker_active, session.clone());
                             Ok((session.unwrap_or_default(), text))
                         });
                         emit_terminal(forwarder, &events, outcome);
+                        let _ = started_forwarder.join();
                         set_busy(&worker_busy, false);
                     }
                     RuntimeCommand::ChatSend {
@@ -155,6 +180,10 @@ impl RuntimeHandle {
                         events,
                     } => {
                         set_busy(&worker_busy, true);
+                        // T6: the session is known up front on these paths.
+                        let _ = events.send(RuntimeEvent::Started {
+                            session_id: session.clone(),
+                        });
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
                         let forwarder = forward_deltas(delta_rx, &events, session.clone());
                         let outcome = runtime.block_on(async {
@@ -174,6 +203,9 @@ impl RuntimeHandle {
                         // E22: an approval runs a resumed turn, so busy must stay
                         // true until that turn reaches a terminal event.
                         set_busy(&worker_busy, true);
+                        let _ = events.send(RuntimeEvent::Started {
+                            session_id: session.clone(),
+                        });
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
                         let forwarder = forward_deltas(delta_rx, &events, session.clone());
                         let outcome = runtime.block_on(async {
@@ -254,9 +286,7 @@ impl RuntimeHandle {
                                         detail,
                                     } => Some(RuntimeEvent::ToolAction {
                                         tool: bugfound_store::redact(&tool),
-                                        target: target
-                                            .as_deref()
-                                            .map(bugfound_store::redact),
+                                        target: target.as_deref().map(bugfound_store::redact),
                                         ok,
                                         detail: bugfound_store::redact(&detail),
                                     }),
@@ -280,7 +310,11 @@ impl RuntimeHandle {
                                 continue;
                             }
                         };
-                        let db_path = PathBuf::from(&config.storage.path);
+                        // T5: engagements must open the same DB the main store
+                        // resolved at startup — never the raw config string,
+                        // which can silently diverge (cwd-relative vs
+                        // per-user data dir) and orphan findings/aborts.
+                        let db_path = crate::config::resolve_db_path(&config.storage.path);
                         let result = bugfound_engagement::engage_with_options_and_loop(
                             &url,
                             &workspace,
@@ -849,9 +883,19 @@ mod tests {
             "approve".into(),
             events_tx,
         );
-        let terminal = events_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("terminal event");
+        // T6: Approval now emits Started first; skip non-terminal events
+        // until the terminal one arrives.
+        let mut terminal = None;
+        while terminal.is_none() {
+            match events_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(event @ (RuntimeEvent::Finished { .. } | RuntimeEvent::Error { .. })) => {
+                    terminal = Some(event);
+                }
+                Ok(_) => continue,
+                Err(err) => panic!("waiting for terminal event: {err}"),
+            }
+        }
+        let terminal = terminal.expect("terminal event seen");
         assert!(matches!(
             terminal,
             RuntimeEvent::Finished { .. } | RuntimeEvent::Error { .. }

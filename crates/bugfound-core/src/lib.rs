@@ -1853,7 +1853,22 @@ impl Runner {
         goal: &str,
         delta_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> Result<String> {
+        self.run_goal_stream_reported(goal, delta_tx, None).await
+    }
+
+    /// Like `run_goal_stream`, but reports the freshly prepared session id on
+    /// `session_tx` as soon as it exists (T6), so streaming consumers can bind
+    /// deltas to the right conversation instead of guessing afterwards.
+    pub async fn run_goal_stream_reported(
+        &self,
+        goal: &str,
+        delta_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        session_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<String> {
         let (session_id, model) = self.prepare_session(goal).await?;
+        if let Some(tx) = &session_tx {
+            let _ = tx.send(session_id.clone());
+        }
         let outcome = self.run_loop(&session_id, &model, delta_tx).await;
         self.finish_conversation_on_error(&session_id, outcome)
     }

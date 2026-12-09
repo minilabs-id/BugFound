@@ -735,7 +735,7 @@ allow_intrusive = true
         ));
         let _ = std::fs::remove_file(&path);
         let cfg = AppConfig::load(&path).unwrap();
-        assert_eq!(cfg.agent.mode, "full_auto");
+        assert_eq!(cfg.agent.mode, "ask");
         assert!(cfg.external_tools.commands.contains_key("chrome_mcp"));
         assert!(cfg.external_tools.commands.contains_key("playwright"));
     }

@@ -419,6 +419,56 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Res
 /// D5: collapse legacy duplicate coverage rows before the unique index can be
 /// created. The survivor is the newest row by (created_at, rowid); its newest
 /// status/rationale/evidence_ref are carried into the surviving row explicitly.
+// T8: one-time backfill of empty capture digests from stored bytes. Runs in
+// the open() migration transaction; a failure aborts the open rather than
+// leaving the DB half-migrated.
+fn backfill_capture_digests(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT finding_id, request_bytes, response_bytes FROM tool_captures WHERE digest=''",
+    )?;
+    let rows: Vec<(String, Vec<u8>, Vec<u8>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (finding_id, request, response) in rows {
+        let digest = sha256_evidence_bytes(&request, &response, None);
+        conn.execute(
+            "UPDATE tool_captures SET digest=?2 WHERE finding_id=?1 AND digest=''",
+            params![finding_id, digest],
+        )?;
+    }
+    let mut stmt = conn.prepare(
+        "SELECT finding_id, role, request_bytes, response_bytes \
+         FROM finding_captures WHERE digest=''",
+    )?;
+    let rows: Vec<(String, String, Vec<u8>, Vec<u8>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (finding_id, role, request, response) in rows {
+        let digest = sha256_evidence_bytes(&request, &response, None);
+        conn.execute(
+            "UPDATE finding_captures SET digest=?3 WHERE finding_id=?1 AND role=?2 AND digest=''",
+            params![finding_id, role, digest],
+        )?;
+    }
+    let mut stmt = conn.prepare(
+        "SELECT session_id, request_bytes, response_bytes FROM session_captures WHERE digest=''",
+    )?;
+    let rows: Vec<(String, Vec<u8>, Vec<u8>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (session_id, request, response) in rows {
+        let digest = sha256_evidence_bytes(&request, &response, None);
+        conn.execute(
+            "UPDATE session_captures SET digest=?2 WHERE session_id=?1 AND digest=''",
+            params![session_id, digest],
+        )?;
+    }
+    Ok(())
+}
+
 fn dedupe_coverage(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare(
         "SELECT rowid, session_id, target, method, path, requirement_id, \
@@ -813,6 +863,10 @@ impl Store {
               );
               CREATE INDEX IF NOT EXISTS idx_investigation_events_engagement
                 ON investigation_events(engagement_id, created_at);
+              CREATE TABLE IF NOT EXISTS investigation_chain_anchor(
+                engagement_id TEXT PRIMARY KEY, head_hash TEXT NOT NULL,
+                event_count INTEGER NOT NULL, updated_at TEXT NOT NULL
+              );
               CREATE TABLE IF NOT EXISTS investigation_checkpoints(
                 engagement_id TEXT NOT NULL,
                 revision INTEGER NOT NULL,
@@ -913,6 +967,9 @@ impl Store {
             ("investigation_events", "hash_version", "ALTER TABLE investigation_events ADD COLUMN hash_version INTEGER NOT NULL DEFAULT 1"),
             // v5: authoritative OOB token bound to a finding at creation time.
             ("findings", "oob_token", "ALTER TABLE findings ADD COLUMN oob_token TEXT NOT NULL DEFAULT ''"),
+            // T8: integrity digests for the two capture tables that had none.
+            ("finding_captures", "digest", "ALTER TABLE finding_captures ADD COLUMN digest TEXT NOT NULL DEFAULT ''"),
+            ("session_captures", "digest", "ALTER TABLE session_captures ADD COLUMN digest TEXT NOT NULL DEFAULT ''"),
         ] {
             ensure_column(&tx, table, column, ddl)?;
         }
@@ -959,6 +1016,19 @@ impl Store {
                COUNT(*), ?1 FROM events e GROUP BY e.session_id",
             params![applied_at],
         )?;
+        // T9: the same one-time tail backfill for the investigation chain, so
+        // tail truncation becomes detectable on pre-existing DBs too.
+        tx.execute(
+            "INSERT OR IGNORE INTO investigation_chain_anchor(engagement_id,head_hash,event_count,updated_at) \
+             SELECT e.engagement_id, \
+               COALESCE((SELECT e2.hash FROM investigation_events e2 WHERE e2.engagement_id=e.engagement_id \
+                ORDER BY e2.rowid DESC LIMIT 1), ''), \
+               COUNT(*), ?1 FROM investigation_events e GROUP BY e.engagement_id",
+            params![applied_at],
+        )?;
+        // T8: backfill empty capture digests from the bytes already stored,
+        // so legacy rows become tamper-evident instead of permanently exempt.
+        backfill_capture_digests(&tx)?;
         // Version 5 is durable only after every statement above succeeded.
         tx.execute(
             "INSERT OR IGNORE INTO schema_migrations(version,name,applied_at) VALUES(?1,'schema-v5',?2)",
@@ -1732,6 +1802,10 @@ impl Store {
             if event_count != total || last_hash != head_hash {
                 return Ok(false);
             }
+        } else if total > 0 {
+            // S4: events exist but their anchor row is gone — the tail may
+            // have been truncated and re-anchored away. Fail verification.
+            return Ok(false);
         }
         Ok(true)
     }
@@ -2065,9 +2139,10 @@ impl Store {
         Ok(())
     }
 
-    /// Read the authoritative bytes recorded for a finding, if any. A row with
-    /// a non-empty digest is verified here; legacy rows with an empty digest
-    /// are still readable (they predate the column).
+    /// Read the authoritative bytes recorded for a finding, if any. The
+    /// digest is verified on every read (T8): rows written before the digest
+    /// column existed are backfilled at open; a still-empty digest means the
+    /// row was never integrity-bound and is rejected rather than trusted.
     pub fn get_capture(&self, finding_id: &str) -> Result<Option<ToolCapture>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -2091,10 +2166,12 @@ impl Store {
         let Some((capture, digest)) = stored else {
             return Ok(None);
         };
-        if !digest.is_empty()
-            && digest
-                != sha256_evidence_bytes(&capture.request_bytes, &capture.response_bytes, None)
-        {
+        if digest.is_empty() {
+            return Err(anyhow!(
+                "tool capture has no integrity digest: {finding_id}"
+            ));
+        }
+        if digest != sha256_evidence_bytes(&capture.request_bytes, &capture.response_bytes, None) {
             return Err(anyhow!("tool capture digest mismatch: {finding_id}"));
         }
         Ok(Some(capture))
@@ -2112,14 +2189,16 @@ impl Store {
         canary: &str,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        // T8: bind a digest at write time like tool_captures.
+        let digest = sha256_evidence_bytes(request, response, None);
         conn.execute(
-            "INSERT INTO session_captures(session_id, request_bytes, response_bytes, canary, created_at)
-             VALUES (?1,?2,?3,?4,?5)
+            "INSERT INTO session_captures(session_id, request_bytes, response_bytes, canary, created_at, digest)
+             VALUES (?1,?2,?3,?4,?5,?6)
              ON CONFLICT(session_id) DO UPDATE SET
                request_bytes=excluded.request_bytes,
                response_bytes=excluded.response_bytes,
-               canary=excluded.canary, created_at=excluded.created_at",
-            params![session_id, request, response, canary, now()],
+               canary=excluded.canary, created_at=excluded.created_at, digest=excluded.digest",
+            params![session_id, request, response, canary, now(), digest],
         )?;
         Ok(())
     }
@@ -2129,22 +2208,35 @@ impl Store {
     pub fn take_session_capture(&self, session_id: &str) -> Result<Option<ToolCapture>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let found: Option<ToolCapture> = tx
+        let found: Option<(ToolCapture, String)> = tx
             .query_row(
-                "SELECT session_id, request_bytes, response_bytes, canary, created_at
+                "SELECT session_id, request_bytes, response_bytes, canary, created_at, digest
                  FROM session_captures WHERE session_id=?1",
                 params![session_id],
                 |r| {
-                    Ok(ToolCapture {
-                        finding_id: r.get(0)?,
-                        request_bytes: r.get(1)?,
-                        response_bytes: r.get(2)?,
-                        canary: r.get(3)?,
-                        created_at: r.get(4)?,
-                    })
+                    Ok((
+                        ToolCapture {
+                            finding_id: r.get(0)?,
+                            request_bytes: r.get(1)?,
+                            response_bytes: r.get(2)?,
+                            canary: r.get(3)?,
+                            created_at: r.get(4)?,
+                        },
+                        r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    ))
                 },
             )
             .optional()?;
+        // T8: verify integrity before consuming; a tampered or unbound row is
+        // an error and is left in place for inspection, never attached.
+        if let Some((capture, digest)) = &found {
+            if digest.is_empty()
+                || digest
+                    != &sha256_evidence_bytes(&capture.request_bytes, &capture.response_bytes, None)
+            {
+                return Err(anyhow!("session capture digest mismatch: {session_id}"));
+            }
+        }
         if found.is_some() {
             tx.execute(
                 "DELETE FROM session_captures WHERE session_id=?1",
@@ -2152,7 +2244,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(found)
+        Ok(found.map(|(capture, _)| capture))
     }
 
     /// Harness-only: stage an authoritative collaborator token for a session.
@@ -2229,15 +2321,17 @@ impl Store {
         marker: Option<&str>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        // T8: bind a digest at write time; get_role_capture verifies it.
+        let digest = sha256_evidence_bytes(request, response, None);
         conn.execute(
             "INSERT INTO finding_captures(id, finding_id, role, request_bytes,
-             response_bytes, canary, marker, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             response_bytes, canary, marker, created_at, digest)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(finding_id, role) DO UPDATE SET
                request_bytes=excluded.request_bytes,
                response_bytes=excluded.response_bytes,
                canary=excluded.canary, marker=excluded.marker,
-               created_at=excluded.created_at",
+               created_at=excluded.created_at, digest=excluded.digest",
             params![
                 Uuid::new_v4().to_string(),
                 finding_id,
@@ -2246,7 +2340,8 @@ impl Store {
                 response,
                 canary,
                 marker,
-                now()
+                now(),
+                digest
             ],
         )?;
         Ok(())
@@ -2254,24 +2349,44 @@ impl Store {
 
     pub fn get_role_capture(&self, finding_id: &str, role: &str) -> Result<Option<RoleCapture>> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn
+        let found: Option<(RoleCapture, String)> = conn
             .query_row(
-                "SELECT finding_id, role, request_bytes, response_bytes, canary, marker, created_at
+                "SELECT finding_id, role, request_bytes, response_bytes, canary, marker, created_at, digest
              FROM finding_captures WHERE finding_id=?1 AND role=?2",
                 params![finding_id, role],
                 |r| {
-                    Ok(RoleCapture {
-                        finding_id: r.get(0)?,
-                        role: r.get(1)?,
-                        request_bytes: r.get(2)?,
-                        response_bytes: r.get(3)?,
-                        canary: r.get(4)?,
-                        marker: r.get(5)?,
-                        created_at: r.get(6)?,
-                    })
+                    Ok((
+                        RoleCapture {
+                            finding_id: r.get(0)?,
+                            role: r.get(1)?,
+                            request_bytes: r.get(2)?,
+                            response_bytes: r.get(3)?,
+                            canary: r.get(4)?,
+                            marker: r.get(5)?,
+                            created_at: r.get(6)?,
+                        },
+                        r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    ))
                 },
             )
-            .optional()?)
+            .optional()?;
+        match found {
+            None => Ok(None),
+            Some((capture, digest)) => {
+                // T8: a role capture without a matching digest is untrusted.
+                if digest.is_empty()
+                    || digest
+                        != sha256_evidence_bytes(
+                            &capture.request_bytes,
+                            &capture.response_bytes,
+                            None,
+                        )
+                {
+                    return Err(anyhow!("role capture digest mismatch: {finding_id}/{role}"));
+                }
+                Ok(Some(capture))
+            }
+        }
     }
 
     /// Record a ternary closure verdict. Never stamps `validated_at`, so a
@@ -4195,11 +4310,18 @@ impl Store {
             ));
         }
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        // T7: only a pending request may be resolved, and only once. A
+        // `blocked` row can never be flipped back to `cleared` here, and a
+        // finish against a nonexistent request is an error, not a no-op.
+        let changed = conn.execute(
             "UPDATE authorization_revalidation SET state=?2, observed_hash=?3, updated_at=?4
-             WHERE engagement_id=?1",
+             WHERE engagement_id=?1 AND state='requested'",
             params![engagement_id, state, observed_hash, now()],
         )?;
+        anyhow::ensure!(
+            changed == 1,
+            "no pending revalidation to finish for engagement {engagement_id}"
+        );
         Ok(())
     }
 
@@ -4213,7 +4335,7 @@ impl Store {
             "SELECT engagement_id, version, source_url, content_hash, scope_hash,
                     roe_hash, observed_at, state, created_at
              FROM authorization_snapshots WHERE engagement_id=?1
-             ORDER BY version DESC LIMIT 1",
+             ORDER BY version DESC, observed_at DESC, rowid DESC LIMIT 1",
         )?;
         let row = stmt
             .query_row(params![engagement_id], |r| {
@@ -6887,11 +7009,10 @@ mod tests {
             )
             .unwrap();
         }
-        // Legacy rows with an empty digest remain readable (skip verification).
-        let legacy = store.get_capture(&finding.id).unwrap().unwrap();
-        assert_eq!(legacy.canary, "forged");
-        assert_ne!(legacy.response_bytes, response);
-        assert!(!String::from_utf8_lossy(&legacy.response_bytes).contains("canary-42"));
+        // T8: a still-empty digest (never backfilled, e.g. wiped by an
+        // attacker) is rejected too — legacy rows in real DBs are backfilled
+        // at open, so an empty digest here means tampering, not legacy.
+        assert!(store.get_capture(&finding.id).is_err());
     }
 
     #[test]
@@ -8428,6 +8549,17 @@ impl Store {
                 created_at,
                 2i64,
             ],
+        )?;
+        // T9: maintain the tail anchor in the same transaction so deleting
+        // trailing events is detectable at verification time.
+        tx.execute(
+            "INSERT INTO investigation_chain_anchor(engagement_id,head_hash,event_count,updated_at) \
+             VALUES(?1,?2,1,?3) \
+             ON CONFLICT(engagement_id) DO UPDATE SET \
+               head_hash=excluded.head_hash, \
+               event_count=investigation_chain_anchor.event_count+1, \
+               updated_at=excluded.updated_at",
+            params![input.engagement_id, hash, created_at],
         )?;
         tx.commit()?;
         Ok(InvestigationEvent {

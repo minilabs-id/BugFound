@@ -223,7 +223,6 @@ struct Store {
     public_ip: Ipv4Addr,
     max_interactions: usize,
     max_tokens: usize,
-    token_counter: u64,
     interaction_counter: u64,
     tokens: VecDeque<String>,
     token_set: HashSet<String>,
@@ -256,7 +255,6 @@ impl Store {
             public_ip,
             max_interactions,
             max_tokens,
-            token_counter: 0,
             interaction_counter: 0,
             tokens: VecDeque::new(),
             token_set: HashSet::new(),
@@ -278,12 +276,16 @@ impl Store {
             );
         }
         for _ in 0..16 {
-            self.token_counter += 1;
-            let mut x = now_nanos() ^ self.token_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            let token = format!("{:016x}", x.wrapping_mul(0x2545_F491_4F6C_DD1D));
+            // T2: CSPRNG only. The previous xorshift over (time ^ counter) was
+            // predictable to anyone who could estimate the mint time, which
+            // would let an attacker forge OOB interactions.
+            let mut bytes = [0u8; 16];
+            getrandom::fill(&mut bytes)
+                .map_err(|err| anyhow::anyhow!("fill token entropy: {err}"))?;
+            let token = bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
             if self.token_set.insert(token.clone()) {
                 self.tokens.push_back(token.clone());
                 return Ok(token);

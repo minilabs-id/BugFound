@@ -376,6 +376,9 @@ impl LlmClient {
         let mut model = fallback_model.to_string();
         let mut parts: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut finished = false;
+        // T3: some providers omit [DONE] but always send a terminal
+        // finish_reason; either signal proves the stream completed.
+        let mut saw_terminal_reason = false;
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("chat stream read failed")?;
@@ -430,7 +433,15 @@ impl LlmClient {
                     }
                     let value: serde_json::Value = match serde_json::from_str(data) {
                         Ok(value) => value,
-                        Err(_) => continue,
+                        // T3: a corrupt frame after valid content likely dropped
+                        // a tool call — fail loudly instead of swallowing it.
+                        // Leading keep-alive noise before any content is tolerated.
+                        Err(err) => {
+                            if content.is_empty() && parts.is_empty() {
+                                continue;
+                            }
+                            return Err(err).context("invalid SSE frame in chat stream");
+                        }
                     };
                     // A streamed frame can terminate the completion early,
                     // exactly like a non-streamed `finish_reason`.
@@ -443,6 +454,9 @@ impl LlmClient {
                     {
                         if reason == "length" || reason == "content_filter" {
                             reject_truncated(reason)?;
+                        }
+                        if reason == "stop" || reason == "tool_calls" {
+                            saw_terminal_reason = true;
                         }
                     }
                     if let Some(u) = value.get("usage") {
@@ -528,6 +542,12 @@ impl LlmClient {
             if finished {
                 break;
             }
+        }
+
+        if !finished && !saw_terminal_reason {
+            // T3: clean EOF without [DONE] or a terminal finish_reason means
+            // the transport was cut — partial content must not look complete.
+            anyhow::bail!("chat stream ended without [DONE] or a terminal finish_reason");
         }
 
         let mut tool_calls = Vec::new();
@@ -665,8 +685,11 @@ impl Llm for LlmClient {
                 match res {
                     Ok(r) => {
                         if r.status().is_success() {
+                            // T4: bounded read even on success — a hostile or buggy
+                            // provider must not OOM the process with an endless body.
+                            let bytes = read_bounded_body(r, MAX_SSE_BUFFER).await;
                             let v: serde_json::Value =
-                                r.json().await.context("invalid chat json")?;
+                                serde_json::from_slice(&bytes).context("invalid chat json")?;
                             let usage = v.get("usage").map(|usage| TokenUsage {
                                 prompt_tokens: usage
                                     .get("prompt_tokens")
@@ -687,7 +710,9 @@ impl Llm for LlmClient {
                             .and_then(|v| v.to_str().ok())
                             .and_then(parse_retry_after)
                             .map(|d| d.min(Duration::from_secs(10)));
-                        let text = r.text().await.unwrap_or_default();
+                        // T4: error bodies are diagnostic only; cap them too.
+                        let bytes = read_bounded_body(r, 4096).await;
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
                         let kind = LlmErrorKind::from_status(status, &text);
                         if kind.retryable() {
                             if attempt == 2 {

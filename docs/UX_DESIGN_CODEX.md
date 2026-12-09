@@ -1,7 +1,7 @@
 # Desain UI/UX Kelas Codex — BugFound Console
 
-> Status: desain, belum diimplementasi. Baseline: HEAD `67982b0`,
-> frontend/src setelah konsolidasi UI (commit "consolidate duplicate surfaces").
+> Status: terimplementasi (Fase A–F selesai 2026-12-07). Baseline:
+> HEAD `a81960d`, frontend/src setelah konsolidasi UI + pass UX Codex.
 > Acuan kelas: OpenAI Codex (web/desktop agent console): satu fokus percakapan,
 > composer sebagai pusat kendali, status line yang hidup, artefak sebagai kartu,
 > keyboard-first, dan ketenangan visual (satu palet, tanpa dekorasi).
@@ -169,12 +169,12 @@ Dark: `--elev-1: 0 1px 2px rgb(0 0 0 / 0.4)`.
 
 | Fase | Isi | File baru/ubah | Berdiri sendiri? |
 | ---- | --- | -------------- | ---------------- |
-| A | StatusLine + fase + elapsed hidup + Esc | StatusLine.tsx, App.tsx, global.css | Ya (pakai event ada) |
-| B | ToolStep collapsible di Timeline | ToolStep.tsx, Timeline.tsx (+ backend event §4.1) | Ya setelah backend event |
-| C | Composer: mode chip + engagement chip + budget meter | Composer.tsx | Ya |
-| D | Command palette ⌘K + fokus/aria pass | CommandPalette.tsx, uiStore | Ya |
-| E | Findings rail: chip + filter + expand | Rail.tsx | Ya |
-| F | Empty state kartu aksi + motion pass + reduced-motion | Timeline.tsx, global.css | Ya |
+| A | StatusLine + fase + elapsed hidup + Esc | StatusLine.tsx, App.tsx, global.css | SELESAI (0f3df8d) |
+| B | ToolStep collapsible di Timeline | ToolStep.tsx, Timeline.tsx (+ backend event §4.1) | SELESAI (a81960d) |
+| C | Composer: mode chip + engagement chip + budget meter | Composer.tsx | SELESAI (0f3df8d) |
+| D | Command palette ⌘K + fokus/aria pass | CommandPalette.tsx, uiStore | SELESAI (a81960d) |
+| E | Findings rail: chip + filter + expand | Rail.tsx | SELESAI (a81960d) — filter + sortir; expand detail menunggu field deskripsi di FindingSummary |
+| F | Empty state kartu aksi + motion pass + reduced-motion | Timeline.tsx, global.css | SELESAI (0f3df8d) |
 
 Ukuran kasar: A ~1 sesi; B terbesar (backend event + komponen) ~1-2 sesi;
 C-F masing-masing <1 sesi. Total ~5-7 sesi kerja.

@@ -234,7 +234,9 @@ impl Default for LlmCfg {
 impl Default for AgentCfg {
     fn default() -> Self {
         Self {
-            mode: "full_auto".into(),
+            // Safe by default (T1): a fresh config asks before risky calls;
+            // full autonomy is an explicit operator opt-in, never the default.
+            mode: "ask".into(),
             // 0 = unset. Desktop defaults are deliberately unlimited: neither
             // turn steps nor tool/network calls are capped by configuration.
             max_steps: 0,
@@ -249,7 +251,8 @@ impl Default for AgentCfg {
             max_rounds: default_max_rounds(),
             llm_planning: false,
             resume_from_checkpoint: false,
-            auto_approve_all: true,
+            // Safe by default (T1): false here; operators opt in explicitly.
+            auto_approve_all: false,
             workspace: default_workspace(),
         }
     }
@@ -401,7 +404,10 @@ impl AppConfig {
         let mut merged = if path.exists() {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("read config {}", path.display()))?;
-            toml::from_str::<toml::Value>(&text).unwrap_or(ours.clone())
+            // S11: a corrupt existing file must fail loudly, never be silently
+            // replaced by defaults (that would drop unknown keys and settings).
+            toml::from_str::<toml::Value>(&text)
+                .with_context(|| format!("parse existing config {}", path.display()))?
         } else {
             toml::Value::Table(Default::default())
         };
@@ -409,7 +415,11 @@ impl AppConfig {
             merge_toml_tables(dst, src);
         }
         let text = toml::to_string_pretty(&merged).context("serialize config")?;
-        std::fs::write(path, text).with_context(|| format!("write config {}", path.display()))
+        // S11: write to a sibling temp file, then rename — a crash mid-write
+        // cannot truncate the only copy of the operator's config.
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).with_context(|| format!("write config {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("replace config {}", path.display()))
     }
 
     /// A non-zero `[policy]` budget wins over the legacy `[agent]` scalar.
@@ -616,7 +626,7 @@ mod tests {
     #[test]
     fn defaults_match_example_config() {
         let cfg = AppConfig::default();
-        assert_eq!(cfg.agent.mode, "full_auto");
+        assert_eq!(cfg.agent.mode, "ask");
         assert_eq!(cfg.agent.max_steps, 0);
         assert_eq!(cfg.effective_budgets().max_steps, usize::MAX);
         assert_eq!(cfg.llm.base_url, "https://api.openai.com");
@@ -626,7 +636,7 @@ mod tests {
         assert!(!cfg.network.allow_proxy);
         assert!(!cfg.network.allow_network_write);
         assert!(!cfg.network.allow_intrusive);
-        assert!(cfg.agent.auto_approve_all);
+        assert!(!cfg.agent.auto_approve_all);
         assert_eq!(cfg.agent.max_tool_calls, 0);
         assert_eq!(cfg.agent.max_network_calls, 0);
         assert_eq!(cfg.agent.requests_per_minute, 0);

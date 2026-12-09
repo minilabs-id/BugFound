@@ -19,9 +19,10 @@ cost_per_1k_output = 0.0
 # max_cost_usd = 5.0
 
 [agent]
-# Default: full autonomy. The model may call every registered tool without
-# per-tool approval. Scope/ROE remain enforced by the harness, not the prompt.
-mode = "full_auto"
+# Safe default: the agent pauses before risky tool calls. Scope/ROE remain
+# enforced by the harness, not the prompt. Choose "full_auto" only for
+# unattended runs inside an already-authorized scope.
+mode = "ask"
 # 0 = unlimited. Turn steps, tool calls and network calls are uncapped.
 max_steps = 0
 # Optional system prompt. The runtime already supplies a concise one.
@@ -37,8 +38,9 @@ max_estimated_tokens = 0
 # technique catalog. Config-only, off by default. Every proposal is still
 # filtered by the deterministic harness (catalog membership, scope, ROE, budget).
 llm_planning = false
-# Allow every registered tool without asking. This is the default.
-auto_approve_all = true
+# Approve every registered tool without asking. OFF by default (T1);
+# enable only for unattended runs inside an authorized scope.
+auto_approve_all = false
 
 # Policy: tool/target allow/deny lists and budget aliases.
 # Empty lists mean "no restriction"; a deny entry takes precedence over an allow entry.

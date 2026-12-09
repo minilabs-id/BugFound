@@ -1,7 +1,7 @@
 workspace = "."
 
 [agent]
-auto_approve_all = true
+auto_approve_all = false
 auto_approve_tools = []
 llm_planning = false
 max_estimated_tokens = 0
@@ -9,7 +9,7 @@ max_network_calls = 0
 max_rounds = 1
 max_steps = 0
 max_tool_calls = 0
-mode = "full_auto"
+mode = "ask"
 requests_per_minute = 0
 resume_from_checkpoint = false
 workspace = "."
@@ -26,11 +26,11 @@ chrome_mcp = "node eval/fixtures/chrome-mcp/chrome-mcp-wrapper.js {action} {url}
 playwright = "node eval/fixtures/browser/playwright-wrapper.js {action} {url} {selector}"
 
 [llm]
-api_key = "tip_NNVNCaoi8rpvAuz7"
-base_url = "https://ciprouter.com/v1"
+api_key = "env:OPENAI_API_KEY"
+base_url = "https://api.openai.com/v1"
 cost_per_1k_input = 0.0
 cost_per_1k_output = 0.0
-default_model = "deepseek-v4.1-flash-1017"
+default_model = ""
 fallback_models = []
 max_cost_usd = 0.0
 timeout_ms = 60000

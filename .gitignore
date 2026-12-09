@@ -21,3 +21,6 @@ node_modules/
 
 # CI/build log captures fetched locally for debugging.
 *.log
+
+# Local app config may hold credentials; never commit it (T1).
+crates/bugfound-app/bugfound.toml

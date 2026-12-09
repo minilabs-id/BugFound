@@ -1120,9 +1120,11 @@ impl Runner {
     /// Once a run has honored it, the coordinator ack keeps a later resume from
     /// immediately re-aborting; `resume` clears that ack.
     fn stop_requested(&self, session_id: &str) -> bool {
+        // T16: a store error must not read as “no stop requested” — treat it
+        // as requested so a transient failure cannot ignore an operator stop.
         self.store
             .has_session_flag(session_id, STOP_REQUESTED_FLAG)
-            .unwrap_or(false)
+            .unwrap_or(true)
             && !execution::ExecutionCoordinator::global().is_stop_acked(session_id)
     }
 
@@ -1545,7 +1547,9 @@ impl Runner {
         };
         match self.store.list_approved_targets(session_id) {
             Ok(approved) => !approved.is_empty() && !approved.iter().any(|item| item == target),
-            Err(_) => false,
+            // T16: unknown approved set => assume changed (fail closed into
+            // re-approval) rather than silently allowing the new target.
+            Err(_) => true,
         }
     }
 

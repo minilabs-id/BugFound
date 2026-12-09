@@ -852,8 +852,52 @@ fn scope_entry_matches(entry: &str, target: &str) -> bool {
 
 /// Normalize a URL path the same way the policy matcher does: lowercase,
 /// leading `/`, no query/fragment, resolved `.`/`..` and duplicate separators.
+/// T11: percent-encoded unreserved bytes (`%61` → `a`) are decoded so an
+/// encoded path cannot slip past a path-scoped rule; reserved escapes (`%2F`)
+/// stay intact and never become separators.
+/// T11 helper: decode `%XX` only when the byte is RFC 3986 *unreserved*
+/// (ALPHA / DIGIT / `-` / `.` / `_` / `~`). Reserved escapes such as `%2F`
+/// are preserved, so decoding can never invent a path separator or a dot
+/// segment the origin would not also see.
+fn decode_unreserved(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+        while i < bytes.len() {
+            let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
+                match (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    (Some(hi), Some(lo)) => Some(((hi << 4) | lo) as u8),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            match hex {
+                Some(byte) => {
+                    let ch = byte as char;
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | '~') {
+                        out.push(ch);
+                    } else {
+                        out.push_str(&input[i..i + 3]);
+                    }
+                    i += 3;
+                }
+                None => {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+        }
+    out
+}
+
 fn normalize_scope_path(path: &str) -> String {
     let path = path.split(['?', '#']).next().unwrap_or(path);
+    let decoded = decode_unreserved(path);
+    let path = decoded.as_str();
     let mut segments: Vec<&str> = Vec::new();
     for segment in path.split('/') {
         match segment {
@@ -1739,10 +1783,17 @@ impl Tool for HttpRequestTool {
             .and_then(|v| v.as_str())
             .unwrap_or("GET")
             .to_ascii_uppercase();
-        // B19: state-changing methods are denied by default. An explicit
+        let has_body = input
+            .get("body")
+            .and_then(|v| v.as_str())
+            .is_some_and(|body| !body.is_empty());
+        // B19/T10: state-changing methods are denied by default. An explicit
         // method policy or the operator's network-write opt-in is required;
         // without one a prompt-injected call cannot replay a PUT/DELETE/PATCH.
-        if matches!(method.as_str(), "PUT" | "DELETE" | "PATCH") {
+        // POST with a body is state-changing too; bodyless POST stays allowed.
+        if matches!(method.as_str(), "PUT" | "DELETE" | "PATCH")
+            || (method == "POST" && has_body)
+        {
             let explicitly_allowed = self
                 .options
                 .allowed_methods
@@ -1790,6 +1841,9 @@ impl Tool for HttpRequestTool {
             .min(100) as usize;
 
         let mut current = parsed.clone();
+        // T12: remember the first hop's host; sensitive headers/cookies must
+        // not be replayed when a redirect crosses to a different host.
+        let first_host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
         let mut current_method = method.clone();
         let mut current_body = input
             .get("body")
@@ -1900,6 +1954,17 @@ impl Tool for HttpRequestTool {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
+            // T12: on a cross-host hop, strip credentials from the replayed
+            // header set. Same-host hops keep working exactly as before.
+            let cross_host = !is_first && host.to_ascii_lowercase() != first_host;
+            if cross_host {
+                effective_headers.retain(|name, _| {
+                    !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "authorization" | "cookie" | "proxy-authorization" | "x-api-key"
+                    )
+                });
+            }
             let mut cookie_pairs: Vec<(String, String)> = Vec::new();
             if use_cookie_jar {
                 cookie_pairs.extend(cookies_for_url(
@@ -1908,9 +1973,13 @@ impl Tool for HttpRequestTool {
                     current.path(),
                 ));
             }
-            for (name, value) in &explicit_cookies {
-                cookie_pairs.retain(|(existing, _)| existing != name);
-                cookie_pairs.push((name.clone(), value.clone()));
+            // T12: model-supplied explicit cookies are scoped to the original
+            // host; the jar above is already host-matched per hop.
+            if !cross_host {
+                for (name, value) in &explicit_cookies {
+                    cookie_pairs.retain(|(existing, _)| existing != name);
+                    cookie_pairs.push((name.clone(), value.clone()));
+                }
             }
             if !cookie_pairs.is_empty() {
                 let header = cookie_pairs
@@ -2246,12 +2315,17 @@ impl Tool for ValidatePoCTool {
             .get("method")
             .and_then(|v| v.as_str())
             .unwrap_or("GET");
-        // Mirror the HTTP tool's B19 gate so an explicitly state-changing PoC
-        // cannot be replayed through this wrapper without an opt-in.
+        let has_body = input
+            .get("body")
+            .and_then(|v| v.as_str())
+            .is_some_and(|body| !body.is_empty());
+        // Mirror the HTTP tool's B19/T10 gate so an explicitly state-changing
+        // PoC cannot be replayed through this wrapper without an opt-in.
         if matches!(
             method.to_ascii_uppercase().as_str(),
             "PUT" | "DELETE" | "PATCH"
-        ) {
+        ) || (method.eq_ignore_ascii_case("POST") && has_body)
+        {
             let explicitly_allowed = self
                 .http
                 .options
@@ -8593,6 +8667,14 @@ mod tests {
         }
     }
 
+    /// T10: POST-with-body now needs the network-write opt-in like PUT/PATCH.
+    fn local_tool_options_with_network_write() -> ToolOptions {
+        ToolOptions {
+            allow_network_write: true,
+            ..local_tool_options()
+        }
+    }
+
     #[tokio::test]
     async fn http_body_is_capped_when_streamed() {
         let (url, server) = serve_once("x".repeat(64 * 1024)).await;
@@ -8832,7 +8914,7 @@ mod tests {
     #[tokio::test]
     async fn validate_poc_replay_is_advisory_and_includes_headers_body() {
         let (url, server) = serve_once("marker-here".to_string()).await;
-        let tool = ValidatePoCTool::with_options(local_tool_options());
+        let tool = ValidatePoCTool::with_options(local_tool_options_with_network_write());
         let result = tool
             .run(json!({
                 "finding_id": "f-1",
@@ -8952,7 +9034,7 @@ mod tests {
     #[tokio::test]
     async fn http_capture_records_request_response_and_canary() {
         let (url, server) = serve_once("body-marker".to_string()).await;
-        let tool = HttpRequestTool::with_options(local_tool_options());
+        let tool = HttpRequestTool::with_options(local_tool_options_with_network_write());
         let result = tool
             .run(json!({
                 "url": url,
@@ -9504,7 +9586,7 @@ mod tests {
             (200, vec![], "done".to_string()),
         ])
         .await;
-        let tool = HttpRequestTool::with_options(local_tool_options());
+        let tool = HttpRequestTool::with_options(local_tool_options_with_network_write());
         let result = tool
             .run(json!({
                 "url": url,

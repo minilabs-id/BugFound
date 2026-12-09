@@ -137,15 +137,56 @@ impl ScopeConfig {
         target_host == pattern
     }
 
+    /// T11 helper: decode `%XX` only for RFC 3986 unreserved bytes, so an
+    /// encoded path cannot dodge a path-scoped rule while `%2F` never
+    /// becomes a separator.
+    fn decode_unreserved(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
+                match (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    (Some(hi), Some(lo)) => Some(((hi << 4) | lo) as u8),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            match hex {
+                Some(byte) => {
+                    let ch = byte as char;
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | '~') {
+                        out.push(ch);
+                    } else {
+                        out.push_str(&input[i..i + 3]);
+                    }
+                    i += 3;
+                }
+                None => {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
     /// Normalize a path: lowercase, always leading `/`, strip query/fragment,
     /// drop `.` and duplicate separators, and resolve `..` segments. Applied to
     /// both the rule and the target so case or dot segments cannot change a
-    /// decision.
+    /// decision. T11: percent-encoded unreserved bytes (`%61` → `a`) are also
+    /// decoded, so an encoded path cannot slip past a path-scoped rule; reserved
+    /// escapes (`%2F`) are left intact and never become separators.
     fn norm_path(path: &str) -> String {
         let mut raw = path.trim().to_ascii_lowercase();
         if let Some(end) = raw.find(['?', '#']) {
             raw.truncate(end);
         }
+        raw = Self::decode_unreserved(&raw);
         let mut segments: Vec<&str> = Vec::new();
         for segment in raw.split('/') {
             match segment {

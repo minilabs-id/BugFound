@@ -1278,13 +1278,16 @@ textarea {
   padding: 6px var(--space-2);
   background: none;
   border: 0;
-  /* Height owned by CSS: one line by default, native auto-grow where
-     supported (`field-sizing`), JS only for explicit newlines. This kills
-     the tall-empty-hole failure mode entirely. */
-  height: 36px;
+  /* Height owned by CSS: one line by default, internal scroll beyond that.
+     The !important guards against any stale inline height the JS path may
+     have left behind (measured repeatedly in the webview). */
+  height: 36px !important;
   min-height: 36px;
   max-height: 200px;
-  field-sizing: content;
+  /* NOTE: `field-sizing: content` was tried and removed — in this WebView2
+     build it sizes the textarea to the wrapped placeholder, opening the
+     composer as a tall empty hole. Height stays CSS-fixed; the JS path
+     only raises it for explicit newlines. */
   line-height: 1.45;
   resize: none;
   overflow-y: auto;

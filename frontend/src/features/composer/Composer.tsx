@@ -25,8 +25,6 @@ interface Props {
   onStop: () => void;
 }
 
-const MAX_HEIGHT = 200;
-
 /**
  * One input, one action, and a footer that describes the next turn.
  * Enter sends (or steers a running turn), Escape stops, a bare target URL asks
@@ -52,20 +50,10 @@ export function Composer({
 }: Props) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
-  // The box height is owned by CSS (one-line 36px, `field-sizing: content`
-  // where supported). No JS measurement: scrollHeight in the webview proved
-  // to inflate the composer into a tall empty hole on load.
-  useEffect(() => {
-    const node = inputRef.current;
-    if (!node) return;
-    if (!input.includes("\n")) {
-      node.style.height = "";
-      return;
-    }
-    node.style.height = "auto";
-    node.style.height = `${Math.min(node.scrollHeight, MAX_HEIGHT)}px`;
-  }, [input]);
-
+  // Height is fully CSS-owned (see `.composer-input`): one line by default,
+  // internal scroll beyond that. No JS measurement — in this webview a
+  // scrollHeight-driven inline height repeatedly inflated the composer into
+  // a tall empty hole, and stale inline heights beat the stylesheet.
   useEffect(() => {
     if (connected) inputRef.current?.focus();
   }, [connected]);

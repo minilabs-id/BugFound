@@ -38,7 +38,7 @@ export type IconName =
 /** Semantic name → Bootstrap Icons class. Total: every name must map. */
 const BOOTSTRAP: Record<IconName, string> = {
   plus: "bi-plus-lg",
-  send: "bi-send",
+  send: "bi-send-fill",
   target: "bi-crosshair",
   stop: "bi-square-fill",
   settings: "bi-gear",

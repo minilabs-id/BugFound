@@ -1308,7 +1308,8 @@ textarea {
   max-width: 220px;
   padding: 3px var(--space-2);
   border-radius: var(--radius-sm);
-  background: transparent;
+  background: var(--surface-2);
+  color: var(--muted);
   color: var(--muted);
   font-size: var(--text-12);
   white-space: nowrap;
@@ -1318,7 +1319,7 @@ textarea {
 }
 
 .footer-pill:hover:not(:disabled) {
-  background: var(--surface-2);
+  background: var(--surface-3);
   color: var(--text);
 }
 

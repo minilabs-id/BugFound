@@ -228,8 +228,11 @@ pub fn classify_line(line: &str) -> ClassifiedLine<'_> {
     // S7: a short line is Noise only when it carries no prohibition. Short
     // imperatives ("Never scan prod", "No fuzzing") used to slip past as
     // Noise/<3 tokens and never aborted; they are operational restrictions.
+    // Both signals are required (as in the C8 branch below) so that a bare
+    // host pattern like "*.acme.test" — whose label merely contains a
+    // technical substring — stays Noise and is handled as scope instead.
     if tokens.len() < 3 {
-        if has_prohibition_marker(&tokens) || has_technical_action(trimmed) {
+        if has_prohibition_marker(&tokens) && has_technical_action(trimmed) {
             return ClassifiedLine {
                 line,
                 class: BriefLineClass::ActionableTechnical,

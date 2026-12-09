@@ -200,7 +200,7 @@ mod tests {
                     round: 1,
                     max_steps: 3,
                     allow_state_change: false,
-                    scope_in: vec!["127.0.0.1".to_string()],
+                    scope_in: vec!["example.test".to_string()],
                 },
             )
             .await;
@@ -261,7 +261,7 @@ mod tests {
                     round: 1,
                     max_steps: 3,
                     allow_state_change: false,
-                    scope_in: vec!["127.0.0.1".to_string()],
+                    scope_in: vec!["example.test".to_string()],
                 },
             )
             .await;

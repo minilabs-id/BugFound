@@ -896,6 +896,14 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    // R4: scope matching the state_with_tasks fixture hosts (host-<playbook_id>).
+    fn fixture_scope() -> Vec<String> {
+        ["wstg-info", "wstg-authz", "wstg-injection"]
+            .iter()
+            .map(|id| format!("host-{id}"))
+            .collect()
+    }
+
     fn state_with_tasks() -> InvestigationState {
         let task = |id: &str| {
             serde_json::json!({
@@ -931,7 +939,7 @@ mod tests {
                 round: 2,
                 max_steps: 10,
                 allow_state_change: true,
-                scope_in: vec!["127.0.0.1".to_string()],
+                scope_in: fixture_scope(),
             },
         );
         assert!(
@@ -956,7 +964,11 @@ mod tests {
                 round: 1,
                 max_steps: 10,
                 allow_state_change: true,
-                scope_in: vec!["127.0.0.1".to_string()],
+                scope_in: vec![
+                    "host-wstg-info".to_string(),
+                    "host-wstg-authz".to_string(),
+                    "host-wstg-injection".to_string(),
+                ],
             },
         );
         let first_before = before.first().expect("step").playbook_id.clone();
@@ -972,7 +984,11 @@ mod tests {
                 round: 2,
                 max_steps: 10,
                 allow_state_change: true,
-                scope_in: vec!["127.0.0.1".to_string()],
+                scope_in: vec![
+                    "host-wstg-info".to_string(),
+                    "host-wstg-authz".to_string(),
+                    "host-wstg-injection".to_string(),
+                ],
             },
         );
         let score = |steps: &[NextStep], id: &str| -> f64 {
@@ -997,7 +1013,7 @@ mod tests {
                 round: 1,
                 max_steps: 10,
                 allow_state_change: true,
-                scope_in: vec!["127.0.0.1".to_string()],
+                scope_in: fixture_scope(),
             },
         );
         let repeated_id = initial.first().expect("step").playbook_id.clone();
@@ -1014,7 +1030,7 @@ mod tests {
                 round: 3,
                 max_steps: 10,
                 allow_state_change: true,
-                scope_in: vec!["127.0.0.1".to_string()],
+                scope_in: fixture_scope(),
             },
         );
         let repeated = steps
@@ -1054,7 +1070,7 @@ mod tests {
                 round: 1,
                 max_steps: 3,
                 allow_state_change: true,
-                scope_in: vec!["127.0.0.1".to_string()],
+                scope_in: fixture_scope(),
             },
         );
         assert_eq!(steps.len(), 3, "capability comes from the catalog");

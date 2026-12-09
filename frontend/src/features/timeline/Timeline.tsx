@@ -6,6 +6,7 @@ import type { ApprovalSummary, TimelineItem } from "../../lib/types";
 import type { ViewMode } from "../../state/uiStore";
 import { ApprovalCard } from "../approvals/ApprovalCard";
 import { MessageText } from "./MessageText";
+import { ToolStep } from "./ToolStep";
 
 interface Props {
   messages: TimelineItem[];
@@ -187,6 +188,7 @@ export function Timeline({
 
         <div className="message-list">
           {visible.map((item) => {
+            if (item.kind === "tool") return <ToolStep item={item} key={item.id} />;
             if (item.kind === "activity") return <ActivityRow item={item} key={item.id} />;
             if (item.kind === "steer") {
               return (

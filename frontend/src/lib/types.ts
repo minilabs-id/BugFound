@@ -116,7 +116,9 @@ export type RuntimeEvent =
   | { kind: "finished"; sessionId: string; text: string }
   /** `sessionId` is optional because backend errors are not always scoped. */
   | { kind: "error"; text: string; sessionId?: string }
-  | { kind: "status"; state: string };
+  | { kind: "status"; state: string }
+  /** One supervised tool call in an engagement (detail already redacted). */
+  | { kind: "toolAction"; tool: string; target: string | null; ok: boolean; detail: string };
 
 export interface RuntimeStatus {
   activeSession: string | null;

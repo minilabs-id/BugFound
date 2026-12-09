@@ -31,6 +31,14 @@ pub enum RuntimeEvent {
     Finished { session_id: String, text: String },
     Error { text: String },
     Status { state: String },
+    /// One supervised tool call in an engagement, for the timeline step rows.
+    /// `detail` is already redacted by the caller.
+    ToolAction {
+        tool: String,
+        target: Option<String>,
+        ok: bool,
+        detail: String,
+    },
 }
 
 enum RuntimeCommand {
@@ -238,6 +246,19 @@ impl RuntimeHandle {
                                             "finding [{severity}] {}",
                                             bugfound_store::redact(&title)
                                         ),
+                                    }),
+                                    bugfound_engagement::EngagementEvent::Action {
+                                        tool,
+                                        target,
+                                        ok,
+                                        detail,
+                                    } => Some(RuntimeEvent::ToolAction {
+                                        tool: bugfound_store::redact(&tool),
+                                        target: target
+                                            .as_deref()
+                                            .map(bugfound_store::redact),
+                                        ok,
+                                        detail: bugfound_store::redact(&detail),
                                     }),
                                     _ => None,
                                 };

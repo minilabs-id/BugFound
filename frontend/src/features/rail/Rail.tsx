@@ -13,6 +13,33 @@ interface Props {
 
 type Tab = "findings" | "report" | "trace";
 
+const SEVERITY_RANK: Record<string, number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+};
+
+function isVerified(finding: FindingSummary): boolean {
+  return /proven|confirmed/i.test(finding.verdict) || finding.status === "validated";
+}
+
+/** Proven findings first, then by severity — the report's reading order. */
+function sortedFindings(
+  findings: FindingSummary[],
+  verified: (finding: FindingSummary) => boolean,
+): FindingSummary[] {
+  return [...findings].sort((a, b) => {
+    const av = verified(a) ? 0 : 1;
+    const bv = verified(b) ? 0 : 1;
+    if (av !== bv) return av - bv;
+    return (
+      (SEVERITY_RANK[a.severity.toLowerCase()] ?? 99) -
+      (SEVERITY_RANK[b.severity.toLowerCase()] ?? 99)
+    );
+  });
+}
+
 /** One line, capped, for inline error text in a narrow panel. */
 function summaryLine(text: string, limit = 90): string {
   const first = (text ?? "").split("\n")[0].trim();
@@ -29,6 +56,7 @@ function summaryLine(text: string, limit = 90): string {
  */
 export function Rail({ sessionId, findings, epoch, onClose }: Props) {
   const [tab, setTab] = useState<Tab>("findings");
+  const [severityFilter, setSeverityFilter] = useState<string>("all");
   const [investigation, setInvestigation] = useState<InvestigationView | null>(null);
   const [report, setReport] = useState<ReportView | null>(null);
   const [trace, setTrace] = useState<AuditEventView[] | null>(null);
@@ -115,8 +143,38 @@ export function Rail({ sessionId, findings, epoch, onClose }: Props) {
             <Icon name="finding" size={13} /> Findings
             {findings.length > 0 && <span className="rail-count">{findings.length}</span>}
           </h2>
+          {findings.length > 0 && (
+            <div className="severity-filter" role="group" aria-label="Filter by severity">
+              {["all", "critical", "high", "medium", "low"].map((severity) => {
+                const count =
+                  severity === "all"
+                    ? findings.length
+                    : findings.filter(
+                        (finding) => finding.severity.toLowerCase() === severity,
+                      ).length;
+                if (severity !== "all" && count === 0) return null;
+                return (
+                  <button
+                    key={severity}
+                    type="button"
+                    className={`severity-chip${severityFilter === severity ? " is-active" : ""}`}
+                    aria-pressed={severityFilter === severity}
+                    onClick={() => setSeverityFilter(severity)}
+                  >
+                    {severity === "all" ? "All" : severity} {count}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {findings.length ? (
-            findings.map((finding) => (
+            sortedFindings(findings, isVerified)
+              .filter(
+                (finding) =>
+                  severityFilter === "all" ||
+                  finding.severity.toLowerCase() === severityFilter,
+              )
+              .map((finding) => (
               <div className="finding-row" key={finding.id}>
                 <span className="finding-title">{finding.title}</span>
                 <span className="finding-verdict">

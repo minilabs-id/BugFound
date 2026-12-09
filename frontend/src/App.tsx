@@ -36,6 +36,7 @@ import { Sidebar } from "./features/sidebar/Sidebar";
 import { Timeline } from "./features/timeline/Timeline";
 import { Composer } from "./features/composer/Composer";
 import { StatusLine } from "./features/status/StatusLine";
+import { CommandPalette, type PaletteCommand } from "./features/palette/CommandPalette";
 import { Rail } from "./features/rail/Rail";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { ShortcutsOverlay } from "./features/shortcuts/ShortcutsOverlay";
@@ -53,11 +54,13 @@ export default function App() {
   const railOpen = useUiStore((s) => s.railOpen);
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
   const shortcutsOpen = useUiStore((s) => s.shortcutsOpen);
+  const paletteOpen = useUiStore((s) => s.paletteOpen);
   const viewMode = useUiStore((s) => s.viewMode);
   const toggleRail = useUiStore((s) => s.toggleRail);
   const setRailOpen = useUiStore((s) => s.setRailOpen);
   const toggleSidebar = useUiStore((s) => s.toggleSidebar);
   const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen);
+  const setPaletteOpen = useUiStore((s) => s.setPaletteOpen);
   const toggleViewMode = useUiStore((s) => s.toggleViewMode);
 
   useEffect(() => {
@@ -155,6 +158,28 @@ export default function App() {
             : { sessionId: event.sessionId, text: event.text },
         );
       }
+      setRuntime((current) => applyRuntimeEvent(current, event));
+      return;
+    }
+    if (event.kind === "toolAction") {
+      // Engagement tool calls arrive outside the chat delta stream. They are
+      // appended as collapsible step rows on the visible conversation.
+      setMessages((current) => [
+        ...current,
+        {
+          id: `tool-${Date.now()}-${current.length}`,
+          kind: "tool",
+          role: "tool",
+          text: event.tool,
+          ts: new Date().toISOString(),
+          meta: JSON.stringify({
+            tool: event.tool,
+            target: event.target,
+            ok: event.ok,
+            detail: event.detail,
+          }),
+        },
+      ]);
       setRuntime((current) => applyRuntimeEvent(current, event));
       return;
     }
@@ -526,10 +551,80 @@ export default function App() {
 
   actionsRef.current = { newSession: requestNewSession, stopTurn };
 
+  const paletteCommands: PaletteCommand[] = [
+    {
+      id: "new-session",
+      label: "New session",
+      hint: "Ctrl+N",
+      icon: "plus",
+      run: () => void requestNewSession(),
+    },
+    {
+      id: "toggle-sidebar",
+      label: "Toggle sidebar",
+      hint: "Ctrl+B",
+      icon: "sessions",
+      run: toggleSidebar,
+    },
+    {
+      id: "toggle-rail",
+      label: "Toggle session rail (findings & report)",
+      hint: "Ctrl+J",
+      icon: "finding",
+      run: toggleRail,
+    },
+    {
+      id: "toggle-view",
+      label: viewMode === "verbose" ? "Hide activity detail" : "Show activity detail",
+      icon: "eye",
+      run: toggleViewMode,
+    },
+    {
+      id: "open-settings",
+      label: "Open settings",
+      icon: "settings",
+      run: () => setSettingsOpen(true),
+    },
+    {
+      id: "open-shortcuts",
+      label: "Keyboard shortcuts",
+      hint: "Ctrl+/",
+      icon: "core",
+      run: () => setShortcutsOpen(true),
+    },
+    ...(runStatus.busy
+      ? [
+          {
+            id: "stop-turn",
+            label: "Stop the running turn",
+            hint: "Esc",
+            icon: "stop" as const,
+            run: stopTurn,
+          },
+        ]
+      : []),
+    ...(snapshot?.sessions.map((session) => ({
+      id: `session-${session.id}`,
+      label: `Open session: ${session.title}`,
+      hint: session.id.slice(0, 8),
+      icon: "sessions" as const,
+      run: () => {
+        setSelectedSession(session.id);
+        setPendingNew(false);
+        if (session.id !== activeSession) setEchoes([]);
+        setNotice(null);
+      },
+    })) ?? []),
+  ];
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const mod = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
+      if (mod && key === "k") {
+        event.preventDefault();
+        setPaletteOpen(true);
+      }
       if (mod && key === "n") {
         event.preventDefault();
         void actionsRef.current.newSession();
@@ -760,6 +855,9 @@ export default function App() {
         />
       )}
       {shortcutsOpen && <ShortcutsOverlay onClose={() => setShortcutsOpen(false)} />}
+      {paletteOpen && (
+        <CommandPalette commands={paletteCommands} onClose={() => setPaletteOpen(false)} />
+      )}
 
       {pendingEngagement && (
         <ConfirmDialog

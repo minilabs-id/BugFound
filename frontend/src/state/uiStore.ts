@@ -7,11 +7,13 @@ interface UiStore {
   railOpen: boolean;
   sidebarOpen: boolean;
   shortcutsOpen: boolean;
+  paletteOpen: boolean;
   viewMode: ViewMode;
   toggleRail: () => void;
   setRailOpen: (open: boolean) => void;
   toggleSidebar: () => void;
   setShortcutsOpen: (open: boolean) => void;
+  setPaletteOpen: (open: boolean) => void;
   toggleViewMode: () => void;
 }
 
@@ -28,6 +30,7 @@ export const useUiStore = create<UiStore>((set) => ({
   railOpen: storedFlag("bugfound.railOpen", true),
   sidebarOpen: storedFlag("bugfound.sidebarOpen", true),
   shortcutsOpen: false,
+  paletteOpen: false,
   viewMode: localStorage.getItem("bugfound.viewMode") === "verbose" ? "verbose" : "normal",
   toggleRail: () =>
     set((state) => {
@@ -47,6 +50,7 @@ export const useUiStore = create<UiStore>((set) => ({
       return { sidebarOpen };
     }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
+  setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
   toggleViewMode: () =>
     set((state) => {
       const viewMode: ViewMode = state.viewMode === "normal" ? "verbose" : "normal";

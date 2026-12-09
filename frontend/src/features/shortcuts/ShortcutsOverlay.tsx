@@ -2,6 +2,7 @@ import { Dialog } from "../../components/Dialog";
 import { Icon } from "../../components/Icon";
 
 const SHORTCUTS: [string, string][] = [
+  ["Ctrl + K", "Command palette"],
   ["Ctrl + N", "New session"],
   ["Ctrl + B", "Toggle sidebar"],
   ["Ctrl + J", "Toggle session rail"],

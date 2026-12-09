@@ -492,6 +492,98 @@ textarea {
   color: var(--danger);
 }
 
+/* Command palette ---------------------------------------------------------- */
+.palette-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--overlay, rgb(0 0 0 / 0.32));
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 12vh;
+  z-index: 60;
+}
+
+.palette {
+  width: min(560px, 92vw);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.palette-input-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  color: var(--muted);
+}
+
+.palette-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  outline: none;
+  color: var(--text);
+  font-size: var(--text-14);
+}
+
+.palette-input-row kbd {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  color: var(--muted);
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+  padding: 2px 6px;
+}
+
+.palette-list {
+  max-height: 320px;
+  overflow-y: auto;
+  padding: var(--space-1);
+}
+
+.palette-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-13);
+  text-align: left;
+  cursor: pointer;
+}
+
+.palette-item.is-highlighted {
+  background: var(--surface-2);
+}
+
+.palette-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette-hint {
+  color: var(--muted);
+  font-size: var(--text-11);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.palette-empty {
+  padding: var(--space-4);
+  text-align: center;
+  color: var(--muted);
+  font-size: var(--text-12);
+}
+
 /* Starter cards in the empty state ----------------------------------------- */
 .starter-cards {
   display: flex;
@@ -883,6 +975,75 @@ textarea {
   color: #fff;
   font-size: var(--text-11);
   text-align: center;
+}
+
+/* Tool step rows: one supervised tool call per row ------------------------ */
+.tool-step {
+  margin: 2px 0;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.tool-step summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px var(--space-3);
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--text-12);
+}
+
+.tool-step summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-step .bi-check-lg {
+  color: var(--success);
+}
+
+.tool-step.is-failed .bi-x-lg {
+  color: var(--danger);
+}
+
+.tool-step-name {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.tool-step-target {
+  font-family: var(--font-mono);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-step-state {
+  margin-left: auto;
+  font-size: var(--text-11);
+  font-weight: 600;
+  color: var(--success);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.tool-step.is-failed .tool-step-state {
+  color: var(--danger);
+}
+
+.tool-step-detail {
+  padding: 0 var(--space-3) var(--space-2);
+}
+
+.tool-step-detail pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  color: var(--muted);
 }
 
 /* Activity rows ----------------------------------------------------------- */
@@ -1329,6 +1490,34 @@ textarea {
 .rail-count {
   margin-left: auto;
   color: var(--text);
+}
+
+/* Severity filter chips: flat tints, no outline --------------------------- */
+.severity-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: var(--space-2) 0;
+}
+
+.severity-chip {
+  padding: 3px var(--space-2);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: var(--text-11);
+  font-weight: 600;
+  text-transform: capitalize;
+  cursor: pointer;
+}
+
+.severity-chip:hover {
+  color: var(--text);
+}
+
+.severity-chip.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .rail-path {

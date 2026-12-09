@@ -32,6 +32,7 @@ export function applyRuntimeEvent(state: RuntimeUiState, event: RuntimeEvent): R
       }
       break;
     case "status":
+    case "toolAction":
     default:
       break;
   }
@@ -77,6 +78,8 @@ export function describeEvent(event: RuntimeEvent): string {
       return `error · ${event.text}`;
     case "status":
       return `status · ${event.state}`;
+    case "toolAction":
+      return `tool · ${event.tool} · ${event.ok ? "ok" : "failed"}`;
     default:
       return `event · ${String((event as { kind?: string }).kind ?? "unknown")}`;
   }

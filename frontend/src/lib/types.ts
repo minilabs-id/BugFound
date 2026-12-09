@@ -118,7 +118,9 @@ export type RuntimeEvent =
   | { kind: "error"; text: string; sessionId?: string }
   | { kind: "status"; state: string }
   /** One supervised tool call in an engagement (detail already redacted). */
-  | { kind: "toolAction"; tool: string; target: string | null; ok: boolean; detail: string };
+  | { kind: "toolAction"; tool: string; target: string | null; ok: boolean; detail: string }
+  /** A tool call is parked waiting for an operator decision. */
+  | { kind: "approvalRequired"; sessionId: string; approvalId: string };
 
 export interface RuntimeStatus {
   activeSession: string | null;

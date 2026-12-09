@@ -16,9 +16,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
-// E4: the dead `ApprovalRequired` variant is deliberately removed. Approvals
-// are still surfaced through `pending_approvals` polling and `Status` events;
-// the frontend must drop its matching `types.ts` case in a separate change.
+// E4 note (revisited): approvals are pushed as `ApprovalRequired` events by
+// a watcher thread in the worker (see `spawn_approval_watcher`) so the UI
+// reacts immediately instead of waiting for its 1.5s poll; the poll remains
+// as a fallback/refresh path.
 #[derive(Debug, Clone, Serialize)]
 #[serde(
     tag = "kind",
@@ -50,6 +51,12 @@ pub enum RuntimeEvent {
         target: Option<String>,
         ok: bool,
         detail: String,
+    },
+    /// A tool call was parked waiting for an operator decision (pushed by the
+    /// approval watcher; the UI poll remains as fallback).
+    ApprovalRequired {
+        session_id: String,
+        approval_id: String,
     },
 }
 
@@ -154,11 +161,19 @@ impl RuntimeHandle {
                         // T6: forward the prepared session id as Started before
                         // any delta, so the UI binds the stream correctly.
                         let started_events = events.clone();
+                        let watcher_active = worker_active.clone();
                         let started_forwarder = std::thread::spawn(move || {
                             if let Some(session_id) = session_rx.blocking_recv() {
+                                set_active(&watcher_active, Some(session_id.clone()));
                                 let _ = started_events.send(RuntimeEvent::Started { session_id });
                             }
                         });
+                        let approval_watcher = spawn_approval_watcher(
+                            store.clone(),
+                            events.clone(),
+                            worker_active.clone(),
+                            worker_busy.clone(),
+                        );
                         let forwarder = forward_deltas(delta_rx, &events, String::new());
                         let outcome = runtime.block_on(async {
                             let runner = build_runner(&store, &config)?;
@@ -172,6 +187,7 @@ impl RuntimeHandle {
                         emit_terminal(forwarder, &events, outcome);
                         let _ = started_forwarder.join();
                         set_busy(&worker_busy, false);
+                        let _ = approval_watcher.join();
                     }
                     RuntimeCommand::ChatSend {
                         config,
@@ -184,6 +200,12 @@ impl RuntimeHandle {
                         let _ = events.send(RuntimeEvent::Started {
                             session_id: session.clone(),
                         });
+                        let approval_watcher = spawn_approval_watcher(
+                            store.clone(),
+                            events.clone(),
+                            worker_active.clone(),
+                            worker_busy.clone(),
+                        );
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
                         let forwarder = forward_deltas(delta_rx, &events, session.clone());
                         let outcome = runtime.block_on(async {
@@ -193,6 +215,7 @@ impl RuntimeHandle {
                         });
                         emit_terminal(forwarder, &events, outcome);
                         set_busy(&worker_busy, false);
+                        let _ = approval_watcher.join();
                     }
                     RuntimeCommand::Approval {
                         config,
@@ -206,6 +229,12 @@ impl RuntimeHandle {
                         let _ = events.send(RuntimeEvent::Started {
                             session_id: session.clone(),
                         });
+                        let approval_watcher = spawn_approval_watcher(
+                            store.clone(),
+                            events.clone(),
+                            worker_active.clone(),
+                            worker_busy.clone(),
+                        );
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
                         let forwarder = forward_deltas(delta_rx, &events, session.clone());
                         let outcome = runtime.block_on(async {
@@ -218,6 +247,7 @@ impl RuntimeHandle {
                         drop(delta_tx);
                         emit_terminal(forwarder, &events, outcome);
                         set_busy(&worker_busy, false);
+                        let _ = approval_watcher.join();
                     }
                     RuntimeCommand::EngagementStart {
                         config,
@@ -616,6 +646,44 @@ fn split_tail(text: &str, keep: usize) -> (&str, &str) {
         .map(|(index, _)| index)
         .unwrap_or(text.len());
     text.split_at(byte)
+}
+
+/// Push `ApprovalRequired` as soon as a pending approval appears for the
+/// active session, instead of leaving the UI to discover it on its 1.5s poll.
+/// Runs while the worker is busy; exits when busy clears (command end) or the
+/// event sink closes. Each approval id is emitted once per command.
+fn spawn_approval_watcher(
+    store: Store,
+    events: mpsc::Sender<RuntimeEvent>,
+    active: Arc<Mutex<Option<String>>>,
+    busy: Arc<Mutex<bool>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        loop {
+            let is_busy = busy.lock().map(|guard| *guard).unwrap_or(false);
+            if !is_busy {
+                return;
+            }
+            let session_id = active.lock().ok().and_then(|guard| guard.clone());
+            if let Some(session_id) = session_id {
+                if let Ok(pending) = store.list_pending_approvals(&session_id) {
+                    for approval in pending {
+                        if seen.insert(approval.id.clone()) {
+                            let sent = events.send(RuntimeEvent::ApprovalRequired {
+                                session_id: session_id.clone(),
+                                approval_id: approval.id.clone(),
+                            });
+                            if sent.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    })
 }
 
 /// Stream redacted deltas with a carry window. A secret split across two SSE

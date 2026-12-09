@@ -286,7 +286,9 @@ textarea {
 .session-delete {
   width: 24px;
   height: 24px;
-  opacity: 0;
+  /* Visible-but-quiet by default: hover-only destructive actions are
+     undiscoverable on touch and easy to misclick. */
+  opacity: 0.55;
 }
 
 .session-row:hover .session-delete,
@@ -395,10 +397,23 @@ textarea {
   font-weight: 600;
 }
 
-.header-status {
+/* Header presence dot: the single status source is the StatusLine above
+   the composer; the header only carries this dot. */
+.header-dot {
   flex: 0 0 auto;
-  color: var(--muted);
-  font-size: var(--text-11);
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--surface-3);
+}
+
+.header-dot.is-busy {
+  background: var(--accent);
+  animation: status-pulse 1.6s ease-in-out infinite;
+}
+
+.header-dot.is-elsewhere {
+  background: var(--warning);
 }
 
 .notice {
@@ -809,16 +824,18 @@ textarea {
 
 .msg-quote {
   margin: 0;
-  padding-left: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
   color: var(--muted);
-  border-left: 2px solid var(--surface-3);
+  background: var(--surface-2);
 }
 
 .msg-rule {
   width: 100%;
+  height: var(--space-2);
   margin: 0;
   border: 0;
-  border-top: 1px solid var(--surface-3);
+  background: transparent;
 }
 
 .msg-body code {
@@ -1020,6 +1037,16 @@ textarea {
   white-space: nowrap;
 }
 
+.tool-step-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: var(--text-11);
+}
+
 .tool-step-state {
   margin-left: auto;
   font-size: var(--text-11);
@@ -1187,25 +1214,11 @@ textarea {
   background: var(--danger-soft);
 }
 
-/* Header presence dot next to "Running" ----------------------------------- */
-.header-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.header-status.is-busy::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-  animation: status-pulse 1.6s ease-in-out infinite;
-}
+/* Header presence dot (superseded by .header-dot above) ------------------ */
 
 @media (prefers-reduced-motion: reduce) {
   .status-line .status-dot,
-  .header-status.is-busy::before {
+  .header-dot.is-busy {
     animation: none;
   }
 }
@@ -1243,6 +1256,15 @@ textarea {
   border-radius: var(--radius);
   background: var(--surface);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  transition: box-shadow var(--duration) ease;
+}
+
+/* UX fix: the composer must visibly take focus — a soft accent ring on the
+   whole box, matching the global focus language. */
+.composer-box:focus-within {
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.08),
+    0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .composer-box.is-disabled {
@@ -1559,11 +1581,28 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: var(--space-2) 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.finding-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-1) 0 var(--space-1) var(--space-3);
+  font-size: var(--text-11);
+  color: var(--muted);
+  font-family: var(--font-mono);
+}
+
+.finding-detail[hidden] {
+  display: none;
 }
 
 .finding-row + .finding-row {
-  border-top: 1px solid var(--surface-2);
+  background: color-mix(in srgb, var(--surface-2) 55%, transparent);
+  border-radius: var(--radius-sm);
 }
 
 .finding-title {

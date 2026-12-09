@@ -115,6 +115,12 @@ export default function App() {
   // backend acknowledges, and re-inserting a card the operator already answered
   // is the bug this set prevents.
   const decidedRef = useRef<Set<string>>(new Set());
+  // Latest approvals/decide for the mount-once keyboard handler.
+  const approvalsRef = useRef<ApprovalSummary[]>([]);
+  const decidingRef = useRef<string | null>(null);
+  const decideRef = useRef<
+    (approval: ApprovalSummary, decision: "approve" | "deny") => void
+  >(() => {});
   // The visible session, readable from event callbacks created once at mount.
   const activeSessionRef = useRef<string | null>(null);
 
@@ -129,6 +135,8 @@ export default function App() {
   activeSessionRef.current = activeSession;
   const visibleMessages = useMemo(() => mergeEchoes(messages, echoes), [messages, echoes]);
   const sessionApprovals = approvals.filter((approval) => approval.sessionId === activeSession);
+  approvalsRef.current = approvals;
+  decidingRef.current = deciding;
   // The runtime runs one turn at a time; when it belongs to another session the
   // composer must not pretend Enter steers or stops what the operator sees.
   const busyElsewhere = turnIsElsewhere(runStatus, activeSession);
@@ -184,6 +192,22 @@ export default function App() {
           }),
         },
       ]);
+      setRuntime((current) => applyRuntimeEvent(current, event));
+      return;
+    }
+    if (event.kind === "approvalRequired") {
+      // UX criticism fix: approvals arrive as events now, not only via the
+      // 1.5s poll. Refresh immediately and move focus to the decision.
+      pendingApprovals()
+        .then((items) => {
+          setApprovals(items.filter((item) => !decidedRef.current.has(item.id)));
+          requestAnimationFrame(() => {
+            document
+              .querySelector<HTMLButtonElement>(".approval-inline .button.primary, .approval-inline .button.danger")
+              ?.focus();
+          });
+        })
+        .catch(() => undefined);
       setRuntime((current) => applyRuntimeEvent(current, event));
       return;
     }
@@ -576,6 +600,7 @@ export default function App() {
   };
 
   actionsRef.current = { newSession: requestNewSession, stopTurn };
+  decideRef.current = decide;
 
   const paletteCommands: PaletteCommand[] = [
     {
@@ -647,6 +672,27 @@ export default function App() {
     const onKey = (event: KeyboardEvent) => {
       const mod = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
+      // UX fix: decide the visible session's pending approval from the
+      // keyboard — `a` approve, `d` deny — but never while typing or while
+      // a dialog owns the keyboard.
+      if (!mod && (key === "a" || key === "d")) {
+        const target = event.target as HTMLElement | null;
+        const typing =
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target?.isContentEditable;
+        if (!typing && !document.querySelector('[role="dialog"]')) {
+          const pending = approvalsRef.current.find(
+            (approval) => approval.sessionId === activeSessionRef.current,
+          );
+          if (pending && !decidingRef.current) {
+            event.preventDefault();
+            decideRef.current(pending, key === "a" ? "approve" : "deny");
+            return;
+          }
+        }
+      }
       if (mod && key === "k") {
         event.preventDefault();
         setPaletteOpen(true);
@@ -723,24 +769,34 @@ export default function App() {
           <span className="session-header-title" title={activeTitle}>
             {activeTitle}
           </span>
+          {/* UX fix: a single status source. The header shows only a
+              presence dot; the phase/elapsed/spend detail lives in the
+              StatusLine above the composer. */}
           <span
-            className={`header-status${runStatus.busy ? " is-busy" : ""}`}
+            className={`header-dot${runStatus.busy ? " is-busy" : ""}${runStatus.busy && runStatus.activeSession && runStatus.activeSession !== activeSession ? " is-elsewhere" : ""}`}
             title={
-              runStatus.busy && runStatus.activeSession && runStatus.activeSession !== activeSession
-                ? `Running in ${sessionLabel(runStatus.activeSession)}`
-                : undefined
+              runStatus.busy
+                ? stopping
+                  ? "Stopping…"
+                  : runStatus.activeSession && runStatus.activeSession !== activeSession
+                    ? `Running in ${sessionLabel(runStatus.activeSession)}`
+                    : "Running"
+                : connected
+                  ? "Ready"
+                  : "Connecting…"
             }
-          >
-            {runStatus.busy
-              ? stopping
-                ? "Stopping…"
-                : runStatus.activeSession && runStatus.activeSession !== activeSession
-                  ? `Running in ${sessionLabel(runStatus.activeSession)}`
-                  : "Running"
-              : connected
-                ? "Ready"
-                : "Connecting…"}
-          </span>
+            aria-label={
+              runStatus.busy
+                ? stopping
+                  ? "Stopping"
+                  : runStatus.activeSession && runStatus.activeSession !== activeSession
+                    ? `Running in another session`
+                    : "Running"
+                : connected
+                  ? "Ready"
+                  : "Connecting"
+            }
+          />
           {!railOpen && (
             <button
               type="button"

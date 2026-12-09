@@ -35,6 +35,9 @@ export function ToolStep({ item }: { item: TimelineItem }) {
   const tool = meta?.tool ?? item.text;
   const target = meta?.target;
   const ok = meta?.ok !== false;
+  // UX fix: the closed row carries a one-line outcome preview so supervision
+  // does not require expanding every step.
+  const preview = meta?.detail ? meta.detail.split("\n").find((line) => line.trim())?.trim() : undefined;
 
   return (
     <details className={`tool-step${ok ? "" : " is-failed"}`}>
@@ -42,6 +45,7 @@ export function ToolStep({ item }: { item: TimelineItem }) {
         <Icon name={ok ? "check" : "close"} size={12} />
         <span className="tool-step-name">{tool}</span>
         {target && <span className="tool-step-target">{target}</span>}
+        {preview && <span className="tool-step-preview">{preview}</span>}
         <span className="tool-step-state">{ok ? "ok" : "failed"}</span>
         {item.ts && <span className="activity-meta">{formatTime(item.ts)}</span>}
       </summary>

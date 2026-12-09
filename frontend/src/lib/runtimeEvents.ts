@@ -33,6 +33,7 @@ export function applyRuntimeEvent(state: RuntimeUiState, event: RuntimeEvent): R
       break;
     case "status":
     case "toolAction":
+    case "approvalRequired":
     default:
       break;
   }
@@ -80,6 +81,8 @@ export function describeEvent(event: RuntimeEvent): string {
       return `status · ${event.state}`;
     case "toolAction":
       return `tool · ${event.tool} · ${event.ok ? "ok" : "failed"}`;
+    case "approvalRequired":
+      return `approval required · ${short}`;
     default:
       return `event · ${String((event as { kind?: string }).kind ?? "unknown")}`;
   }

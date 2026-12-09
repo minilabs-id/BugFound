@@ -175,20 +175,30 @@ export function Rail({ sessionId, findings, epoch, onClose }: Props) {
                   finding.severity.toLowerCase() === severityFilter,
               )
               .map((finding) => (
-              <div className="finding-row" key={finding.id}>
-                <span className="finding-title">{finding.title}</span>
-                <span className="finding-verdict">
-                  <span className={`severity severity-${finding.severity.toLowerCase()}`}>
-                    {finding.severity}
-                  </span>{" "}
-                  {finding.status} · {finding.verdict}
-                </span>
-                <span className="finding-tlp">
-                  {finding.confidence && `confidence ${finding.confidence}`}
-                  {finding.confidence && finding.tlpLabel && " · "}
-                  {finding.tlpLabel}
-                </span>
-              </div>
+              <details className="finding-row" key={finding.id}>
+                <summary>
+                  <span className="finding-title">{finding.title}</span>
+                  <span className="finding-verdict">
+                    <span className={`severity severity-${finding.severity.toLowerCase()}`}>
+                      {finding.severity}
+                    </span>{" "}
+                    {finding.status} · {finding.verdict}
+                  </span>
+                  <span className="finding-tlp">
+                    {finding.confidence && `confidence ${finding.confidence}`}
+                    {finding.confidence && finding.tlpLabel && " · "}
+                    {finding.tlpLabel}
+                  </span>
+                </summary>
+                <div className="finding-detail">
+                  <span>id {finding.id.slice(0, 12)}…</span>
+                  <span>status {finding.status}</span>
+                  <span>verdict {finding.verdict}</span>
+                  {finding.confidence && <span>confidence {finding.confidence}</span>}
+                  {finding.tlpLabel && <span>{finding.tlpLabel}</span>}
+                  <span>catalog {finding.catalogVersion}</span>
+                </div>
+              </details>
             ))
           ) : (
             <p className="rail-empty">No findings yet.</p>

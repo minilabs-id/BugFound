@@ -114,12 +114,12 @@ export function ComposerFooter({
         disabled={disabled}
         title={
           isAuto
-            ? "Auto: runs within the policy without per-call prompts. Click for Ask."
-            : "Ask: pauses before risky tool calls. Click for Auto."
+            ? "Auto-approve: runs within the policy without per-call prompts. Click to require approval."
+            : "Ask first: pauses before risky tool calls. Click to auto-approve."
         }
         onClick={() => onModeChange(isAuto ? "ask" : "full_auto")}
       >
-        {isAuto ? "Auto" : "Ask"}
+        {isAuto ? "Auto-approve" : "Ask first"}
       </button>
 
       <div className="footer-model" ref={wrapRef}>

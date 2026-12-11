@@ -1,0 +1,5 @@
+{
+  "name": "BugFound",
+  "description": "Security engagement workspace for managing bug-bounty sessions, tool approvals, verified findings, and canonical reports.",
+  "requestFramePermissions": []
+}

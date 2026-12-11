@@ -4192,3 +4192,104 @@ async fn scope_change_after_park_blocks_approved_tool_until_relock() {
         .iter()
         .any(|event| event.kind == "goal_lock.violation"));
 }
+
+#[tokio::test]
+async fn runner_delivers_core_tool_results_to_llm_messages() {
+    let store = Store::open(":memory:").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(bugfound_tools::PayloadForgeTool));
+    tools.register(Arc::new(bugfound_tools::JwtDecodeTool));
+    tools.register(Arc::new(bugfound_tools::HttpDiffTool));
+    tools.register(Arc::new(bugfound_tools::InsertionPointsTool));
+    tools.register(Arc::new(bugfound_tools::KnowledgeLookupTool));
+    tools.register(Arc::new(bugfound_tools::ValidateFindingTool));
+
+    // Pre-encoded JWT: header={"alg":"HS256","typ":"JWT"}, payload={"sub":"u1","admin":true}
+    let jwt_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1MSIsImFkbWluIjp0cnVlfQ.c2ln";
+    let responses = vec![
+        ChatResponse {
+            content: None,
+            tool_calls: vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "payload_forge".into(),
+                    arguments: json!({"kind": "xss", "context": "attr", "marker": "OBS_PROBE"}),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "jwt_decode".into(),
+                    arguments: json!({"token": jwt_token}),
+                },
+                ToolCall {
+                    id: "c3".into(),
+                    name: "http_diff".into(),
+                    arguments: json!({
+                        "a": "HTTP/1.1 200 OK\nline-old",
+                        "b": "HTTP/1.1 500 Err\nline-new"
+                    }),
+                },
+                ToolCall {
+                    id: "c4".into(),
+                    name: "enumerate_insertion_points".into(),
+                    arguments: json!({"url": "https://example.com/search?item_id=99"}),
+                },
+                ToolCall {
+                    id: "c5".into(),
+                    name: "knowledge_lookup".into(),
+                    arguments: json!({"query": "xss"}),
+                },
+                ToolCall {
+                    id: "c6".into(),
+                    name: "validate_finding".into(),
+                    arguments: json!({
+                        "title": "t",
+                        "severity": "high",
+                        "description": "d",
+                        "counterevidence": "control",
+                        "confidence": "medium",
+                        "confidence_rationale": "rationale",
+                        "severity_change_conditions": "conditions",
+                        "oracle_type": "oob_hit"
+                    }),
+                },
+            ],
+            model: "mock-model".into(),
+        },
+        ChatResponse {
+            content: Some("observed all tool results".into()),
+            tool_calls: vec![],
+            model: "mock-model".into(),
+        },
+    ];
+
+    let runner = Runner::new(
+        store.clone(),
+        Arc::new(MockLlm::new("mock-model", responses)),
+        tools,
+        build_policy(Mode::FullAuto),
+        AgentConfig {
+            mode: Mode::FullAuto,
+            max_steps: 4,
+            ..Default::default()
+        },
+    );
+    let final_text = runner.run_goal("verify tool observability").await.unwrap();
+    assert_eq!(final_text, "observed all tool results");
+
+    let session = store.list_sessions(10).unwrap().remove(0);
+    let tool_msgs: Vec<String> = store
+        .list_messages(&session.id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(tool_msgs.len(), 6);
+    assert!(tool_msgs[0].contains("OBS_PROBE"), "{}", tool_msgs[0]);
+    assert!(tool_msgs[1].contains("\"admin\":true"), "{}", tool_msgs[1]);
+    assert!(tool_msgs[2].contains("line-new"), "{}", tool_msgs[2]);
+    assert!(tool_msgs[2].contains("line-old"), "{}", tool_msgs[2]);
+    assert!(tool_msgs[3].contains("\"name\":\"item_id\""), "{}", tool_msgs[3]);
+    assert!(tool_msgs[4].contains("WSTG-INPV-01"), "{}", tool_msgs[4]);
+    assert!(tool_msgs[5].contains("listener hit"), "{}", tool_msgs[5]);
+}

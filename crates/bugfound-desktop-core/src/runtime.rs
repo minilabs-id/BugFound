@@ -131,7 +131,7 @@ impl RuntimeHandle {
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
                         let forwarder = forward_deltas(delta_rx, &events, String::new());
                         let outcome = runtime.block_on(async {
-                            let runner = build_runner(&store, &config)?;
+                            let runner = build_runner_for_session(&store, &config, None)?;
                             let text = runner.run_goal_stream(&text, Some(delta_tx)).await?;
                             let session = newest_session(&store);
                             set_active(&worker_active, session.clone());
@@ -150,7 +150,7 @@ impl RuntimeHandle {
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
                         let forwarder = forward_deltas(delta_rx, &events, session.clone());
                         let outcome = runtime.block_on(async {
-                            let runner = build_runner(&store, &config)?;
+                            let runner = build_runner_for_session(&store, &config, Some(&session))?;
                             let text = runner.chat_turn(&session, &text, Some(delta_tx)).await?;
                             Ok((session.clone(), text))
                         });
@@ -169,7 +169,7 @@ impl RuntimeHandle {
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
                         let forwarder = forward_deltas(delta_rx, &events, session.clone());
                         let outcome = runtime.block_on(async {
-                            let runner = build_runner(&store, &config)?;
+                            let runner = build_runner_for_session(&store, &config, Some(&session))?;
                             let text = runner.resume_session(&session, &decision).await?;
                             Ok((session.clone(), text))
                         });
@@ -345,6 +345,26 @@ impl RuntimeHandle {
         if let Some(db_path) = &self.db_path {
             if self.store.get_engagement(&session).ok().flatten().is_some() {
                 let _ = bugfound_engagement::abort_at(db_path, &session);
+            }
+        }
+    }
+
+    pub fn pause(&self, session: &str) {
+        request_stop(&self.store, session);
+        if let Some(db_path) = &self.db_path {
+            if self.store.get_engagement(session).ok().flatten().is_some() {
+                let _ = bugfound_engagement::pause_at(db_path, session);
+            }
+        }
+    }
+
+    pub fn resume(&self, session: &str) {
+        let _ = self
+            .store
+            .clear_session_flag(session, bugfound_core::STOP_REQUESTED_FLAG);
+        if let Some(db_path) = &self.db_path {
+            if self.store.get_engagement(session).ok().flatten().is_some() {
+                let _ = bugfound_engagement::resume_at(db_path, session);
             }
         }
     }
@@ -596,7 +616,70 @@ fn forward_deltas(
     })
 }
 
-fn build_runner(store: &Store, config: &AppConfig) -> anyhow::Result<Runner> {
+fn build_session_system_prompt(
+    base_prompt: Option<&str>,
+    profile: Option<&bugfound_store::SessionProfile>,
+) -> String {
+    let mut prompt = base_prompt
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            "You are BugFound, an agent-first bug bounty research partner running inside a desktop security harness."
+                .to_string()
+        });
+
+    match profile {
+        Some(profile) if profile.is_locked() => {
+            let in_scope = profile.in_scope.join(", ");
+            let out_of_scope = if profile.out_of_scope.is_empty() {
+                "none".to_string()
+            } else {
+                profile.out_of_scope.join(", ")
+            };
+            let methods = if profile.allowed_methods.is_empty() {
+                "GET, HEAD, OPTIONS".to_string()
+            } else {
+                profile.allowed_methods.join(", ")
+            };
+            prompt.push_str(&format!(
+                "\n\n[HARNESS STAGE 2: AUTONOMOUS SCOPED EXECUTION]\n\
+                 Program: {} ({})\n\
+                 Phase: {}\n\
+                 TLP: {}\n\
+                 Authorized In-Scope Assets: {}\n\
+                 Explicit Out-of-Scope (always excluded): {}\n\
+                 Allowed HTTP Methods: {} | Max RPS: {}\n\
+                 ROE Notes: {}\n\
+                 Scope & ROE are LOCKED for this session. Operate autonomously within these exact boundaries: run recon, surface mapping, hypothesis validation, scoped HTTP inspection/replay (`http_request`, `http_replay`, `http_diff`), record authoritative captures in the Evidence Vault, and keep all reports local/private.",
+                if profile.program_name.is_empty() { "Active engagement" } else { &profile.program_name },
+                if profile.program_url.is_empty() { "manual scope" } else { &profile.program_url },
+                profile.phase,
+                profile.tlp_label,
+                in_scope,
+                out_of_scope,
+                methods,
+                profile.max_rps.max(1),
+                if profile.roe_notes.is_empty() { "Follow program safe-harbor and private disclosure rules." } else { &profile.roe_notes },
+            ));
+        }
+        _ => {
+            prompt.push_str(
+                "\n\n[HARNESS STAGE 1: OPEN DISCUSSION & BRIEF INTAKE]\n\
+                 Scope is currently UNLOCKED for this session. NEVER refuse to discuss a bug bounty program, public security page (e.g. security.cake.com), attack surface, or testing methodology as 'out of scope'.\n\
+                 Help the researcher inspect and break down the program brief, identify In-Scope assets, Out-of-Scope exclusions, ROE constraints, safe-harbor/TLP rules, and propose a concrete Scope & ROE configuration for this session.\n\
+                 Active target network probes remain gated until the operator locks this session's Scope & ROE in the Workspace Drawer or inline proposal card.",
+            );
+        }
+    }
+    prompt
+}
+
+fn build_runner_for_session(
+    store: &Store,
+    config: &AppConfig,
+    session_id: Option<&str>,
+) -> anyhow::Result<Runner> {
     let budgets = config.effective_budgets();
     let api_key = resolve_api_key(&config.llm.api_key)?;
     let llm_config = LlmConfig {
@@ -607,8 +690,46 @@ fn build_runner(store: &Store, config: &AppConfig) -> anyhow::Result<Runner> {
         timeout_ms: config.llm.timeout_ms,
     };
     let llm: Arc<dyn Llm + Send + Sync> = Arc::new(LlmClient::new(llm_config)?);
-    let mode = crate::config::parse_mode(&config.agent.mode).unwrap_or(Mode::Ask);
-    // E11/A12: both layers see the same effective budgets; `0` means unset.
+
+    let session_profile = session_id.and_then(|id| store.get_session_profile(id).ok());
+    let scope_locked = session_profile
+        .as_ref()
+        .is_some_and(bugfound_store::SessionProfile::is_locked);
+
+    // Stage 2 (Locked Scope & ROE) runs autonomously (`Mode::FullAuto`) within
+    // strict per-session scope, exclusion-wins, method, RPS, and budget gates.
+    // Stage 1 (Unlocked) stays open for discussion & intake while keeping
+    // target network probes closed until the operator locks scope.
+    let mode = if scope_locked {
+        Mode::FullAuto
+    } else {
+        crate::config::parse_mode(&config.agent.mode).unwrap_or(Mode::Ask)
+    };
+    let effective_scope = match &session_profile {
+        Some(profile) if profile.is_locked() => bugfound_policy::ScopeConfig {
+            engagement: if profile.program_name.is_empty() {
+                None
+            } else {
+                Some(profile.program_name.clone())
+            },
+            in_scope: profile.in_scope.clone(),
+            out_of_scope: profile.out_of_scope.clone(),
+            notes: profile.roe_notes.clone(),
+        },
+        _ => bugfound_policy::ScopeConfig::default(),
+    };
+    let allowed_methods = session_profile
+        .as_ref()
+        .filter(|profile| profile.is_locked() && !profile.allowed_methods.is_empty())
+        .map(|profile| profile.allowed_methods.clone());
+    let max_rps = session_profile
+        .as_ref()
+        .filter(|profile| profile.is_locked() && profile.max_rps > 0)
+        .map(|profile| profile.max_rps);
+    let allow_network_write = session_profile
+        .as_ref()
+        .is_some_and(|profile| profile.is_locked() && profile.allow_network_write);
+
     let max_steps = budgets.max_steps;
     let max_tool_calls = budgets.max_tool_calls;
     let max_network_calls = budgets.max_network_calls;
@@ -616,17 +737,19 @@ fn build_runner(store: &Store, config: &AppConfig) -> anyhow::Result<Runner> {
     let max_estimated_tokens = budgets.max_tokens;
     let policy = PolicyConfig {
         mode,
-        scope: config.scope.clone(),
+        scope: effective_scope.clone(),
         budgets: budgets.clone(),
         budget: budgets.clone(),
         rate_limits: budgets.clone(),
         rate_limit: budgets,
         ..Default::default()
     };
+    let system_prompt =
+        build_session_system_prompt(config.agent.system_prompt.as_deref(), session_profile.as_ref());
     let agent = AgentConfig {
         mode,
         max_steps,
-        system_prompt: config.agent.system_prompt.clone(),
+        system_prompt: Some(system_prompt),
         max_tool_calls,
         max_network_calls,
         requests_per_minute,
@@ -645,8 +768,12 @@ fn build_runner(store: &Store, config: &AppConfig) -> anyhow::Result<Runner> {
     let tools = bugfound_tools::try_default_registry_with_options(
         &cwd,
         bugfound_tools::ToolOptions {
-            scope_in: config.scope.in_scope.clone(),
-            scope_out: config.scope.out_of_scope.clone(),
+            scope_in: effective_scope.in_scope,
+            scope_out: effective_scope.out_of_scope,
+            require_explicit_scope: true,
+            allowed_methods,
+            max_rps,
+            allow_network_write,
             trusted_local_targets: config.network.trusted_local_targets.clone(),
             allow_proxy: config.network.allow_proxy,
             proxy_url: config.network.proxy_url.clone(),

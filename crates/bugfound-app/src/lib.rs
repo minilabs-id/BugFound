@@ -1,6 +1,8 @@
 use bugfound_desktop_core::dto::{
-    AppError, AppResult, AppSnapshot, ApprovalSummary, AuditEventView, BudgetStatus,
-    FindingSummary, InvestigationView, ReportView, SessionSummary, TimelineItem,
+    AppError, AppResult, AppSnapshot, ApprovalSummary, AuditEventView, BriefImportInput,
+    BriefImportResult, BudgetStatus, EvidenceCaptureView, EvidenceDiffView, FindingSummary,
+    InvestigationView, ReplayRequestInput, ReplayResultView, ReportView, SessionProfilePatch,
+    SessionProfileView, SessionSummary, TimelineItem,
 };
 use bugfound_desktop_core::runtime::{RuntimeEvent, RuntimeStatus};
 use bugfound_desktop_core::AppState;
@@ -201,18 +203,41 @@ fn session_delete(state: tauri::State<'_, AppState>, session: String) -> AppResu
 
 /// Fetch the provider's model list so the operator can pick one instead of
 /// relying on discovery (the first advertised model may be unusable).
+/// Optional `base_url` / `api_key` overrides allow live discovery while editing
+/// Settings before saving to disk.
 #[tauri::command]
-async fn models_list(state: tauri::State<'_, AppState>) -> AppResult<Vec<String>> {
+async fn models_list(
+    state: tauri::State<'_, AppState>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> AppResult<Vec<String>> {
     let config = state
         .config
         .lock()
         .map_err(|error| AppError::Config(error.to_string()))?
         .clone();
-    let api_key = bugfound_desktop_core::config::resolve_api_key(&config.llm.api_key)
+    let raw_api_key = api_key
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| config.llm.api_key.clone());
+    let resolved_api_key = bugfound_desktop_core::config::resolve_api_key(&raw_api_key)
         .map_err(|error| AppError::Config(error.to_string()))?;
+    let mut effective_base_url = base_url
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| config.llm.base_url.clone());
+    if resolved_api_key.starts_with("sk-or-") {
+        let normalized = bugfound_llm::normalize_base_url(&effective_base_url);
+        if normalized.is_empty()
+            || normalized.eq_ignore_ascii_case("https://api.openai.com")
+            || normalized.eq_ignore_ascii_case("https://api.openai.com/v1")
+        {
+            effective_base_url = "https://openrouter.ai/api/v1".to_string();
+        }
+    }
     let llm_config = bugfound_llm::LlmConfig {
-        base_url: config.llm.base_url.clone(),
-        api_key,
+        base_url: bugfound_llm::normalize_base_url(&effective_base_url),
+        api_key: resolved_api_key,
         default_model: config.llm.default_model.clone(),
         fallback_models: config.llm.fallback_models.clone(),
         timeout_ms: config.llm.timeout_ms,
@@ -236,7 +261,6 @@ fn settings_save(
     api_key: String,
     default_model: Option<String>,
 ) -> AppResult<()> {
-    let base_url = base_url.trim().to_string();
     let mut api_key = api_key.trim().to_string();
     // Keep the stored key when the field is left empty so an env:VAR config
     // is never accidentally wiped by saving the dialog. A blank key is valid:
@@ -250,6 +274,14 @@ fn settings_save(
             .api_key
             .clone();
         api_key = existing;
+    }
+    let mut base_url = bugfound_llm::normalize_base_url(&base_url);
+    if api_key.starts_with("sk-or-")
+        && (base_url.is_empty()
+            || base_url.eq_ignore_ascii_case("https://api.openai.com")
+            || base_url.eq_ignore_ascii_case("https://api.openai.com/v1"))
+    {
+        base_url = "https://openrouter.ai/api/v1".to_string();
     }
     let model = default_model
         .map(|value| value.trim().to_string())
@@ -294,6 +326,88 @@ fn engagement_start(
     Ok(())
 }
 
+#[tauri::command]
+fn session_profile_get(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+) -> AppResult<SessionProfileView> {
+    bugfound_desktop_core::commands::session_profile_get(&state, &session_id)
+}
+
+#[tauri::command]
+fn session_profile_save(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    patch: SessionProfilePatch,
+) -> AppResult<SessionProfileView> {
+    bugfound_desktop_core::commands::session_profile_save(&state, &session_id, patch)
+}
+
+#[tauri::command]
+fn session_scope_lock(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    locked: bool,
+) -> AppResult<SessionProfileView> {
+    bugfound_desktop_core::commands::session_scope_lock(&state, &session_id, locked)
+}
+
+#[tauri::command]
+fn session_harness_control(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    action: String,
+    phase: Option<String>,
+) -> AppResult<SessionProfileView> {
+    bugfound_desktop_core::commands::session_harness_control(&state, &session_id, &action, phase)
+}
+
+#[tauri::command]
+async fn session_import_brief(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    input: BriefImportInput,
+) -> AppResult<BriefImportResult> {
+    bugfound_desktop_core::commands::session_import_brief(&state, &session_id, input).await
+}
+
+#[tauri::command]
+fn evidence_list(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    limit: Option<usize>,
+) -> AppResult<Vec<EvidenceCaptureView>> {
+    bugfound_desktop_core::commands::evidence_list(&state, &session_id, limit.unwrap_or(50))
+}
+
+#[tauri::command]
+fn evidence_diffs_list(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    limit: Option<usize>,
+) -> AppResult<Vec<EvidenceDiffView>> {
+    bugfound_desktop_core::commands::evidence_diffs_list(&state, &session_id, limit.unwrap_or(30))
+}
+
+#[tauri::command]
+async fn evidence_replay(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    req: ReplayRequestInput,
+) -> AppResult<ReplayResultView> {
+    bugfound_desktop_core::commands::evidence_replay(&state, &session_id, req).await
+}
+
+#[tauri::command]
+fn evidence_bind_finding(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    capture_id: String,
+    finding_id: String,
+) -> AppResult<()> {
+    bugfound_desktop_core::commands::evidence_bind_finding(&state, &session_id, &capture_id, &finding_id)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState::load();
@@ -322,7 +436,16 @@ pub fn run() {
             settings_save,
             models_list,
             session_delete,
-            session_create
+            session_create,
+            session_profile_get,
+            session_profile_save,
+            session_scope_lock,
+            session_harness_control,
+            session_import_brief,
+            evidence_list,
+            evidence_diffs_list,
+            evidence_replay,
+            evidence_bind_finding
         ])
         .run(tauri::generate_context!())
         .expect("error while running BugFound");

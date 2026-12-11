@@ -3,15 +3,14 @@ import { create } from "zustand";
 export type ViewMode = "normal" | "verbose";
 
 interface UiStore {
-  /** Right rail is visible by default and toggled explicitly, never by data. */
   railOpen: boolean;
   sidebarOpen: boolean;
-  shortcutsOpen: boolean;
   viewMode: ViewMode;
   toggleRail: () => void;
   toggleSidebar: () => void;
-  setShortcutsOpen: (open: boolean) => void;
-  toggleViewMode: () => void;
+  setRailOpen: (open: boolean) => void;
+  setSidebarOpen: (open: boolean) => void;
+  setViewMode: (viewMode: ViewMode) => void;
 }
 
 function storedFlag(key: string, fallback: boolean): boolean {
@@ -19,10 +18,13 @@ function storedFlag(key: string, fallback: boolean): boolean {
   return value === null ? fallback : value === "true";
 }
 
+function isNarrowViewport(): boolean {
+  return typeof window !== "undefined" && window.innerWidth <= 760;
+}
+
 export const useUiStore = create<UiStore>((set) => ({
-  railOpen: storedFlag("bugfound.railOpen", true),
-  sidebarOpen: storedFlag("bugfound.sidebarOpen", true),
-  shortcutsOpen: false,
+  railOpen: false,
+  sidebarOpen: isNarrowViewport() ? false : storedFlag("bugfound.sidebarOpen", true),
   viewMode: localStorage.getItem("bugfound.viewMode") === "verbose" ? "verbose" : "normal",
   toggleRail: () =>
     set((state) => {
@@ -36,11 +38,17 @@ export const useUiStore = create<UiStore>((set) => ({
       localStorage.setItem("bugfound.sidebarOpen", String(sidebarOpen));
       return { sidebarOpen };
     }),
-  setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
-  toggleViewMode: () =>
-    set((state) => {
-      const viewMode: ViewMode = state.viewMode === "normal" ? "verbose" : "normal";
-      localStorage.setItem("bugfound.viewMode", viewMode);
-      return { viewMode };
-    }),
+  setRailOpen: (railOpen) => {
+    localStorage.setItem("bugfound.railOpen", String(railOpen));
+    set({ railOpen });
+  },
+  setSidebarOpen: (sidebarOpen) => {
+    localStorage.setItem("bugfound.sidebarOpen", String(sidebarOpen));
+    set({ sidebarOpen });
+  },
+  setViewMode: (viewMode) => {
+    localStorage.setItem("bugfound.viewMode", viewMode);
+    set({ viewMode });
+  },
 }));
+

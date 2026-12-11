@@ -1,19 +1,50 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "../../components/Dialog";
 import { Icon, type IconName } from "../../components/Icon";
-import { modelsList, settingsSave } from "../../lib/ipc";
+import { modelsList, settingsSaveExtended } from "../../lib/ipc";
+import {
+  PROVIDER_PRESETS,
+  detectProviderPreset,
+  isOpenRouterHost,
+  normalizeProviderBaseUrl,
+  resolveBaseUrlForApiKey,
+  sanitizeDiscoveryError,
+  shouldAutoFetchModels,
+} from "../../lib/providerDiscovery";
 import { errorMessage } from "../../lib/runtimeEvents";
-import type { SettingsSnapshot } from "../../lib/types";
+import type { ExternalToolsSettings, SettingsSnapshot } from "../../lib/types";
 import { useAppStore, type Theme } from "../../state/appStore";
+import type { ViewMode } from "../../state/uiStore";
+
+export type SettingsTab =
+  | "general"
+  | "provider"
+  | "policy"
+  | "scope"
+  | "tools"
+  | "shortcuts";
 
 interface Props {
   settings: SettingsSnapshot;
   theme: Theme;
   setTheme: (theme: Theme) => void;
+  viewMode: ViewMode;
+  onViewModeChange: (mode: ViewMode) => void;
+  initialTab?: SettingsTab;
+  onSaved?: () => void;
   onClose: () => void;
 }
 
 type SaveState = "idle" | "saving" | "saved" | "error";
+
+const NAV_ITEMS: { id: SettingsTab; icon: IconName; label: string; subtitle: string }[] = [
+  { id: "general", icon: "sliders", label: "General", subtitle: "Appearance, workspace path, and local storage." },
+  { id: "provider", icon: "model", label: "Provider & Model", subtitle: "LLM endpoint, credentials, default model, and timeout." },
+  { id: "policy", icon: "shield", label: "Policy & Budgets", subtitle: "Approval guardrails, planning mode, and session limits." },
+  { id: "scope", icon: "globe", label: "Network & Proxy", subtitle: "Local proxy routing, write guardrails, and network defaults." },
+  { id: "tools", icon: "terminal", label: "Tools & Adapters", subtitle: "External scanners and browser automation adapters." },
+  { id: "shortcuts", icon: "keyboard", label: "Shortcuts", subtitle: "Keyboard navigation across sessions and dialogs." },
+];
 
 const THEMES: { value: Theme; icon: IconName; label: string }[] = [
   { value: "system", icon: "monitor", label: "System" },
@@ -21,17 +52,100 @@ const THEMES: { value: Theme; icon: IconName; label: string }[] = [
   { value: "dark", icon: "moon", label: "Dark" },
 ];
 
-export function SettingsDialog({ settings, theme, setTheme, onClose }: Props) {
+const BROWSER_ADAPTERS: { value: ExternalToolsSettings["browserAdapter"]; label: string }[] = [
+  { value: "chrome_mcp", label: "Chrome MCP" },
+  { value: "playwright", label: "Playwright" },
+  { value: "disabled", label: "Disabled" },
+];
+
+const SHORTCUTS: [string, string][] = [
+  ["Ctrl + N", "New session"],
+  ["Ctrl + B", "Toggle sidebar"],
+  ["Ctrl + J", "Toggle Scope & Report drawer"],
+  ["Ctrl + ,", "Open settings"],
+  ["Ctrl + /", "Keyboard shortcuts"],
+  ["Enter", "Send message or steer active turn"],
+  ["Shift + Enter", "Insert newline"],
+  ["Esc", "Stop active turn or close dialog"],
+];
+
+function numOrZero(raw: string): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
+}
+
+export function SettingsDialog({
+  settings,
+  theme,
+  setTheme,
+  viewMode,
+  onViewModeChange,
+  initialTab = "general",
+  onSaved,
+  onClose,
+}: Props) {
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+
+  // General
+  const [workspace, setWorkspace] = useState(settings.workspace || "./engagement");
+  const [retentionDays, setRetentionDays] = useState(String(settings.retentionDays ?? 30));
+
+  // Provider & Model
   const [baseUrl, setBaseUrl] = useState(settings.baseUrl || "https://api.openai.com");
   const [apiKey, setApiKey] = useState(settings.apiKeyHint);
   const [model, setModel] = useState(settings.defaultModel ?? "");
+  const [timeoutMs, setTimeoutMs] = useState(String(settings.timeoutMs ?? 60000));
   const [showKey, setShowKey] = useState(false);
+
+  // Policy & Budgets
+  const [mode, setMode] = useState(settings.mode || "ask");
+  const [llmPlanning, setLlmPlanning] = useState(Boolean(settings.llmPlanning));
+  const [maxSteps, setMaxSteps] = useState(String(settings.budgets.maxSteps));
+  const [maxToolCalls, setMaxToolCalls] = useState(String(settings.budgets.maxToolCalls));
+  const [maxNetworkCalls, setMaxNetworkCalls] = useState(String(settings.budgets.maxNetworkCalls));
+  const [rpm, setRpm] = useState(String(settings.budgets.requestsPerMinute));
+  const [maxTokens, setMaxTokens] = useState(String(settings.budgets.maxTokens));
+
+  // Network & Proxy (Scope & ROE are configured per-session in Workspace Drawer)
+  const [allowProxy, setAllowProxy] = useState(Boolean(settings.network?.allowProxy));
+  const [proxyUrl, setProxyUrl] = useState(settings.network?.proxyUrl ?? "http://127.0.0.1:8080");
+  const [allowNetworkWrite, setAllowNetworkWrite] = useState(Boolean(settings.network?.allowNetworkWrite));
+  const [allowIntrusive, setAllowIntrusive] = useState(Boolean(settings.network?.allowIntrusive));
+
+  // External Tools
+  const [toolsEnabled, setToolsEnabled] = useState(settings.externalTools?.enabled ?? true);
+  const [autoDetect, setAutoDetect] = useState(settings.externalTools?.autoDetect ?? true);
+  const [browserAdapter, setBrowserAdapter] = useState<ExternalToolsSettings["browserAdapter"]>(
+    settings.externalTools?.browserAdapter ?? "chrome_mcp",
+  );
+
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [saveError, setSaveError] = useState("");
+  const [dirty, setDirty] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [modelsState, setModelsState] = useState<"idle" | "loading" | "error">("idle");
+  const [modelsError, setModelsError] = useState("");
+  const [modelFilter, setModelFilter] = useState("");
+  const [providerNotice, setProviderNotice] = useState("");
+  const modelsRequestIdRef = useRef(0);
+  const didMountModelsRef = useRef(false);
 
-  // Secret policy hint shown under the API key input.
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+
+  const activePreset = useMemo(() => detectProviderPreset(baseUrl), [baseUrl]);
+  const activePresetConfig = useMemo(
+    () => PROVIDER_PRESETS.find((preset) => preset.id === activePreset),
+    [activePreset],
+  );
+
+  const filteredModels = useMemo(() => {
+    const query = modelFilter.trim().toLowerCase();
+    if (!query) return models;
+    return models.filter((id) => id.toLowerCase().includes(query));
+  }, [models, modelFilter]);
+
   const keySourceLabel =
     settings.apiKeySource === "literal"
       ? "A literal key is stored on disk. Prefer env:VAR."
@@ -39,26 +153,139 @@ export function SettingsDialog({ settings, theme, setTheme, onClose }: Props) {
         ? "Using an environment variable. Leave blank to keep it."
         : "No key configured. Use env:VAR or a literal key.";
 
-  const loadModels = async () => {
-    setModelsState("loading");
-    try {
-      setModels(await modelsList());
-      setModelsState("idle");
-    } catch {
-      setModels([]);
-      setModelsState("error");
+  const loadModels = useCallback(
+    async (override?: { baseUrl?: string; apiKey?: string }) => {
+      const requestId = ++modelsRequestIdRef.current;
+      const targetBaseUrl = override?.baseUrl ?? baseUrl;
+      const targetApiKey = override?.apiKey ?? apiKey;
+      setModelsState("loading");
+      setModelsError("");
+      try {
+        const fetched = await modelsList({
+          baseUrl: targetBaseUrl,
+          apiKey: targetApiKey,
+        });
+        if (requestId !== modelsRequestIdRef.current) return;
+        setModels(fetched);
+        setModelsState("idle");
+      } catch (error) {
+        if (requestId !== modelsRequestIdRef.current) return;
+        setModels([]);
+        setModelsState("error");
+        setModelsError(sanitizeDiscoveryError(errorMessage(error), targetApiKey));
+      }
+    },
+    [baseUrl, apiKey],
+  );
+
+  // Initial load on dialog open (uses saved settings), followed by debounced
+  // live discovery whenever the operator edits Base URL or API key.
+  useEffect(() => {
+    if (!didMountModelsRef.current) {
+      didMountModelsRef.current = true;
+      void loadModels({ baseUrl: settings.baseUrl, apiKey: settings.apiKeyHint });
+      return;
+    }
+    if (!shouldAutoFetchModels(baseUrl, apiKey)) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void loadModels({ baseUrl, apiKey });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [baseUrl, apiKey, loadModels, settings.baseUrl, settings.apiKeyHint]);
+
+  const markDirty = () => {
+    setDirty(true);
+    if (saveState === "saved" || saveState === "error") {
+      setSaveState("idle");
+      setSaveError("");
     }
   };
 
-  useEffect(() => { void loadModels(); }, []);
+  const handlePresetSelect = (nextBaseUrl: string) => {
+    if (normalizeProviderBaseUrl(baseUrl) === normalizeProviderBaseUrl(nextBaseUrl)) return;
+    setBaseUrl(nextBaseUrl);
+    if (apiKey.trim() === "env:OPENAI_API_KEY" && detectProviderPreset(nextBaseUrl) !== "openai") {
+      setApiKey("");
+    }
+    setModelFilter("");
+    setProviderNotice("");
+    markDirty();
+  };
+
+  const handleApiKeyChange = (nextKey: string) => {
+    setApiKey(nextKey);
+    const resolvedUrl = resolveBaseUrlForApiKey(baseUrl, nextKey);
+    if (resolvedUrl !== baseUrl) {
+      setBaseUrl(resolvedUrl);
+      setModelFilter("");
+      setProviderNotice("OpenRouter API key detected — Base URL switched to OpenRouter.");
+    } else if (providerNotice) {
+      setProviderNotice("");
+    }
+    markDirty();
+  };
+
+  const handleBaseUrlBlur = () => {
+    const normalized = normalizeProviderBaseUrl(baseUrl);
+    if (normalized && normalized !== baseUrl) {
+      setBaseUrl(normalized);
+      markDirty();
+    }
+  };
+
+  const handleModeSelect = (nextMode: string) => {
+    if (nextMode === mode) return;
+    setMode(nextMode);
+    markDirty();
+  };
 
   const save = async () => {
     setSaveState("saving");
     setSaveError("");
     try {
-      await settingsSave(baseUrl, apiKey, model || null);
+      const normalizedUrl = normalizeProviderBaseUrl(resolveBaseUrlForApiKey(baseUrl, apiKey));
+      if (normalizedUrl && normalizedUrl !== baseUrl) {
+        setBaseUrl(normalizedUrl);
+      }
+      await settingsSaveExtended({
+        workspace,
+        retentionDays: numOrZero(retentionDays),
+        baseUrl: normalizedUrl || baseUrl,
+        apiKey,
+        defaultModel: model || null,
+        timeoutMs: Number(timeoutMs),
+        mode,
+        llmPlanning,
+        budgets: {
+          maxSteps: numOrZero(maxSteps),
+          maxToolCalls: numOrZero(maxToolCalls),
+          maxNetworkCalls: numOrZero(maxNetworkCalls),
+          requestsPerMinute: numOrZero(rpm),
+          maxTokens: numOrZero(maxTokens),
+        },
+        scope: {
+          inScope: [],
+          outOfScope: [],
+          notes: "",
+        },
+        network: {
+          allowProxy,
+          proxyUrl,
+          allowNetworkWrite,
+          allowIntrusive,
+        },
+        externalTools: {
+          enabled: toolsEnabled,
+          autoDetect,
+          browserAdapter,
+        },
+      });
       await useAppStore.getState().initialize();
-      void loadModels();
+      onSaved?.();
+      void loadModels({ baseUrl: normalizedUrl || baseUrl, apiKey });
+      setDirty(false);
       setSaveState("saved");
     } catch (error) {
       setSaveState("error");
@@ -66,98 +293,509 @@ export function SettingsDialog({ settings, theme, setTheme, onClose }: Props) {
     }
   };
 
+  const activeNav = NAV_ITEMS.find((item) => item.id === tab) ?? NAV_ITEMS[0];
+
   return (
-    <Dialog title="Settings" onClose={onClose}>
-      <div className="dialog-header">
-        <div className="dialog-title">
-          <Icon name="settings" size={17} />
-          <h2>Settings</h2>
-        </div>
-        <button type="button" className="icon-button ghost" aria-label="Close settings" onClick={onClose}>
-          <Icon name="close" size={16} />
-        </button>
-      </div>
-
-        <div className="settings-form">
-          <label className="field">
-            <span className="field-label"><Icon name="link" size={14} /> Base URL</span>
-            <input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.openai.com" spellCheck={false} autoComplete="off" />
-          </label>
-
-          <label className="field">
-            <span className="field-label"><Icon name="key" size={14} /> API key</span>
-            <span className="field-input-wrap">
-              <input
-                type={showKey ? "text" : "password"}
-                value={apiKey}
-                onChange={(event) => setApiKey(event.target.value)}
-                placeholder={settings.apiKeySource === "literal" ? "••••••••" : "env:OPENAI_API_KEY"}
-                spellCheck={false}
-                autoComplete="off"
-              />
-              <button
-                type="button"
-                className="icon-button ghost"
-                title={showKey ? "Hide" : "Show"}
-                aria-label={showKey ? "Hide API key" : "Show API key"}
-                onClick={() => setShowKey(!showKey)}
-              >
-                <Icon name={showKey ? "eyeOff" : "eye"} size={15} />
-              </button>
-            </span>
-            <span className="form-status">{keySourceLabel}</span>
-          </label>
-
-          <div className="field">
-            <span className="field-label"><Icon name="model" size={14} /> Model</span>
-            <span className="field-input-wrap">
-              <select value={model} onChange={(event) => setModel(event.target.value)}>
-                <option value="">Auto (discovery)</option>
-                {models.map((id) => <option key={id} value={id}>{id}</option>)}
-                {model && !models.includes(model) && <option value={model}>{model} (saved)</option>}
-              </select>
-              <button
-                type="button"
-                className="icon-button ghost"
-                title="Reload models from provider"
-                aria-label="Reload models from provider"
-                onClick={() => void loadModels()}
-                disabled={modelsState === "loading"}
-              >
-                <Icon name="core" size={15} />
-              </button>
-            </span>
-            {modelsState === "error" && <span className="form-status err">Could not load models.</span>}
+    <Dialog title="Settings" onClose={onClose} className="settings-modal">
+      <div className="settings-shell">
+        <nav className="settings-sidebar" aria-label="Settings categories">
+          <div className="settings-sidebar-brand">
+            <Icon name="settings" size={15} />
+            <span>Settings</span>
           </div>
+          <div className="settings-nav-list" role="tablist" aria-orientation="vertical">
+            {NAV_ITEMS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === item.id}
+                className={`settings-nav-item${tab === item.id ? " is-active" : ""}`}
+                onClick={() => setTab(item.id)}
+              >
+                <Icon name={item.icon} size={14} />
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </div>
+        </nav>
 
-          <div className="field">
-            <span className="field-label"><Icon name="monitor" size={14} /> Theme</span>
-            <div className="segmented">
-              {THEMES.map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  className={theme === option.value ? "is-active" : ""}
-                  title={option.label}
-                  aria-label={`Theme ${option.label}`}
-                  onClick={() => setTheme(option.value)}
-                >
-                  <Icon name={option.icon} size={15} />
-                </button>
-              ))}
+        <div className="settings-content">
+          <div className="settings-content-header">
+            <div className="settings-content-heading">
+              <h2>{activeNav.label}</h2>
+              <p>{activeNav.subtitle}</p>
             </div>
+            <button type="button" className="icon-button ghost" aria-label="Close settings" onClick={onClose}>
+              <Icon name="close" size={16} />
+            </button>
           </div>
 
-          {saveState === "saved" && <p className="form-status ok"><Icon name="check" size={13} /> Saved.</p>}
-          {saveState === "error" && <p className="form-status err"><Icon name="alert" size={13} /> {saveError}</p>}
-        </div>
+          <div className="settings-content-body">
+            {tab === "general" && (
+              <div className="settings-form">
+                <div className="field">
+                  <span className="field-label">Appearance</span>
+                  <div className="segmented theme-segmented" role="group" aria-label="Theme">
+                    {THEMES.map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        className={theme === option.value ? "is-active" : ""}
+                        aria-label={`Theme ${option.label}`}
+                        onClick={() => setTheme(option.value)}
+                      >
+                        <Icon name={option.icon} size={14} />
+                        <span>{option.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
-        <div className="dialog-actions">
-          <button type="button" className="button" onClick={onClose}>Cancel</button>
-          <button type="button" className="button primary" onClick={() => void save()} disabled={saveState === "saving"}>
-            <Icon name="check" size={14} /> {saveState === "saving" ? "Saving…" : "Save"}
-          </button>
+                <div className="field">
+                  <span className="field-label">Tool activity logs</span>
+                  <div className="segmented theme-segmented" role="group" aria-label="Tool activity logs">
+                    <button
+                      type="button"
+                      className={viewMode === "normal" ? "is-active" : ""}
+                      onClick={() => onViewModeChange("normal")}
+                    >
+                      <span>Hidden</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={viewMode === "verbose" ? "is-active" : ""}
+                      onClick={() => onViewModeChange("verbose")}
+                    >
+                      <Icon name="core" size={13} />
+                      <span>Visible</span>
+                    </button>
+                  </div>
+                </div>
+
+                <label className="field">
+                  <span className="field-label">Workspace directory</span>
+                  <input
+                    value={workspace}
+                    onChange={(event) => { setWorkspace(event.target.value); markDirty(); }}
+                    placeholder="./engagement"
+                    spellCheck={false}
+                  />
+                </label>
+
+                <div className="settings-grid-2">
+                  <label className="field">
+                    <span className="field-label">Audit retention (days)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={36500}
+                      value={retentionDays}
+                      onChange={(event) => { setRetentionDays(event.target.value); markDirty(); }}
+                      className="mono"
+                    />
+                    <span className="form-status">0 keeps history indefinitely.</span>
+                  </label>
+                  <div className="field">
+                    <span className="field-label">Storage database</span>
+                    <div className="readonly-field mono" title={settings.storagePath}>
+                      {settings.storagePath}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {tab === "provider" && (
+              <div className="settings-form">
+                <div className="field">
+                  <span className="field-label">Provider preset</span>
+                  <div className="segmented theme-segmented" role="group" aria-label="Provider preset">
+                    {PROVIDER_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={activePreset === preset.id ? "is-active" : ""}
+                        onClick={() => handlePresetSelect(preset.baseUrl)}
+                      >
+                        <span>{preset.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="field">
+                  <span className="field-label">Base URL</span>
+                  <input
+                    value={baseUrl}
+                    onChange={(event) => {
+                      setBaseUrl(event.target.value);
+                      if (providerNotice) setProviderNotice("");
+                      markDirty();
+                    }}
+                    onBlur={handleBaseUrlBlur}
+                    placeholder="https://openrouter.ai/api/v1"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  {providerNotice && <span className="form-status ok">{providerNotice}</span>}
+                </label>
+
+                <label className="field">
+                  <span className="field-label">API key</span>
+                  <span className="field-input-wrap">
+                    <input
+                      type={showKey ? "text" : "password"}
+                      value={apiKey}
+                      onChange={(event) => handleApiKeyChange(event.target.value)}
+                      placeholder={
+                        settings.apiKeySource === "literal"
+                          ? "••••••••"
+                          : (activePresetConfig?.keyPlaceholder ?? "env:OPENAI_API_KEY")
+                      }
+                      spellCheck={false}
+                      autoComplete="off"
+                    />
+                    <button
+                      type="button"
+                      className="icon-button field-icon-btn"
+                      title={showKey ? "Hide" : "Show"}
+                      aria-label={showKey ? "Hide API key" : "Show API key"}
+                      onClick={() => setShowKey(!showKey)}
+                    >
+                      <Icon name={showKey ? "eyeOff" : "eye"} size={15} />
+                    </button>
+                  </span>
+                  <span className="form-status">{keySourceLabel}</span>
+                </label>
+
+                <div className="field">
+                  <span className="field-label">Default model</span>
+                  {models.length > 15 && (
+                    <input
+                      type="search"
+                      aria-label="Filter models"
+                      value={modelFilter}
+                      onChange={(event) => setModelFilter(event.target.value)}
+                      placeholder={`Filter ${models.length} models (e.g. claude, gpt, gemini, deepseek)...`}
+                      spellCheck={false}
+                      autoComplete="off"
+                    />
+                  )}
+                  <span className="field-input-wrap">
+                    <select
+                      aria-label="Default model"
+                      value={model}
+                      onChange={(event) => { setModel(event.target.value); markDirty(); }}
+                    >
+                      <option value="">Auto (discovery)</option>
+                      {filteredModels.map((id) => <option key={id} value={id}>{id}</option>)}
+                      {model && !filteredModels.includes(model) && (
+                        <option value={model}>
+                          {models.includes(model) ? model : `${model} (saved)`}
+                        </option>
+                      )}
+                    </select>
+                    <button
+                      type="button"
+                      className="icon-button field-icon-btn"
+                      title="Reload models from provider"
+                      aria-label="Reload models from provider"
+                      onClick={() => void loadModels({ baseUrl, apiKey })}
+                      disabled={modelsState === "loading"}
+                    >
+                      <Icon name="refresh" size={15} />
+                    </button>
+                  </span>
+                  {modelsState === "loading" && (
+                    <span className="form-status">Loading models from provider…</span>
+                  )}
+                  {modelsState === "error" && (
+                    <span className="form-status err">
+                      {modelsError || "Could not load models."}
+                    </span>
+                  )}
+                  {modelsState === "idle" && models.length > 0 && (
+                    <span className={`form-status${isOpenRouterHost(baseUrl) ? " ok" : ""}`}>
+                      {modelFilter.trim()
+                        ? `Showing ${filteredModels.length} of ${models.length} models.`
+                        : `${models.length} models loaded${isOpenRouterHost(baseUrl) ? " from OpenRouter" : ""}.`}
+                    </span>
+                  )}
+                </div>
+
+                <label className="field">
+                  <span className="field-label">Request timeout (ms)</span>
+                  <input
+                    type="number"
+                    min={1000}
+                    step={1000}
+                    value={timeoutMs}
+                    onChange={(event) => { setTimeoutMs(event.target.value); markDirty(); }}
+                    className="mono"
+                  />
+                </label>
+              </div>
+            )}
+
+            {tab === "policy" && (
+              <div className="settings-form">
+                <div className="field">
+                  <span className="field-label">Approval policy</span>
+                  <div className="segmented theme-segmented" role="group" aria-label="Approval policy">
+                    <button
+                      type="button"
+                      className={mode === "ask" ? "is-active" : ""}
+                      onClick={() => handleModeSelect("ask")}
+                    >
+                      <Icon name="shield" size={13} />
+                      <span>Ask</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={mode === "full_auto" ? "is-active" : ""}
+                      onClick={() => handleModeSelect("full_auto")}
+                    >
+                      <span>Full auto</span>
+                    </button>
+                  </div>
+                  <span className="form-status">
+                    {mode === "ask"
+                      ? "Confirm before write-adjacent or risky tool calls."
+                      : "Run within the active policy without per-call prompts."}
+                  </span>
+                </div>
+
+                <SwitchRow
+                  label="LLM-assisted planning"
+                  desc="Allow the model to propose next WSTG catalog steps under deterministic harness checks."
+                  checked={llmPlanning}
+                  onChange={(value) => { setLlmPlanning(value); markDirty(); }}
+                />
+
+                <div className="field">
+                  <span className="field-label">Session budgets (0 = unlimited)</span>
+                  <div className="settings-grid-2">
+                    <label className="field">
+                      <span className="field-sublabel">Max steps</span>
+                      <input
+                        type="number"
+                        min={0}
+                        aria-label="Max steps"
+                        value={maxSteps}
+                        onChange={(event) => { setMaxSteps(event.target.value); markDirty(); }}
+                        className="mono"
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-sublabel">Max tool calls</span>
+                      <input
+                        type="number"
+                        min={0}
+                        aria-label="Max tool calls"
+                        value={maxToolCalls}
+                        onChange={(event) => { setMaxToolCalls(event.target.value); markDirty(); }}
+                        className="mono"
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-sublabel">Max network calls</span>
+                      <input
+                        type="number"
+                        min={0}
+                        aria-label="Max network calls"
+                        value={maxNetworkCalls}
+                        onChange={(event) => { setMaxNetworkCalls(event.target.value); markDirty(); }}
+                        className="mono"
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-sublabel">Requests / min (RPM)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        aria-label="Requests per minute"
+                        value={rpm}
+                        onChange={(event) => { setRpm(event.target.value); markDirty(); }}
+                        className="mono"
+                      />
+                    </label>
+                  </div>
+                  <label className="field">
+                    <span className="field-sublabel">Max estimated tokens</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={1000}
+                      aria-label="Max estimated tokens"
+                      value={maxTokens}
+                      onChange={(event) => { setMaxTokens(event.target.value); markDirty(); }}
+                      className="mono"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {tab === "scope" && (
+              <div className="settings-form">
+                <div className="settings-inline-note">
+                  <Icon name="shield" size={14} />
+                  <span>
+                    Scope & Rules of Engagement are configured <strong>per session</strong> inside the{" "}
+                    <strong>Scope & Report</strong> drawer (<kbd>Ctrl+J</kbd>) so global defaults never block new discussions.
+                  </span>
+                </div>
+
+                <SwitchRow
+                  label="Route traffic through HTTP proxy"
+                  desc="Off by default to preserve DNS pinning. Enable only for a trusted local proxy like Burp."
+                  checked={allowProxy}
+                  onChange={(value) => { setAllowProxy(value); markDirty(); }}
+                />
+
+                {allowProxy && (
+                  <label className="field">
+                    <span className="field-label">Proxy URL</span>
+                    <input
+                      value={proxyUrl}
+                      onChange={(event) => { setProxyUrl(event.target.value); markDirty(); }}
+                      placeholder="http://127.0.0.1:8080"
+                      className="mono"
+                      spellCheck={false}
+                    />
+                  </label>
+                )}
+
+                <SwitchRow
+                  label="Allow network writes"
+                  desc="Permit state-mutating HTTP methods (POST, PUT, PATCH, DELETE) when in scope."
+                  checked={allowNetworkWrite}
+                  onChange={(value) => { setAllowNetworkWrite(value); markDirty(); }}
+                />
+
+                <SwitchRow
+                  label="Allow intrusive checks"
+                  desc="Keep disabled unless explicitly authorized in the engagement brief."
+                  checked={allowIntrusive}
+                  onChange={(value) => { setAllowIntrusive(value); markDirty(); }}
+                />
+              </div>
+            )}
+
+            {tab === "tools" && (
+              <div className="settings-form">
+                <SwitchRow
+                  label="Enable external tools"
+                  desc="Allow BugFound to invoke configured browser and security scanner adapters."
+                  checked={toolsEnabled}
+                  onChange={(value) => { setToolsEnabled(value); markDirty(); }}
+                />
+
+                <SwitchRow
+                  label="Auto-detect installed adapters"
+                  desc="Discover local Chrome MCP, Playwright, and CLI binaries automatically on startup."
+                  checked={autoDetect}
+                  onChange={(value) => { setAutoDetect(value); markDirty(); }}
+                />
+
+                <div className="field">
+                  <span className="field-label">Browser automation adapter</span>
+                  <div className="segmented theme-segmented" role="group" aria-label="Browser automation adapter">
+                    {BROWSER_ADAPTERS.map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        className={browserAdapter === option.value ? "is-active" : ""}
+                        onClick={() => { setBrowserAdapter(option.value); markDirty(); }}
+                      >
+                        <span>{option.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <span className="form-status">
+                    All browser adapters remain gated by active scope, ROE, and network-write policy.
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {tab === "shortcuts" && (
+              <div className="shortcut-list">
+                {SHORTCUTS.map(([key, label]) => (
+                  <div className="shortcut-row" key={key}>
+                    <span>{label}</span>
+                    <kbd>{key}</kbd>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {tab !== "shortcuts" && (
+            <div className="settings-content-footer">
+              <div className="settings-footer-status">
+                {saveState === "saved" && !dirty && (
+                  <span className="form-status ok">
+                    <Icon name="check" size={13} /> Saved
+                  </span>
+                )}
+                {saveState === "error" && (
+                  <span className="form-status err">
+                    <Icon name="alert" size={13} /> {saveError}
+                  </span>
+                )}
+                {dirty && saveState !== "saving" && saveState !== "error" && (
+                  <span className="form-status warn">Unsaved changes</span>
+                )}
+              </div>
+              <div className="settings-footer-actions">
+                <button type="button" className="button" onClick={onClose}>Close</button>
+                <button
+                  type="button"
+                  className="button primary"
+                  onClick={() => void save()}
+                  disabled={!dirty || saveState === "saving"}
+                >
+                  <Icon name="check" size={14} />
+                  <span>{saveState === "saving" ? "Saving…" : "Save changes"}</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
-      </Dialog>
+      </div>
+    </Dialog>
+  );
+}
+
+function SwitchRow({
+  label,
+  desc,
+  checked,
+  onChange,
+}: {
+  label: string;
+  desc: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="switch-row">
+      <div className="switch-copy">
+        <span className="switch-label">{label}</span>
+        <span className="switch-desc">{desc}</span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        className={`switch-control${checked ? " is-checked" : ""}`}
+        onClick={() => onChange(!checked)}
+      >
+        <span className="switch-thumb" aria-hidden="true" />
+      </button>
+    </div>
   );
 }

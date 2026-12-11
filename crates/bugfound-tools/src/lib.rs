@@ -290,7 +290,14 @@ pub fn tool_produces_authoritative_capture(name: &str) -> bool {
     let normalized = normalized.trim_start_matches("bugfound_");
     matches!(
         normalized,
-        "http" | "http_request" | "request" | "poc" | "poc_validate" | "validate_poc"
+        "http"
+            | "http_request"
+            | "http_replay"
+            | "replay"
+            | "request"
+            | "poc"
+            | "poc_validate"
+            | "validate_poc"
     )
 }
 
@@ -441,6 +448,79 @@ fn truncate(s: &str) -> String {
         end -= 1;
     }
     format!("{}\n...[truncated]", &s[..end])
+}
+
+/// Headroom under `MAX_OUTPUT_BYTES` so budget-packed JSON stays syntactically
+/// valid and is never sliced mid-object by `truncate()`.
+const MAX_MODEL_JSON_BYTES: usize = MAX_OUTPUT_BYTES - 128;
+
+/// UTF-8 safe string cap used for individual fields inside model-visible JSON.
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+/// True when a parameter or header name matches a known credential key.
+fn is_sensitive_field_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    SENSITIVE_KEYS
+        .iter()
+        .any(|sensitive| lower == *sensitive || lower.contains(sensitive))
+}
+
+/// Scrub tool canaries and redact credential/PII values for LLM-visible JSON.
+fn sanitize_model_json(value: &Value) -> Value {
+    let mut cleaned = redact_canaries(value);
+    redact_json_value(&mut cleaned);
+    cleaned
+}
+
+/// Pack prioritized JSON items into `base[array_key]` within `budget_bytes`.
+/// Guarantees valid JSON whenever `base` itself fits within `MAX_OUTPUT_BYTES`,
+/// and records `omitted_key` when items are omitted (or always when requested).
+fn pack_json_array_within_budget(
+    mut base: serde_json::Map<String, Value>,
+    array_key: &str,
+    items: Vec<Value>,
+    omitted_key: &str,
+    always_include_omitted: bool,
+    budget_bytes: usize,
+) -> String {
+    let total = items.len();
+    base.insert(array_key.to_string(), Value::Array(Vec::new()));
+    if always_include_omitted || total > 0 {
+        // Reserve worst-case digit width for omitted count while packing.
+        base.insert(omitted_key.to_string(), json!(total));
+    }
+    let mut used = Value::Object(base.clone()).to_string().len();
+    let mut kept: Vec<Value> = Vec::new();
+    for item in items {
+        let item_bytes = item.to_string().len();
+        let extra = if kept.is_empty() {
+            item_bytes
+        } else {
+            item_bytes + 1
+        };
+        if used + extra > budget_bytes {
+            break;
+        }
+        used += extra;
+        kept.push(item);
+    }
+    let omitted = total.saturating_sub(kept.len());
+    base.insert(array_key.to_string(), Value::Array(kept));
+    if always_include_omitted || omitted > 0 {
+        base.insert(omitted_key.to_string(), json!(omitted));
+    } else {
+        base.remove(omitted_key);
+    }
+    truncate(&Value::Object(base).to_string())
 }
 
 /// Only the two harmless local commands may be spawned by the agent. Anything
@@ -1341,10 +1421,12 @@ fn denial_result(reason: &str, fields: Value) -> ToolResult {
             map.insert(key, value);
         }
     }
+    let structured = Value::Object(map);
+    let output = truncate(&sanitize_model_json(&structured).to_string());
     ToolResult {
         ok: false,
-        output: truncate(reason),
-        structured: Some(Value::Object(map)),
+        output,
+        structured: Some(structured),
     }
 }
 
@@ -1972,24 +2054,36 @@ impl Tool for HttpRequestTool {
                     let message = redact(&err.to_string());
                     let capture =
                         build_capture(request_repr, format!("(no response) {message}"), canary);
+                    let scrubbed_chain = redact_canaries(&json!(redirect_chain));
+                    let model_out = sanitize_model_json(&json!({
+                        "ok": false,
+                        "error": &message,
+                        "redirect_chain": &scrubbed_chain
+                    }));
                     let mut structured = json!({"ok": false, "error": message});
                     structured["capture"] = capture.as_value();
-                    structured["redirect_chain"] = json!(redact_canaries(&json!(redirect_chain)));
+                    structured["redirect_chain"] = scrubbed_chain;
                     return Ok(ToolResult {
                         ok: false,
-                        output: truncate(&format!("http request failed: {message}")),
+                        output: truncate(&model_out.to_string()),
                         structured: Some(structured),
                     });
                 }
                 Err(_) => {
                     let capture =
                         build_capture(request_repr, "(no response) http timeout".into(), canary);
+                    let scrubbed_chain = redact_canaries(&json!(redirect_chain));
+                    let model_out = sanitize_model_json(&json!({
+                        "ok": false,
+                        "error": "http timeout",
+                        "redirect_chain": &scrubbed_chain
+                    }));
                     let mut structured = json!({"ok": false, "error": "http timeout"});
                     structured["capture"] = capture.as_value();
-                    structured["redirect_chain"] = json!(redact_canaries(&json!(redirect_chain)));
+                    structured["redirect_chain"] = scrubbed_chain;
                     return Ok(ToolResult {
                         ok: false,
-                        output: "http timeout".into(),
+                        output: truncate(&model_out.to_string()),
                         structured: Some(structured),
                     });
                 }
@@ -2021,14 +2115,20 @@ impl Tool for HttpRequestTool {
                             ),
                             canary,
                         );
+                        let scrubbed_chain = redact_canaries(&json!(redirect_chain));
+                        let model_out = sanitize_model_json(&json!({
+                            "ok": false,
+                            "status": status,
+                            "error": &message,
+                            "redirect_chain": &scrubbed_chain
+                        }));
                         let mut structured =
                             json!({"ok": false, "status": status, "error": message});
                         structured["capture"] = capture.as_value();
-                        structured["redirect_chain"] =
-                            json!(redact_canaries(&json!(redirect_chain)));
+                        structured["redirect_chain"] = scrubbed_chain;
                         return Ok(ToolResult {
                             ok: false,
-                            output: truncate(&format!("http read failed: {message}")),
+                            output: truncate(&model_out.to_string()),
                             structured: Some(structured),
                         });
                     }
@@ -2924,10 +3024,19 @@ impl Tool for ValidateFindingTool {
                 .push("falsification contract satisfied; save_finding can be called".to_string());
         }
         let output = if status.ready() {
-            format!(
-                "finding validation ready={ready} missing_evidence={}",
-                missing_evidence.len()
-            )
+            let mut model_out = json!({
+                "ok": true,
+                "advisory": true,
+                "ready": ready,
+                "declared_oracle": if oracle.is_empty() { Value::Null } else { json!(oracle) },
+                "falsified": falsified,
+                "missing_evidence": &missing_evidence,
+                "reasons": &reasons,
+            });
+            if let Some(finding_id) = input.get("finding_id") {
+                model_out["finding_id"] = finding_id.clone();
+            }
+            sanitize_model_json(&model_out).to_string()
         } else {
             status.output()
         };
@@ -3180,19 +3289,37 @@ impl Tool for PipelineTool {
         let all_ok = report
             .iter()
             .all(|step| step.get("ok").and_then(|v| v.as_bool()).unwrap_or(false));
-        let output = format!(
-            "recon pipeline completed {} step(s) in {}: {}",
-            report.len(),
-            self.cwd.display(),
-            if all_ok {
-                "all steps succeeded"
-            } else {
-                "at least one step failed"
-            }
+        let model_steps: Vec<Value> = report
+            .iter()
+            .map(|step| {
+                json!({
+                    "name": step.get("name").and_then(Value::as_str).unwrap_or(""),
+                    "ok": step.get("ok").and_then(Value::as_bool).unwrap_or(false),
+                    "output_first_line": truncate_str(
+                        &redact_canary_text(&redact(
+                            step.get("output_first_line")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                        )),
+                        240
+                    )
+                })
+            })
+            .collect();
+        let mut base = serde_json::Map::new();
+        base.insert("ok".into(), Value::Bool(all_ok));
+        base.insert("step_count".into(), json!(report.len()));
+        let output = pack_json_array_within_budget(
+            base,
+            "steps",
+            model_steps,
+            "omitted_count",
+            false,
+            MAX_MODEL_JSON_BYTES,
         );
         Ok(ToolResult {
             ok: all_ok,
-            output: truncate(&output),
+            output,
             structured: Some(json!({"steps": report})),
         })
     }
@@ -4266,12 +4393,18 @@ impl Tool for ActiveScanTool {
         } else {
             None
         };
+        let baseline_status = baseline
+            .as_ref()
+            .and_then(|result| result.structured.as_ref())
+            .and_then(|value| value.get("status"))
+            .and_then(Value::as_u64);
         let baseline_body = baseline
             .as_ref()
             .and_then(|result| result.structured.as_ref())
             .and_then(|value| value.get("body"))
             .and_then(Value::as_str)
             .map(str::to_string);
+        let baseline_bytes = baseline_body.as_ref().map(String::len);
 
         let diff = HttpDiffTool;
         let mut results: Vec<Value> = Vec::new();
@@ -4351,6 +4484,89 @@ impl Tool for ActiveScanTool {
         let any_ok = results
             .iter()
             .any(|result| result.get("ok").and_then(Value::as_bool).unwrap_or(false));
+        let mut status_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut anomalies: Vec<(u64, Value)> = Vec::new();
+        let mut normal: Vec<Value> = Vec::new();
+        for entry in &results {
+            let status = entry.get("status").and_then(Value::as_u64).unwrap_or(0);
+            let length_delta = entry
+                .get("length_delta")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let entry_ok = entry.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            *status_counts.entry(status.to_string()).or_insert(0) += 1;
+
+            // Project only model-safe fields; never copy `capture` (which holds
+            // the raw verifier canary) into LLM-visible output.
+            let mut row = serde_json::Map::new();
+            row.insert(
+                "position".into(),
+                Value::String(truncate_str(
+                    &redact_canary_text(&redact(
+                        entry.get("position").and_then(Value::as_str).unwrap_or(""),
+                    )),
+                    120,
+                )),
+            );
+            row.insert(
+                "payload".into(),
+                Value::String(truncate_str(
+                    &redact_canary_text(&redact(
+                        entry.get("payload").and_then(Value::as_str).unwrap_or(""),
+                    )),
+                    200,
+                )),
+            );
+            row.insert("ok".into(), Value::Bool(entry_ok));
+            row.insert("status".into(), json!(status));
+            row.insert("length_delta".into(), json!(length_delta));
+            if let Some(error) = entry.get("error").and_then(Value::as_str) {
+                row.insert(
+                    "error".into(),
+                    Value::String(truncate_str(&redact_canary_text(&redact(error)), 200)),
+                );
+            }
+            let is_anomaly = length_delta != 0
+                || !entry_ok
+                || status >= 500
+                || entry.get("error").is_some()
+                || baseline_status.is_some_and(|bs| status != bs);
+            if is_anomaly {
+                anomalies.push((length_delta.unsigned_abs(), Value::Object(row)));
+            } else {
+                normal.push(Value::Object(row));
+            }
+        }
+        anomalies.sort_by(|a, b| b.0.cmp(&a.0));
+        let anomaly_count = anomalies.len();
+        let mut ordered: Vec<Value> = anomalies.into_iter().map(|(_, v)| v).collect();
+        ordered.extend(normal);
+
+        let mut base = serde_json::Map::new();
+        base.insert("ok".into(), Value::Bool(any_ok));
+        base.insert(
+            "url".into(),
+            Value::String(redact_canary_text(&redact(raw_url))),
+        );
+        base.insert("method".into(), Value::String(method.clone()));
+        base.insert("positions".into(), json!(&positions));
+        base.insert("requests".into(), json!(requests));
+        base.insert("max_requests".into(), json!(max_requests));
+        base.insert("stopped_at_cap".into(), Value::Bool(stopped_at_cap));
+        base.insert("capped_payloads".into(), Value::Bool(capped_payloads));
+        base.insert("baseline_status".into(), json!(baseline_status));
+        base.insert("baseline_bytes".into(), json!(baseline_bytes));
+        base.insert("anomaly_count".into(), json!(anomaly_count));
+        base.insert("status_counts".into(), json!(status_counts));
+        let output = pack_json_array_within_budget(
+            base,
+            "results",
+            ordered,
+            "omitted_count",
+            true,
+            MAX_MODEL_JSON_BYTES,
+        );
+
         let structured = json!({
             "ok": any_ok,
             "url": raw_url,
@@ -4365,14 +4581,7 @@ impl Tool for ActiveScanTool {
         });
         Ok(ToolResult {
             ok: any_ok,
-            output: truncate(&format!(
-                "active_scan: {requests} request(s), {}",
-                if stopped_at_cap {
-                    "stopped at cap"
-                } else {
-                    "complete"
-                }
-            )),
+            output,
             structured: Some(structured),
         })
     }
@@ -4710,9 +4919,44 @@ impl Tool for InsertionPointsTool {
             }
         }
 
+        let model_points: Vec<Value> = points
+            .iter()
+            .map(|point| {
+                let kind = point.get("type").and_then(Value::as_str).unwrap_or("");
+                let name = point.get("name").and_then(Value::as_str).unwrap_or("");
+                let raw_val = point.get("value").and_then(Value::as_str).unwrap_or("");
+                let safe_val = if kind == "cookie" || is_sensitive_field_name(name) {
+                    REDACTED.to_string()
+                } else {
+                    truncate_str(&redact_canary_text(&redact(raw_val)), 200)
+                };
+                json!({
+                    "type": kind,
+                    "name": truncate_str(&redact_canary_text(&redact(name)), 120),
+                    "value": safe_val,
+                    "value_start": point["value_start"],
+                    "value_end": point["value_end"]
+                })
+            })
+            .collect();
+        let mut base = serde_json::Map::new();
+        base.insert("ok".into(), Value::Bool(true));
+        base.insert("method".into(), Value::String(method));
+        base.insert("url".into(), Value::String(redact_canary_text(&redact(url))));
+        base.insert("count".into(), json!(points.len()));
+        base.insert("body_offset".into(), json!(body_offset));
+        let output = pack_json_array_within_budget(
+            base,
+            "points",
+            model_points,
+            "omitted_count",
+            false,
+            MAX_MODEL_JSON_BYTES,
+        );
+
         Ok(ToolResult {
             ok: true,
-            output: format!("{} insertion point(s)", points.len()),
+            output,
             structured: Some(json!({
                 "request": request,
                 "body_offset": body_offset,
@@ -4768,27 +5012,153 @@ impl Tool for HttpDiffTool {
                 .nth(1)
                 .and_then(|code| code.parse::<u16>().ok())
         });
+        let added_total = added.len();
+        let removed_total = removed.len();
+        let invariant_total = invariant.len();
+        let length_delta = b.len() as i64 - a.len() as i64;
+        let variant_count = added_total + removed_total;
+
+        let added_capped: Vec<&str> = added.into_iter().take(limit).collect();
+        let removed_capped: Vec<&str> = removed.into_iter().take(limit).collect();
+        let invariant_capped: Vec<&str> = invariant.into_iter().take(limit).collect();
+
+        let pack_lines = |lines: &[&str], budget: usize| -> (Vec<String>, usize) {
+            let mut kept = Vec::new();
+            let mut used = 0usize;
+            for line in lines {
+                let clean = truncate_str(&redact_canary_text(&redact(line)), 300);
+                let cost = clean.len() + 4;
+                if used + cost > budget {
+                    break;
+                }
+                used += cost;
+                kept.push(clean);
+            }
+            let omitted = lines.len().saturating_sub(kept.len());
+            (kept, omitted)
+        };
+        let (model_added, omitted_added_budget) = pack_lines(&added_capped, 3000);
+        let (model_removed, omitted_removed_budget) = pack_lines(&removed_capped, 3000);
+        let invariant_preview_slice = &invariant_capped[..invariant_capped.len().min(5)];
+        let (model_invariant_sample, _) = pack_lines(invariant_preview_slice, 800);
+        let omitted_added =
+            added_total.saturating_sub(added_capped.len()) + omitted_added_budget;
+        let omitted_removed =
+            removed_total.saturating_sub(removed_capped.len()) + omitted_removed_budget;
+
+        let mut model_map = serde_json::Map::new();
+        model_map.insert("ok".into(), Value::Bool(true));
+        model_map.insert("status_a".into(), json!(status_a));
+        model_map.insert("status_b".into(), json!(status_b));
+        model_map.insert("bytes_a".into(), json!(a.len()));
+        model_map.insert("bytes_b".into(), json!(b.len()));
+        model_map.insert("length_delta".into(), json!(length_delta));
+        model_map.insert("variant_count".into(), json!(variant_count));
+        model_map.insert("invariant_count".into(), json!(invariant_total));
+        model_map.insert("added".into(), json!(model_added));
+        model_map.insert("removed".into(), json!(model_removed));
+        if !model_invariant_sample.is_empty() {
+            model_map.insert("invariant_sample".into(), json!(model_invariant_sample));
+        }
+        if omitted_added > 0 {
+            model_map.insert("omitted_added".into(), json!(omitted_added));
+        }
+        if omitted_removed > 0 {
+            model_map.insert("omitted_removed".into(), json!(omitted_removed));
+        }
+
         Ok(ToolResult {
             ok: true,
-            output: format!(
-                "diff: {} added, {} removed, {} invariant ({} vs {} bytes)",
-                added.len(),
-                removed.len(),
-                invariant.len(),
-                a.len(),
-                b.len()
-            ),
+            output: truncate(&Value::Object(model_map).to_string()),
             structured: Some(json!({
                 "status_a": status_a,
                 "status_b": status_b,
-                "length_delta": b.len() as i64 - a.len() as i64,
-                "variant_count": added.len() + removed.len(),
-                "invariant_count": invariant.len(),
-                "added": added.into_iter().take(limit).collect::<Vec<_>>(),
-                "removed": removed.into_iter().take(limit).collect::<Vec<_>>(),
-                "invariant": invariant.into_iter().take(limit).collect::<Vec<_>>()
+                "length_delta": length_delta,
+                "variant_count": variant_count,
+                "invariant_count": invariant_total,
+                "added": added_capped,
+                "removed": removed_capped,
+                "invariant": invariant_capped
             })),
         })
+    }
+}
+
+/// Scoped HTTP replay tool with optional differential comparison against a
+/// baseline response. Delegates transport to `HttpRequestTool` so every ROE
+/// gate (scope, exclusion-wins, allowed_methods, max_rps, pinned-DNS SSRF
+/// protection, and authoritative capture minting) is enforced identically.
+pub struct HttpReplayTool {
+    pub http: HttpRequestTool,
+}
+
+#[async_trait]
+impl Tool for HttpReplayTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "http_replay".into(),
+            description: "Replay a scoped HTTP request with controlled modifications and optionally diff the response against a baseline capture.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "In-scope target URL to replay" },
+                    "method": { "type": "string", "default": "GET" },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "body": { "type": "string" },
+                    "parent_capture_id": { "type": "string", "description": "Optional baseline capture ID for Evidence Vault lineage" },
+                    "baseline_response": { "type": "string", "description": "Optional baseline response text to compute a differential summary" }
+                },
+                "required": ["url"]
+            }),
+            risk: "network".into(),
+        }
+    }
+
+    async fn run(&self, input: Value) -> Result<ToolResult> {
+        let mut req_input = serde_json::Map::new();
+        if let Some(url) = input.get("url") {
+            req_input.insert("url".into(), url.clone());
+        }
+        if let Some(method) = input.get("method") {
+            req_input.insert("method".into(), method.clone());
+        }
+        if let Some(headers) = input.get("headers") {
+            req_input.insert("headers".into(), headers.clone());
+        }
+        if let Some(body) = input.get("body") {
+            req_input.insert("body".into(), body.clone());
+        }
+        let mut result = self.http.run(Value::Object(req_input)).await?;
+        let baseline = input
+            .get("baseline_response")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if let Some(baseline_text) = baseline {
+            let replay_text = result
+                .structured
+                .as_ref()
+                .and_then(|s| s.get("capture"))
+                .and_then(|c| c.get("response"))
+                .and_then(|r| r.as_str())
+                .unwrap_or(&result.output);
+            if let Ok(diff_res) = HttpDiffTool
+                .run(json!({ "a": baseline_text, "b": replay_text, "max_lines": 40 }))
+                .await
+            {
+                if let Some(diff_structured) = diff_res.structured {
+                    if let Some(Value::Object(map)) = result.structured.as_mut() {
+                        map.insert("diff".into(), diff_structured.clone());
+                    }
+                    let summary = format!(
+                        "{}\n\n[replay_diff]\n{}",
+                        result.output, diff_res.output
+                    );
+                    result.output = truncate(&summary);
+                }
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -4847,6 +5217,9 @@ pub fn try_default_registry_with_options(
         http: HttpRequestTool::with_options(options.clone()),
     }));
     reg.register(Arc::new(HttpProbeTool {
+        http: HttpRequestTool::with_options(options.clone()),
+    }));
+    reg.register(Arc::new(HttpReplayTool {
         http: HttpRequestTool::with_options(options.clone()),
     }));
     reg.register(Arc::new(PayloadForgeTool));
@@ -5621,9 +5994,10 @@ fn gated_result(name: &str, reason: &str, fields: Value) -> ToolResult {
         }
     }
     let structured = Value::Object(map);
+    let output = truncate(&sanitize_model_json(&structured).to_string());
     ToolResult {
         ok: false,
-        output: truncate(reason),
+        output,
         structured: Some(structured),
     }
 }
@@ -5724,6 +6098,21 @@ impl Tool for PayloadForgeTool {
             .and_then(Value::as_str)
             .unwrap_or("BUGFOUND");
         let payloads = forge_payloads(kind, context, marker);
+        let mut base = serde_json::Map::new();
+        base.insert("ok".into(), Value::Bool(true));
+        base.insert("kind".into(), Value::String(kind.to_string()));
+        base.insert("context".into(), Value::String(context.to_string()));
+        base.insert("marker".into(), Value::String(marker.to_string()));
+        base.insert("count".into(), json!(payloads.len()));
+        let items: Vec<Value> = payloads.iter().map(|p| Value::String(p.clone())).collect();
+        let output = pack_json_array_within_budget(
+            base,
+            "payloads",
+            items,
+            "omitted_count",
+            false,
+            MAX_MODEL_JSON_BYTES,
+        );
         let structured = json!({
             "ok": true,
             "kind": kind,
@@ -5734,7 +6123,7 @@ impl Tool for PayloadForgeTool {
         });
         Ok(ToolResult {
             ok: true,
-            output: truncate(&format!("generated {} {kind} payload(s)", payloads.len())),
+            output,
             structured: Some(structured),
         })
     }
@@ -5765,10 +6154,15 @@ impl Tool for JwtDecodeTool {
             .ok_or_else(|| anyhow!("token required"))?;
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() < 2 {
+            let err_json = json!({
+                "ok": false,
+                "error": "too few segments",
+                "message": "jwt must contain at least two dot-separated segments"
+            });
             return Ok(ToolResult {
                 ok: false,
-                output: "jwt must contain at least two dot-separated segments".into(),
-                structured: Some(json!({"ok": false, "error": "too few segments"})),
+                output: err_json.to_string(),
+                structured: Some(err_json),
             });
         }
         let header_bytes = b64_decode(parts[0]);
@@ -5780,6 +6174,7 @@ impl Tool for JwtDecodeTool {
             .as_deref()
             .and_then(|b| serde_json::from_slice::<Value>(b).ok());
         let signature_bytes = parts.get(2).and_then(|s| b64_decode(s));
+        let sig_len = signature_bytes.as_ref().map(Vec::len).unwrap_or(0);
         let decoded_header = header_bytes
             .as_deref()
             .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -5789,6 +6184,32 @@ impl Tool for JwtDecodeTool {
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
         let ok = header_json.is_some() && payload_json.is_some();
+        let safe_header = header_json
+            .as_ref()
+            .map(sanitize_model_json)
+            .unwrap_or_else(|| {
+                Value::String(truncate_str(
+                    &redact_canary_text(&redact(&decoded_header)),
+                    1024,
+                ))
+            });
+        let safe_payload = payload_json
+            .as_ref()
+            .map(sanitize_model_json)
+            .unwrap_or_else(|| {
+                Value::String(truncate_str(
+                    &redact_canary_text(&redact(&decoded_payload)),
+                    2048,
+                ))
+            });
+        let model_out = json!({
+            "ok": ok,
+            "verified": false,
+            "part_count": parts.len(),
+            "header": safe_header,
+            "payload": safe_payload,
+            "signature_bytes": sig_len
+        });
         let structured = json!({
             "ok": ok,
             "verified": false,
@@ -5798,7 +6219,7 @@ impl Tool for JwtDecodeTool {
                 "payload": {"raw": parts[1], "decoded": decoded_payload, "json": payload_json},
                 "signature": {
                     "raw": parts.get(2).cloned().unwrap_or(""),
-                    "bytes": signature_bytes.as_ref().map(Vec::len).unwrap_or(0)
+                    "bytes": sig_len
                 }
             },
             "header": header_json,
@@ -5806,10 +6227,7 @@ impl Tool for JwtDecodeTool {
         });
         Ok(ToolResult {
             ok,
-            output: truncate(&format!(
-                "jwt decoded (unverified): header={}, payload={}",
-                ok, ok
-            )),
+            output: truncate(&model_out.to_string()),
             structured: Some(structured),
         })
     }
@@ -6009,10 +6427,22 @@ impl Tool for KnowledgeLookupTool {
                 .cmp(&a["score"].as_u64().unwrap_or(0))
         });
         let count = matches.len();
+        let mut base = serde_json::Map::new();
+        base.insert("ok".into(), Value::Bool(true));
+        base.insert("query".into(), Value::String(query.to_string()));
+        base.insert("count".into(), json!(count));
+        let output = pack_json_array_within_budget(
+            base,
+            "matches",
+            matches.clone(),
+            "omitted_count",
+            false,
+            MAX_MODEL_JSON_BYTES,
+        );
         let structured = json!({"ok": true, "query": query, "matches": matches, "count": count});
         Ok(ToolResult {
             ok: true,
-            output: truncate(&format!("{count} knowledge entry(ies) matched '{query}'")),
+            output,
             structured: Some(structured),
         })
     }
@@ -6886,6 +7316,103 @@ impl Tool for HttpFuzzTool {
         let any_ok = results
             .iter()
             .any(|r| r.get("ok").and_then(Value::as_bool).unwrap_or(false));
+        let mut status_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut pair_counts: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+        for entry in &results {
+            let status = entry.get("status").and_then(Value::as_u64).unwrap_or(0);
+            let length = entry.get("length").and_then(Value::as_u64).unwrap_or(0);
+            *status_counts.entry(status.to_string()).or_insert(0) += 1;
+            *pair_counts.entry((status, length)).or_insert(0) += 1;
+        }
+        let majority_baseline = pair_counts
+            .iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|((status, length), _)| (*status, *length));
+        let mut hits: Vec<Value> = Vec::new();
+        let mut anomalies: Vec<Value> = Vec::new();
+        let mut routine: Vec<Value> = Vec::new();
+        for entry in &results {
+            let status = entry.get("status").and_then(Value::as_u64).unwrap_or(0);
+            let length = entry.get("length").and_then(Value::as_u64).unwrap_or(0);
+            let marker_found = entry
+                .get("marker_found")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let entry_ok = entry.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let mut row = serde_json::Map::new();
+            row.insert(
+                "payload".into(),
+                Value::String(truncate_str(
+                    &redact_canary_text(&redact(
+                        entry.get("payload").and_then(Value::as_str).unwrap_or(""),
+                    )),
+                    200,
+                )),
+            );
+            if let Some(url_str) = entry.get("url").and_then(Value::as_str) {
+                row.insert(
+                    "url".into(),
+                    Value::String(truncate_str(&redact_canary_text(&redact(url_str)), 240)),
+                );
+            }
+            row.insert("status".into(), json!(status));
+            row.insert("length".into(), json!(length));
+            row.insert("marker_found".into(), Value::Bool(marker_found));
+            row.insert("ok".into(), Value::Bool(entry_ok));
+            if let Some(error) = entry.get("error").and_then(Value::as_str) {
+                row.insert(
+                    "error".into(),
+                    Value::String(truncate_str(&redact_canary_text(&redact(error)), 200)),
+                );
+            }
+            let row_val = Value::Object(row);
+            if marker_found {
+                hits.push(row_val);
+            } else if !entry_ok
+                || entry.get("error").is_some()
+                || majority_baseline.is_some_and(|base_pair| (status, length) != base_pair)
+            {
+                anomalies.push(row_val);
+            } else {
+                routine.push(row_val);
+            }
+        }
+        let hit_count = hits.len();
+        let anomaly_count = anomalies.len();
+        let mut ordered = hits;
+        ordered.extend(anomalies);
+        ordered.extend(routine);
+
+        let mut base = serde_json::Map::new();
+        base.insert("ok".into(), Value::Bool(any_ok));
+        base.insert("capped".into(), Value::Bool(capped));
+        base.insert(
+            "url".into(),
+            Value::String(redact_canary_text(&redact(raw_url))),
+        );
+        base.insert("param".into(), json!(param));
+        base.insert("marker".into(), Value::String(marker.to_string()));
+        base.insert("method".into(), Value::String(method.clone()));
+        base.insert("wordlist_total".into(), json!(wordlist_total));
+        base.insert("requests".into(), json!(requests));
+        base.insert("hit_count".into(), json!(hit_count));
+        base.insert("anomaly_count".into(), json!(anomaly_count));
+        if let Some((base_status, base_length)) = majority_baseline {
+            base.insert(
+                "baseline".into(),
+                json!({"status": base_status, "length": base_length}),
+            );
+        }
+        base.insert("status_counts".into(), json!(status_counts));
+        let output = pack_json_array_within_budget(
+            base,
+            "results",
+            ordered,
+            "omitted_count",
+            true,
+            MAX_MODEL_JSON_BYTES,
+        );
+
         let structured = json!({
             "ok": any_ok,
             "capped": capped,
@@ -6899,10 +7426,7 @@ impl Tool for HttpFuzzTool {
         });
         Ok(ToolResult {
             ok: any_ok,
-            output: truncate(&format!(
-                "fuzzed {requests} payload(s) against {raw_url}{}",
-                if capped { " (capped)" } else { "" }
-            )),
+            output,
             structured: Some(structured),
         })
     }
@@ -6992,6 +7516,74 @@ impl Tool for HttpProbeTool {
         }
         let tech = detect_tech(&haystack);
         let title = extract_title(body).unwrap_or_default();
+        const PRIORITY_HEADERS: &[&str] = &[
+            "server",
+            "x-powered-by",
+            "content-type",
+            "location",
+            "content-security-policy",
+            "strict-transport-security",
+            "x-frame-options",
+            "x-content-type-options",
+            "access-control-allow-origin",
+            "access-control-allow-credentials",
+            "www-authenticate",
+            "cache-control",
+            "via",
+            "x-aspnet-version",
+            "x-generator",
+            "set-cookie",
+        ];
+        let mut priority_entries: Vec<(String, String)> = Vec::new();
+        let mut other_entries: Vec<(String, String)> = Vec::new();
+        if let Some(map) = headers.as_object() {
+            for (k, v) in map {
+                let raw = v.as_str().unwrap_or("");
+                let safe_val = if is_sensitive_field_name(k) {
+                    REDACTED.to_string()
+                } else {
+                    truncate_str(&redact_canary_text(&redact(raw)), 256)
+                };
+                if PRIORITY_HEADERS
+                    .iter()
+                    .any(|name| k.eq_ignore_ascii_case(name))
+                {
+                    priority_entries.push((k.clone(), safe_val));
+                } else {
+                    other_entries.push((k.clone(), safe_val));
+                }
+            }
+        }
+        let total_headers = priority_entries.len() + other_entries.len();
+        let mut model_headers = serde_json::Map::new();
+        let mut header_bytes = 0usize;
+        for (k, v) in priority_entries.into_iter().chain(other_entries) {
+            let cost = k.len() + v.len() + 6;
+            if header_bytes + cost > 4096 {
+                break;
+            }
+            header_bytes += cost;
+            model_headers.insert(k, Value::String(v));
+        }
+        let omitted_headers = total_headers.saturating_sub(model_headers.len());
+        let mut model_map = serde_json::Map::new();
+        model_map.insert("ok".into(), Value::Bool(response.ok));
+        model_map.insert("url".into(), Value::String(redact_canary_text(&redact(url))));
+        model_map.insert("status".into(), json!(status));
+        model_map.insert(
+            "server".into(),
+            Value::String(truncate_str(&redact_canary_text(&redact(&server)), 200)),
+        );
+        model_map.insert("tech".into(), json!(&tech));
+        model_map.insert(
+            "title".into(),
+            Value::String(truncate_str(&redact_canary_text(&redact(&title)), 240)),
+        );
+        model_map.insert("headers".into(), Value::Object(model_headers));
+        if omitted_headers > 0 {
+            model_map.insert("omitted_headers".into(), json!(omitted_headers));
+        }
+        let output = truncate(&Value::Object(model_map).to_string());
         let structured = json!({
             "ok": response.ok,
             "url": url,
@@ -7003,10 +7595,7 @@ impl Tool for HttpProbeTool {
         });
         Ok(ToolResult {
             ok: response.ok,
-            output: truncate(&format!(
-                "probe {url}: status {status}, server '{server}', tech {:?}, title '{title}'",
-                tech
-            )),
+            output,
             structured: Some(structured),
         })
     }
@@ -10279,6 +10868,337 @@ mod tests {
         assert!(registry.get("collaborator").is_some());
         assert!(registry.get("active_scan").is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn observability_all_seven_critical_tools_expose_valid_json_output() {
+        // 1. payload_forge
+        let forged = PayloadForgeTool
+            .run(json!({"kind": "xss", "marker": "PROBE", "context": "attr"}))
+            .await
+            .unwrap();
+        assert!(forged.ok);
+        assert!(forged.output.len() <= MAX_OUTPUT_BYTES);
+        let forged_out: Value = serde_json::from_str(&forged.output).expect("valid json");
+        assert!(forged_out["payloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_str().unwrap().contains("PROBE")));
+
+        // 2. jwt_decode (including sensitive claim redaction)
+        let header = json!({"alg": "HS256", "typ": "JWT"}).to_string();
+        let payload = json!({"sub": "42", "admin": true, "password": "top-secret"}).to_string();
+        let token = format!(
+            "{}.{}.c2lnbmF0dXJl",
+            b64_encode(header.as_bytes(), true, false),
+            b64_encode(payload.as_bytes(), true, false)
+        );
+        let jwt = JwtDecodeTool.run(json!({"token": token})).await.unwrap();
+        assert!(jwt.ok);
+        assert!(jwt.output.len() <= MAX_OUTPUT_BYTES);
+        assert!(!jwt.output.contains("top-secret"));
+        let jwt_out: Value = serde_json::from_str(&jwt.output).expect("valid json");
+        assert_eq!(jwt_out["header"]["alg"], json!("HS256"));
+        assert_eq!(jwt_out["payload"]["admin"], json!(true));
+        assert_eq!(jwt_out["payload"]["password"], json!(REDACTED));
+
+        // 3. enumerate_insertion_points (redacting cookies & auth headers)
+        let pts = InsertionPointsTool
+            .run(json!({
+                "url": "https://api.example.com/v1/items/42?id=7&q=hello",
+                "method": "POST",
+                "headers": {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Authorization": "Bearer secret-tok",
+                    "X-Test": "one"
+                },
+                "cookies": "session=secret-cookie; theme=dark",
+                "body": "amount=10&currency=usd"
+            }))
+            .await
+            .unwrap();
+        assert!(pts.ok);
+        assert!(pts.output.len() <= MAX_OUTPUT_BYTES);
+        assert!(!pts.output.contains("secret-cookie"));
+        assert!(!pts.output.contains("secret-tok"));
+        let pts_out: Value = serde_json::from_str(&pts.output).expect("valid json");
+        let points = pts_out["points"].as_array().unwrap();
+        for kind in ["url", "form", "cookie", "header", "path"] {
+            assert!(
+                points.iter().any(|p| p["type"] == json!(kind)),
+                "missing {kind} in output"
+            );
+        }
+        let id_pt = points.iter().find(|p| p["name"] == json!("id")).unwrap();
+        assert_eq!(id_pt["value"], json!("7"));
+        let cookie_pt = points
+            .iter()
+            .find(|p| p["type"] == json!("cookie") && p["name"] == json!("session"))
+            .unwrap();
+        assert_eq!(cookie_pt["value"], json!(REDACTED));
+
+        // 4. http_diff
+        let diff = HttpDiffTool
+            .run(json!({
+                "a": "HTTP/1.1 200 OK\nSame: yes\nbody-a",
+                "b": "HTTP/1.1 500 Internal Server Error\nSame: yes\nbody-b"
+            }))
+            .await
+            .unwrap();
+        assert!(diff.ok);
+        assert!(diff.output.len() <= MAX_OUTPUT_BYTES);
+        let diff_out: Value = serde_json::from_str(&diff.output).expect("valid json");
+        assert_eq!(diff_out["status_a"], json!(200));
+        assert_eq!(diff_out["status_b"], json!(500));
+        assert!(diff_out["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l == "body-b"));
+        assert!(diff_out["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l == "body-a"));
+
+        // 5. knowledge_lookup
+        let kb = KnowledgeLookupTool
+            .run(json!({"query": "xss injection"}))
+            .await
+            .unwrap();
+        assert!(kb.ok);
+        assert!(kb.output.len() <= MAX_OUTPUT_BYTES);
+        let kb_out: Value = serde_json::from_str(&kb.output).expect("valid json");
+        let matches = kb_out["matches"].as_array().unwrap();
+        assert!(matches.iter().any(|m| m["id"] == json!("WSTG-INPV-01")));
+        assert!(matches
+            .iter()
+            .any(|m| m["cwe"].as_array().unwrap().contains(&json!("CWE-79"))));
+
+        // 6. http_fuzz
+        let (fuzz_url, fuzz_server) = serve_steps(vec![
+            (200, vec![], "plain".to_string()),
+            (200, vec![], "reflected HIT_MARKER here".to_string()),
+        ])
+        .await;
+        let fuzz = HttpFuzzTool {
+            http: HttpRequestTool::with_options(local_tool_options()),
+        }
+        .run(json!({
+            "url": format!("{fuzz_url}?q=FUZZ"),
+            "wordlist": ["miss", "hit"],
+            "match": "HIT_MARKER"
+        }))
+        .await
+        .unwrap();
+        fuzz_server.await.unwrap();
+        assert!(fuzz.ok);
+        assert!(fuzz.output.len() <= MAX_OUTPUT_BYTES);
+        let fuzz_out: Value = serde_json::from_str(&fuzz.output).expect("valid json");
+        assert_eq!(fuzz_out["hit_count"], json!(1));
+        assert_eq!(fuzz_out["results"][0]["payload"], json!("hit"));
+        assert_eq!(fuzz_out["results"][0]["marker_found"], json!(true));
+
+        // 7. active_scan (must expose per-payload results without leaking capture/canary)
+        let (scan_url, scan_server) = serve_steps(vec![
+            (200, vec![], "base".to_string()),
+            (200, vec![], "base".to_string()),
+            (
+                500,
+                vec![],
+                "delta-longer-response bugfound-canary-leaked123".to_string(),
+            ),
+        ])
+        .await;
+        let scan = ActiveScanTool::with_options(local_tool_options())
+            .run(json!({
+                "url": format!("{scan_url}?q=§q§"),
+                "positions": ["q"],
+                "payloads": ["normal", "boom"],
+                "max_requests": 10
+            }))
+            .await
+            .unwrap();
+        scan_server.await.unwrap();
+        assert!(scan.ok);
+        assert!(scan.output.len() <= MAX_OUTPUT_BYTES);
+        assert!(!scan.output.contains("bugfound-canary-"));
+        assert!(!scan.output.contains("\"capture\""));
+        let scan_out: Value = serde_json::from_str(&scan.output).expect("valid json");
+        assert_eq!(scan_out["baseline_status"], json!(200));
+        assert_eq!(scan_out["anomaly_count"], json!(1));
+        assert_eq!(scan_out["results"][0]["payload"], json!("boom"));
+        assert_eq!(scan_out["results"][0]["status"], json!(500));
+        assert!(scan_out["results"][0]["length_delta"].as_i64().unwrap() > 0);
+        for row in scan_out["results"].as_array().unwrap() {
+            assert!(row.get("capture").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn observability_high_cardinality_fuzz_and_scan_prioritize_anomalies_within_budget() {
+        // High-cardinality http_fuzz: 120 payloads with the sole hit at index 119.
+        let mut fuzz_steps = Vec::with_capacity(120);
+        let mut wordlist = Vec::with_capacity(120);
+        for i in 0..119 {
+            wordlist.push(format!("payload-{i:03}-padding-to-exercise-budget"));
+            fuzz_steps.push((200, vec![], "uniform".to_string()));
+        }
+        wordlist.push("payload-119-final-needle".to_string());
+        fuzz_steps.push((500, vec![], "NEEDLE_HIT_CONFIRMED".to_string()));
+        let (fuzz_url, fuzz_server) = serve_steps(fuzz_steps).await;
+        let fuzz = HttpFuzzTool {
+            http: HttpRequestTool::with_options(local_tool_options()),
+        }
+        .run(json!({
+            "url": format!("{fuzz_url}?q=FUZZ"),
+            "wordlist": wordlist,
+            "match": "NEEDLE_HIT"
+        }))
+        .await
+        .unwrap();
+        fuzz_server.await.unwrap();
+        assert!(fuzz.output.len() <= MAX_OUTPUT_BYTES);
+        let fuzz_out: Value = serde_json::from_str(&fuzz.output).expect("valid json");
+        assert_eq!(fuzz_out["hit_count"], json!(1));
+        assert_eq!(
+            fuzz_out["results"][0]["payload"],
+            json!("payload-119-final-needle")
+        );
+        assert_eq!(fuzz_out["results"][0]["marker_found"], json!(true));
+        assert_eq!(fuzz_out["results"][0]["status"], json!(500));
+        let kept = fuzz_out["results"].as_array().unwrap().len();
+        let omitted = fuzz_out["omitted_count"].as_u64().unwrap() as usize;
+        assert_eq!(kept + omitted, 120);
+        assert!(omitted > 0, "expected high-cardinality fuzz to cap routine rows");
+
+        // High-cardinality active_scan: 1 baseline + 99 normal + 1 final anomaly.
+        let mut scan_steps = Vec::with_capacity(101);
+        let mut payloads = Vec::with_capacity(100);
+        scan_steps.push((200, vec![], "base".to_string()));
+        for i in 0..99 {
+            payloads.push(format!("probe-{i:03}-padding-to-exercise-budget"));
+            scan_steps.push((200, vec![], "base".to_string()));
+        }
+        payloads.push("probe-099-anomaly".to_string());
+        scan_steps.push((500, vec![], "x".repeat(500)));
+        let (scan_url, scan_server) = serve_steps(scan_steps).await;
+        let scan = ActiveScanTool::with_options(local_tool_options())
+            .run(json!({
+                "url": format!("{scan_url}?q=§q§"),
+                "positions": ["q"],
+                "payloads": payloads,
+                "max_requests": 110
+            }))
+            .await
+            .unwrap();
+        scan_server.await.unwrap();
+        assert!(scan.output.len() <= MAX_OUTPUT_BYTES);
+        assert!(!scan.output.contains("\"capture\""));
+        let scan_out: Value = serde_json::from_str(&scan.output).expect("valid json");
+        assert_eq!(scan_out["anomaly_count"], json!(1));
+        assert_eq!(scan_out["results"][0]["payload"], json!("probe-099-anomaly"));
+        assert_eq!(scan_out["results"][0]["status"], json!(500));
+        assert!(scan_out["results"][0]["length_delta"].as_i64().unwrap() > 0);
+        let scan_kept = scan_out["results"].as_array().unwrap().len();
+        let scan_omitted = scan_out["omitted_count"].as_u64().unwrap() as usize;
+        assert_eq!(scan_kept + scan_omitted, 100);
+        assert!(scan_omitted > 0, "expected high-cardinality scan to cap routine rows");
+    }
+
+    #[tokio::test]
+    async fn observability_secondary_tools_expose_diagnostics_and_headers() {
+        // 1. validate_finding ready-with-missing-evidence exposes reasons & missing_evidence
+        let validated = ValidateFindingTool
+            .run(json!({
+                "title": "t",
+                "severity": "high",
+                "description": "d",
+                "counterevidence": "control",
+                "confidence": "medium",
+                "confidence_rationale": "rationale",
+                "severity_change_conditions": "conditions",
+                "oracle_type": "oob_hit"
+            }))
+            .await
+            .unwrap();
+        let val_out: Value = serde_json::from_str(&validated.output).expect("valid json");
+        assert_eq!(val_out["ready"], json!(false));
+        assert_eq!(val_out["missing_evidence"].as_array().unwrap().len(), 1);
+        assert!(val_out["reasons"].to_string().contains("listener hit"));
+
+        // 2. recon_pipeline exposes per-step names and first-line outputs
+        let dir = std::env::temp_dir().join(format!("mbt-pipe-obs-{}", uuid_like()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(StepTool));
+        let pipe = PipelineTool::new(registry, &dir)
+            .run(json!({"steps": ["step", "step"], "target": "example.com"}))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let pipe_out: Value = serde_json::from_str(&pipe.output).expect("valid json");
+        assert_eq!(pipe_out["step_count"], json!(2));
+        assert_eq!(
+            pipe_out["steps"][0]["output_first_line"],
+            json!("value-example.com")
+        );
+        assert_eq!(
+            pipe_out["steps"][1]["output_first_line"],
+            json!("value-value-example.com")
+        );
+
+        // 3. http_probe exposes security/fingerprint headers and redacts Set-Cookie
+        let (probe_url, probe_server) = serve_steps(vec![(
+            200,
+            vec![
+                ("Server".to_string(), "nginx".to_string()),
+                ("X-Powered-By".to_string(), "Express".to_string()),
+                (
+                    "Content-Security-Policy".to_string(),
+                    "default-src 'self'".to_string(),
+                ),
+                ("Set-Cookie".to_string(), "sid=supersecret123".to_string()),
+            ],
+            "<html><head><title>Lab</title></head><body>ok</body></html>".to_string(),
+        )])
+        .await;
+        let probe = HttpProbeTool {
+            http: HttpRequestTool::with_options(local_tool_options()),
+        }
+        .run(json!({"url": probe_url}))
+        .await
+        .unwrap();
+        probe_server.await.unwrap();
+        assert!(!probe.output.contains("supersecret123"));
+        let probe_out: Value = serde_json::from_str(&probe.output).expect("valid json");
+        assert_eq!(probe_out["status"], json!(200));
+        assert_eq!(probe_out["title"], json!("Lab"));
+        assert_eq!(probe_out["headers"]["x-powered-by"], json!("Express"));
+        assert_eq!(
+            probe_out["headers"]["content-security-policy"],
+            json!("default-src 'self'")
+        );
+        assert_eq!(probe_out["headers"]["set-cookie"], json!(REDACTED));
+
+        // 4. denial_result & gated_result expose actionable context in output JSON
+        let denied = denial_result(
+            "method_not_allowed",
+            json!({"method": "POST", "allowed_methods": ["GET"]}),
+        );
+        let denied_out: Value = serde_json::from_str(&denied.output).expect("valid json");
+        assert_eq!(denied_out["error"], json!("method_not_allowed"));
+        assert_eq!(denied_out["allowed_methods"], json!(["GET"]));
+
+        let gated = gated_result(
+            "port_scan",
+            "port_scan is gated",
+            json!({"target": "example.com"}),
+        );
+        let gated_out: Value = serde_json::from_str(&gated.output).expect("valid json");
+        assert_eq!(gated_out["gated"], json!(true));
+        assert_eq!(gated_out["target"], json!("example.com"));
     }
 }
 

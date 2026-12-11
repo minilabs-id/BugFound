@@ -71,6 +71,54 @@ pub fn validate_base_url(raw: &str) -> Result<()> {
     Ok(())
 }
 
+/// Normalize provider base URLs so shorthand endpoints (such as
+/// `https://openrouter.ai` or `https://openrouter.ai/api`) and accidentally
+/// pasted `/models` or `/chat/completions` paths resolve cleanly to the API root.
+pub fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let mut path = parsed.path().trim_end_matches('/').to_string();
+    if let Some(stripped) = path.strip_suffix("/chat/completions") {
+        path = stripped.to_string();
+    } else if let Some(stripped) = path.strip_suffix("/models") {
+        path = stripped.to_string();
+    }
+    if let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) {
+        if host == "openrouter.ai" || host.ends_with(".openrouter.ai") {
+            if path.is_empty() || path == "/v1" || path == "/api" {
+                path = "/api/v1".to_string();
+            }
+        }
+    }
+    parsed.set_path(&path);
+    parsed.to_string().trim_end_matches('/').to_string()
+}
+
+fn is_openrouter_url(raw: &str) -> bool {
+    url::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .map(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
+        .unwrap_or(false)
+}
+
+fn is_tool_unsupported_error(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 404 | 422) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("support tool")
+        || lower.contains("tool use")
+        || lower.contains("tool_choice")
+        || lower.contains("function calling")
+        || lower.contains("tools are not supported")
+}
+
 /// Remove credentials and query/fragment data before a URL is put in an error
 /// message or an event. Authentication material must never be echoed back.
 fn sanitize_url(raw: &str) -> String {
@@ -271,7 +319,7 @@ impl LlmClient {
     }
 
     fn api_base(&self) -> String {
-        let b = self.cfg.base_url.trim().trim_end_matches('/').to_string();
+        let b = normalize_base_url(&self.cfg.base_url);
         if b.ends_with("/v1") {
             b
         } else {
@@ -280,14 +328,20 @@ impl LlmClient {
     }
 
     pub async fn discover_models(&self) -> Result<Vec<String>> {
-        let base = self.cfg.base_url.trim().trim_end_matches('/').to_string();
-        let candidates = if base.ends_with("/v1") {
+        let base = normalize_base_url(&self.cfg.base_url);
+        let candidates = if base.ends_with("/api/v1") {
+            vec![format!("{base}/models")]
+        } else if base.ends_with("/v1") {
             vec![
                 format!("{base}/models"),
                 format!("{}/models", base.trim_end_matches("/v1")),
             ]
         } else {
-            vec![format!("{base}/v1/models"), format!("{base}/models")]
+            vec![
+                format!("{base}/v1/models"),
+                format!("{base}/models"),
+                format!("{base}/api/v1/models"),
+            ]
         };
         let mut last_err: Option<anyhow::Error> = None;
         for url in candidates {
@@ -329,11 +383,13 @@ impl LlmClient {
                         break;
                     }
                 };
+                let mut seen = std::collections::HashSet::new();
                 let mut ids = vec![];
                 if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
                     for item in arr {
                         if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
-                            if !id.trim().is_empty() {
+                            let id = id.trim();
+                            if !id.is_empty() && seen.insert(id.to_string()) {
                                 ids.push(id.to_string());
                             }
                         }
@@ -345,13 +401,15 @@ impl LlmClient {
                             .and_then(|x| x.as_str())
                             .or_else(|| item.as_str())
                         {
-                            if !id.trim().is_empty() {
+                            let id = id.trim();
+                            if !id.is_empty() && seen.insert(id.to_string()) {
                                 ids.push(id.to_string());
                             }
                         }
                     }
                 }
                 if !ids.is_empty() {
+                    ids.sort();
                     return Ok(ids);
                 }
                 last_err = Some(anyhow!("no models found at {}", sanitize_url(&url)));
@@ -432,6 +490,13 @@ impl LlmClient {
                         Ok(value) => value,
                         Err(_) => continue,
                     };
+                    if let Some(err) = value.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("provider stream error");
+                        return Err(anyhow!("chat stream provider error: {msg}"));
+                    }
                     // A streamed frame can terminate the completion early,
                     // exactly like a non-streamed `finish_reason`.
                     if let Some(reason) = value
@@ -650,18 +715,23 @@ impl Llm for LlmClient {
                 candidates.push(extra.clone());
             }
         }
+        let is_openrouter = is_openrouter_url(&url);
         let mut fallback_error: Option<anyhow::Error> = None;
         for candidate in &candidates {
             body["model"] = serde_json::json!(candidate);
+            let mut stripped_tools = false;
             let mut last_err: Option<anyhow::Error> = None;
             for attempt in 0..3u32 {
-                let res = self
+                let mut req = self
                     .http
                     .post(&url)
-                    .bearer_auth(self.cfg.api_key.trim())
-                    .json(&body)
-                    .send()
-                    .await;
+                    .bearer_auth(self.cfg.api_key.trim());
+                if is_openrouter {
+                    req = req
+                        .header("HTTP-Referer", "https://bugfound.local")
+                        .header("X-Title", "BugFound");
+                }
+                let res = req.json(&body).send().await;
                 match res {
                     Ok(r) => {
                         if r.status().is_success() {
@@ -688,6 +758,17 @@ impl Llm for LlmClient {
                             .and_then(parse_retry_after)
                             .map(|d| d.min(Duration::from_secs(10)));
                         let text = r.text().await.unwrap_or_default();
+                        if !stripped_tools
+                            && body.get("tools").is_some()
+                            && is_tool_unsupported_error(status, &text)
+                        {
+                            if let Some(map) = body.as_object_mut() {
+                                map.remove("tools");
+                                map.remove("tool_choice");
+                            }
+                            stripped_tools = true;
+                            continue;
+                        }
                         let kind = LlmErrorKind::from_status(status, &text);
                         if kind.retryable() {
                             if attempt == 2 {
@@ -778,9 +859,12 @@ impl Llm for LlmClient {
         delta_tx: Option<UnboundedSender<String>>,
     ) -> Result<ChatResponseWithUsage> {
         let url = format!("{}/chat/completions", self.api_base());
+        let is_openrouter = is_openrouter_url(&url);
         let mut body = self.chat_request_body(model, messages, tools);
         body["stream"] = serde_json::json!(true);
-        body["stream_options"] = serde_json::json!({ "include_usage": true });
+        if !is_openrouter {
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
 
         let mut candidates = vec![model.to_string()];
         for extra in &self.cfg.fallback_models {
@@ -791,15 +875,19 @@ impl Llm for LlmClient {
         let mut fallback_error: Option<anyhow::Error> = None;
         for candidate in &candidates {
             body["model"] = serde_json::json!(candidate);
+            let mut stripped_tools = false;
             let mut last_err: Option<anyhow::Error> = None;
             for attempt in 0..3u32 {
-                let response = self
+                let mut req = self
                     .http
                     .post(&url)
-                    .bearer_auth(self.cfg.api_key.trim())
-                    .json(&body)
-                    .send()
-                    .await;
+                    .bearer_auth(self.cfg.api_key.trim());
+                if is_openrouter {
+                    req = req
+                        .header("HTTP-Referer", "https://bugfound.local")
+                        .header("X-Title", "BugFound");
+                }
+                let response = req.json(&body).send().await;
                 match response {
                     Ok(r) if r.status().is_success() => {
                         let is_json = r
@@ -846,6 +934,17 @@ impl Llm for LlmClient {
                         // may contain provider-supplied secrets.
                         let bytes = read_bounded_body(r, 4096).await;
                         let text = String::from_utf8_lossy(&bytes);
+                        if !stripped_tools
+                            && body.get("tools").is_some()
+                            && is_tool_unsupported_error(status, &text)
+                        {
+                            if let Some(map) = body.as_object_mut() {
+                                map.remove("tools");
+                                map.remove("tool_choice");
+                            }
+                            stripped_tools = true;
+                            continue;
+                        }
                         let kind = LlmErrorKind::from_status(status, &text);
                         if kind.retryable() {
                             if attempt == 2 {

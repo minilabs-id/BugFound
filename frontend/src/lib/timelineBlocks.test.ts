@@ -1,0 +1,94 @@
+import { describe, expect, it } from "vitest";
+import {
+  formatMessageTime,
+  groupTimelineItems,
+  isNearBottom,
+  parseMarkdownBlocks,
+} from "./timelineBlocks";
+import type { TimelineItem } from "./types";
+
+const SAMPLE_ITEMS: TimelineItem[] = [
+  { id: "m1", kind: "user", role: "user", text: "Check /v2/invoices", ts: "2026-12-09T14:10:04Z", meta: null },
+  { id: "a1", kind: "activity", role: "event", text: "scope_import · parsed 2 hosts", ts: "2026-12-09T14:10:06Z", meta: "info · scope" },
+  { id: "a2", kind: "activity", role: "event", text: "http_probe · GET /v2/invoices -> 200", ts: "2026-12-09T14:14:22Z", meta: "info · tool" },
+  { id: "m2", kind: "assistant", role: "assistant", text: "Verified IDOR on invoice_id.", ts: "2026-12-09T14:18:10Z", meta: null },
+];
+
+describe("timelineBlocks helpers", () => {
+  it("hides activity items in normal mode and groups consecutive ones in verbose mode", () => {
+    const normal = groupTimelineItems(SAMPLE_ITEMS, "normal");
+    expect(normal.map((b) => b.type)).toEqual(["message", "message"]);
+
+    const verbose = groupTimelineItems(SAMPLE_ITEMS, "verbose");
+    expect(verbose.map((b) => b.type)).toEqual(["message", "activity-group", "message"]);
+    const group = verbose[1];
+    expect(group.type).toBe("activity-group");
+    if (group.type === "activity-group") {
+      expect(group.items).toHaveLength(2);
+      expect(group.channels).toEqual(["scope", "tool"]);
+      expect(group.timeRange).toBeTruthy();
+    }
+  });
+
+  it("omits internal system messages in both normal and verbose modes", () => {
+    const withSystem: TimelineItem[] = [
+      { id: "sys1", kind: "system", role: "system", text: "Internal system prompt", ts: null, meta: null },
+      ...SAMPLE_ITEMS,
+    ];
+    expect(groupTimelineItems(withSystem, "normal").map((b) => b.id)).toEqual(["m1", "m2"]);
+    expect(groupTimelineItems(withSystem, "verbose").map((b) => b.id)).toEqual([
+      "m1",
+      "act-group-a1",
+      "m2",
+    ]);
+  });
+
+  it("parses fenced code blocks, headings, lists, blockquotes, and paragraphs", () => {
+    const md = [
+      "## Summary",
+      "Found an **IDOR** issue.",
+      "",
+      "```http",
+      "GET /v2/invoices/1042 HTTP/1.1",
+      "Host: api.acme-lab.example",
+      "```",
+      "",
+      "- First item",
+      "- Second item",
+      "",
+      "1. Step one",
+      "2. Step two",
+      "",
+      "> Scope stays strictly read-only.",
+    ].join("\n");
+
+    const blocks = parseMarkdownBlocks(md);
+    expect(blocks.map((b) => b.type)).toEqual([
+      "heading",
+      "paragraph",
+      "code",
+      "ul",
+      "ol",
+      "blockquote",
+    ]);
+    expect(blocks[2]).toEqual({
+      type: "code",
+      lang: "http",
+      content: "GET /v2/invoices/1042 HTTP/1.1\nHost: api.acme-lab.example",
+    });
+    expect(blocks[3]).toEqual({ type: "ul", items: ["First item", "Second item"] });
+    expect(blocks[4]).toEqual({ type: "ol", items: ["Step one", "Step two"] });
+    expect(blocks[5]).toEqual({ type: "blockquote", lines: ["Scope stays strictly read-only."] });
+  });
+
+  it("formats valid timestamps and returns null for missing/invalid ones", () => {
+    expect(formatMessageTime(null)).toBeNull();
+    expect(formatMessageTime("not-a-date")).toBeNull();
+    expect(formatMessageTime("2026-12-09T14:18:10Z")).toMatch(/^\d{2}:\d{2}$/);
+  });
+
+  it("checks smart stick-to-bottom threshold accurately", () => {
+    expect(isNearBottom({ scrollHeight: 1000, scrollTop: 550, clientHeight: 400 })).toBe(true);
+    expect(isNearBottom({ scrollHeight: 1000, scrollTop: 400, clientHeight: 400 })).toBe(false);
+  });
+});

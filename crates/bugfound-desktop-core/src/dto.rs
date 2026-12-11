@@ -174,3 +174,57 @@ pub struct ReportView {
     pub path: String,
     pub text: String,
 }
+
+pub type SessionProfileView = bugfound_store::SessionProfile;
+pub type EvidenceCaptureView = bugfound_store::EvidenceCapture;
+pub type EvidenceDiffView = bugfound_store::EvidenceDiff;
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionProfilePatch {
+    pub program_name: Option<String>,
+    pub program_url: Option<String>,
+    pub platform: Option<String>,
+    pub tlp_label: Option<String>,
+    pub in_scope: Option<Vec<String>>,
+    pub out_of_scope: Option<Vec<String>>,
+    pub allowed_methods: Option<Vec<String>>,
+    pub max_rps: Option<u64>,
+    pub allow_network_write: Option<bool>,
+    pub roe_notes: Option<String>,
+    pub phase: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefImportInput {
+    pub url: Option<String>,
+    pub raw_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefImportResult {
+    pub profile: SessionProfileView,
+    pub summary: String,
+    pub reporting_rules: Vec<String>,
+    pub fetched_from_url: bool,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayRequestInput {
+    pub baseline_capture_id: Option<String>,
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayResultView {
+    pub capture: EvidenceCaptureView,
+    pub diff: Option<EvidenceDiffView>,
+}

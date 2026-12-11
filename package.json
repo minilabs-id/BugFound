@@ -1,0 +1,19 @@
+{
+  "name": "bugfound",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=bugfound-frontend",
+    "build": "npm run build --workspace=bugfound-frontend",
+    "preview": "npm run preview --workspace=bugfound-frontend",
+    "typecheck": "npm run typecheck --workspace=bugfound-frontend",
+    "lint": "npm run lint --workspace=bugfound-frontend",
+    "test": "npm run test --workspace=bugfound-frontend"
+  },
+  "dependencies": {
+    "bootstrap-icons": "^1.13.2"
+  }
+}

@@ -28,6 +28,8 @@ function focusableElements(container: HTMLElement): HTMLElement[] {
 export function Dialog({ title, children, onClose, initialFocus = true, className = "" }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const node = ref.current;
@@ -41,7 +43,7 @@ export function Dialog({ title, children, onClose, initialFocus = true, classNam
       el.setAttribute("data-dialog-inert", "1");
     });
 
-    // Move initial focus.
+    // Move initial focus once when the dialog opens.
     if (initialFocus) {
       const targets = focusableElements(node);
       (targets[0] ?? node).focus();
@@ -50,7 +52,7 @@ export function Dialog({ title, children, onClose, initialFocus = true, classNam
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -80,8 +82,7 @@ export function Dialog({ title, children, onClose, initialFocus = true, classNam
         returnFocusRef.current?.focus?.();
       });
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onClose, initialFocus]);
+  }, [initialFocus]);
 
   return (
     <div className="dialog-backdrop" role="presentation" onClick={onClose}>

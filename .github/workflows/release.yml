@@ -112,6 +112,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0.5.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUGFOUND_SKIP_FRONTEND_BUILD: "1"
         with:
           # The Tauri crate (and tauri.conf.json) live in this workspace
           # member, not at the repository root.

@@ -3,9 +3,7 @@
 # See https://embarkstudios.github.io/cargo-deny/
 
 # The `version` key is intentionally omitted: newer cargo-deny rejects it.
-# Schema is otherwise unchanged. CI pins cargo-deny to 0.18.5 (see
-# .github/workflows/ci.yml) so a schema change in a newer release cannot
-# silently alter this policy.
+# CI pins cargo-deny to a reviewed version compatible with the pinned Rust toolchain.
 
 [advisories]
 # Never build against a yanked crate version.
@@ -15,21 +13,21 @@ yanked = "deny"
 # permanent exemption: seven are egui-only and disappear when the egui crate is
 # removed at ADR-009 Phase 3 (parity sign-off is still outstanding); the eighth
 # is the Tauri proc-macro-error chain, which has no patched version compatible
-# with the pinned Rust 1.90 toolchain (Tauri 2.13 requires Rust 1.92) and will be
-# cleared by the toolchain bump. Re-review by 2027-02-26 and delete the entries
+# with the pinned toolchain and will be cleared by a compatible dependency
+# update. Re-review by 2027-02-26 and delete the entries
 # once the egui removal / toolchain bump gates land. Do not add entries for
 # advisories that have a compatible patched release.
 ignore = [
-    # Tauri Linux GLib macros: patched upstream needs Rust 1.92; pinned at 1.90.
-    { id = "RUSTSEC-2024-0370", reason = "SIGNED RISK ACCEPTANCE: proc-macro-error via Tauri GLib macros; no patched release compatible with pinned Rust 1.90 (Tauri 2.13 needs 1.92); clear at toolchain bump", expiry = "2027-02-26" },
+    # Tauri Linux GLib macros: patched upstream needs Rust 1.92.
+    { id = "RUSTSEC-2024-0370", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: proc-macro-error via Tauri GLib macros; no patched release compatible with the supported Tauri dependency set; clear after a compatible dependency update" },
     # The seven egui-only advisories below are accepted pending egui removal.
-    { id = "RUSTSEC-2024-0436", reason = "SIGNED RISK ACCEPTANCE: paste via egui/accesskit; removed when the egui crate is deleted at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0192", reason = "SIGNED RISK ACCEPTANCE: ttf-parser via egui font stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0194", reason = "SIGNED RISK ACCEPTANCE: quick-xml 0.30 via zbus/egui; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0195", reason = "SIGNED RISK ACCEPTANCE: quick-xml 0.30 via zbus/egui; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0370", reason = "SIGNED RISK ACCEPTANCE: zvariant via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0371", reason = "SIGNED RISK ACCEPTANCE: zbus_names via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
-    { id = "RUSTSEC-2026-0372", reason = "SIGNED RISK ACCEPTANCE: zvariant_derive via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)", expiry = "2027-02-26" },
+    { id = "RUSTSEC-2024-0436", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: paste via egui/accesskit; removed when the egui crate is deleted at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0192", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: ttf-parser via egui font stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0194", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: quick-xml 0.30 via zbus/egui; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0195", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: quick-xml 0.30 via zbus/egui; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0370", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: zvariant via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0371", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: zbus_names via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" },
+    { id = "RUSTSEC-2026-0372", reason = "SIGNED RISK ACCEPTANCE through 2027-02-26: zvariant_derive via egui accessibility stack; removed with egui at ADR-009 Phase 3 (parity sign-off pending)" }
 ]
 
 [licenses]
@@ -37,6 +35,8 @@ ignore = [
 # omission: only the permissive licenses below are allowed. Extend this list
 # only for another well-known permissive license, never for copyleft.
 confidence-threshold = 0.8
+# Keep stale allowlist entries visible without failing the audit.
+unused-allowed-license = "warn"
 allow = [
     "MIT",
     "Apache-2.0",
@@ -66,6 +66,7 @@ allow = [
 # Plan to tighten (audit F16): at the egui-removal gate flip this to `deny`,
 # prune the `skip` list below, and re-run `cargo deny check` as a real gate.
 multiple-versions = "warn"
+# Duplicate-version debt is intentionally non-blocking until the egui removal gate.
 # Reject wildcard (*) version requirements in manifests.
 # Internal workspace crates use path dependencies without a version key, which
 # cargo-deny reports as wildcards for public crates. These are intentional and

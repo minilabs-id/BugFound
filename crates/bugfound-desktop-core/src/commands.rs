@@ -3,9 +3,9 @@
 
 use crate::dto::{
     AppError, AppResult, AppSnapshot, ApprovalSummary, AuditEventView, BriefImportInput,
-    BriefImportResult, BudgetStatus, EvidenceCaptureView, EvidenceDiffView, FindingSummary,
-    InvestigationView, ReplayRequestInput, ReplayResultView, ReportView, SessionProfilePatch,
-    SessionProfileView, SessionSummary, TimelineItem,
+    BriefImportResult, BudgetStatus, EvidenceCaptureView, EvidenceDiffView, ExtendedSettingsInput,
+    FindingSummary, InvestigationView, ReplayRequestInput, ReplayResultView, ReportView,
+    SessionProfilePatch, SessionProfileView, SessionSummary, TimelineItem,
 };
 use crate::projection;
 use crate::AppState;
@@ -48,42 +48,90 @@ pub fn sessions_list(state: &AppState) -> AppResult<Vec<SessionSummary>> {
         .collect())
 }
 
+fn normalize_sort_ts(ts: &str) -> String {
+    ts.trim().replace('Z', "+00:00")
+}
+
 pub fn session_history(state: &AppState, session_id: &str) -> AppResult<Vec<TimelineItem>> {
-    let mut out = Vec::new();
+    struct Entry {
+        sort_key: String,
+        source_rank: u8,
+        seq: usize,
+        item: TimelineItem,
+    }
+
+    let mut entries = Vec::new();
+    let mut last_ts: Option<String> = None;
     // Durable messages keep their on-disk order: that is the conversation.
     // Internal system prompts stay in the LLM context and are omitted from the
     // operator-facing conversation timeline.
-    for message in storage(state.store.list_messages(session_id))? {
-        if message.role == "system" {
+    for (idx, message) in storage(state.store.list_messages(session_id))?
+        .into_iter()
+        .enumerate()
+    {
+        if message.role == "system"
+            || (message.role == "user" && message.content.starts_with("[HARNESS_HANDOFF]"))
+        {
             continue;
         }
+        if let Some(ref ts) = message.created_at {
+            if !ts.trim().is_empty() {
+                last_ts = Some(normalize_sort_ts(ts));
+            }
+        }
+        let sort_key = message
+            .created_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_sort_ts)
+            .or_else(|| last_ts.clone())
+            .unwrap_or_default();
         let kind = match message.role.as_str() {
             "user" => "user",
             "tool" => "activity",
             _ => "assistant",
         };
-        out.push(TimelineItem {
-            id: message.id,
-            kind: kind.into(),
-            role: message.role,
-            text: redact(&message.content),
-            ts: None,
-            meta: None,
+        entries.push(Entry {
+            sort_key,
+            source_rank: 0,
+            seq: idx,
+            item: TimelineItem {
+                id: message.id,
+                kind: kind.into(),
+                role: message.role,
+                text: redact(&message.content),
+                ts: message.created_at,
+                meta: None,
+            },
         });
     }
     // Events are the activity stream. The renderer collapses them by default
     // and reveals them in Verbose mode; no raw tool bytes cross the bridge.
-    for event in storage(state.store.list_events(session_id, 200))? {
-        out.push(TimelineItem {
-            id: event.id,
-            kind: "activity".into(),
-            role: "event".into(),
-            text: redact(&event.message),
-            ts: Some(event.created_at),
-            meta: Some(redact(&format!("{} · {}", event.level, event.kind))),
+    for (idx, event) in storage(state.store.list_events(session_id, 200))?
+        .into_iter()
+        .enumerate()
+    {
+        entries.push(Entry {
+            sort_key: normalize_sort_ts(&event.created_at),
+            source_rank: 1,
+            seq: idx,
+            item: TimelineItem {
+                id: event.id,
+                kind: "activity".into(),
+                role: "event".into(),
+                text: redact(&event.message),
+                ts: Some(event.created_at),
+                meta: Some(redact(&format!("{} · {}", event.level, event.kind))),
+            },
         });
     }
-    Ok(out)
+    entries.sort_by(|a, b| {
+        a.sort_key
+            .cmp(&b.sort_key)
+            .then_with(|| a.source_rank.cmp(&b.source_rank))
+            .then_with(|| a.seq.cmp(&b.seq))
+    });
+    Ok(entries.into_iter().map(|entry| entry.item).collect())
 }
 
 /// Usage/limit snapshot for the composer's control row. Both the counters and
@@ -171,6 +219,142 @@ pub fn model_set(state: &AppState, model: String) -> AppResult<String> {
         .lock()
         .map_err(|e| AppError::Config(format!("config lock poisoned: {e}")))? = config;
     Ok(model)
+}
+
+pub fn settings_save_extended(state: &AppState, update: ExtendedSettingsInput) -> AppResult<()> {
+    let mut config = state
+        .config
+        .lock()
+        .map_err(|e| AppError::Config(format!("config lock poisoned: {e}")))?
+        .clone();
+
+    if let Some(workspace) = update.workspace {
+        let trimmed = workspace.trim();
+        if !trimmed.is_empty() {
+            config.workspace = trimmed.to_string();
+            config.agent.workspace = trimmed.to_string();
+        }
+    }
+    if let Some(retention_days) = update.retention_days {
+        config.storage.retention_days = retention_days;
+    }
+    if let Some(api_key) = update.api_key {
+        let trimmed = api_key.trim();
+        if !trimmed.is_empty() {
+            config.llm.api_key = trimmed.to_string();
+        }
+    }
+    if let Some(base_url) = update.base_url {
+        let mut normalized = bugfound_llm::normalize_base_url(&base_url);
+        if config.llm.api_key.starts_with("sk-or-")
+            && (normalized.is_empty()
+                || normalized.eq_ignore_ascii_case("https://api.openai.com")
+                || normalized.eq_ignore_ascii_case("https://api.openai.com/v1"))
+        {
+            normalized = "https://openrouter.ai/api/v1".to_string();
+        }
+        if !normalized.is_empty() {
+            config.llm.base_url = normalized;
+        }
+    }
+    if let Some(default_model) = update.default_model {
+        let trimmed = default_model.trim();
+        config.llm.default_model = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    } else if update.base_url.is_some() {
+        // Explicit `defaultModel: null` clears the saved default model.
+        config.llm.default_model = None;
+    }
+    if let Some(timeout_ms) = update.timeout_ms {
+        config.llm.timeout_ms = timeout_ms.max(1_000);
+    }
+    if let Some(mode) = update.mode {
+        let normalized = match mode.trim() {
+            "ask" => "ask".to_string(),
+            "full_auto" | "full-auto" => "full_auto".to_string(),
+            other => {
+                return Err(AppError::InvalidInput(format!(
+                    "invalid mode '{other}' (expected ask or full_auto)"
+                )));
+            }
+        };
+        config.agent.mode = normalized;
+    }
+    if let Some(llm_planning) = update.llm_planning {
+        config.agent.llm_planning = llm_planning;
+    }
+    if let Some(budgets) = update.budgets {
+        config.policy.max_steps_budget = budgets.max_steps;
+        config.policy.max_tool_calls_budget = budgets.max_tool_calls;
+        config.policy.max_network_calls_budget = budgets.max_network_calls;
+        config.policy.requests_per_minute_budget = budgets.requests_per_minute;
+        config.policy.max_tokens_budget = budgets.max_tokens;
+        config.agent.max_steps = budgets.max_steps;
+        config.agent.max_tool_calls = budgets.max_tool_calls;
+        config.agent.max_network_calls = budgets.max_network_calls;
+        config.agent.requests_per_minute = budgets.requests_per_minute;
+        config.agent.max_estimated_tokens = budgets.max_tokens;
+    }
+    if let Some(scope) = update.scope {
+        config.scope.in_scope = clean_list(scope.in_scope);
+        config.scope.out_of_scope = clean_list(scope.out_of_scope);
+        config.scope.notes = scope.notes.trim().to_string();
+    }
+    if let Some(network) = update.network {
+        config.network.allow_proxy = network.allow_proxy;
+        let proxy = network.proxy_url.trim().to_string();
+        config.network.proxy_url = if proxy.is_empty() { None } else { Some(proxy) };
+        config.network.allow_network_write = network.allow_network_write;
+        config.network.allow_intrusive = network.allow_intrusive;
+    }
+    if let Some(external) = update.external_tools {
+        config.external_tools.enabled = external.enabled;
+        config.external_tools.auto_detect = external.auto_detect;
+        match external.browser_adapter.trim().to_ascii_lowercase().as_str() {
+            "disabled" => {
+                config.external_tools.commands.remove("chrome_mcp");
+                config.external_tools.commands.remove("playwright");
+            }
+            "playwright" => {
+                config.external_tools.commands.remove("chrome_mcp");
+                config
+                    .external_tools
+                    .commands
+                    .entry("playwright".into())
+                    .or_insert_with(|| {
+                        "node eval/fixtures/browser/playwright-wrapper.js {action} {url} {selector}"
+                            .into()
+                    });
+            }
+            "chrome_mcp" => {
+                config.external_tools.commands.remove("playwright");
+                config
+                    .external_tools
+                    .commands
+                    .entry("chrome_mcp".into())
+                    .or_insert_with(|| {
+                        "node eval/fixtures/chrome-mcp/chrome-mcp-wrapper.js {action} {url} {selector}"
+                            .into()
+                    });
+            }
+            _ => {}
+        }
+    }
+
+    config
+        .validate_shape()
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    config
+        .save(&state.config_path)
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    *state
+        .config
+        .lock()
+        .map_err(|e| AppError::Config(format!("config lock poisoned: {e}")))? = config;
+    Ok(())
 }
 
 /// Guard used by `runtime_decide`: a decision must name the approval the
@@ -389,6 +573,42 @@ pub fn session_profile_get(state: &AppState, session_id: &str) -> AppResult<Sess
     storage(state.store.get_session_profile(session_id))
 }
 
+pub(crate) fn scope_config_from_profile(
+    profile: &bugfound_store::SessionProfile,
+) -> bugfound_policy::ScopeConfig {
+    if profile.is_locked() {
+        bugfound_policy::ScopeConfig {
+            engagement: if profile.program_name.trim().is_empty() {
+                None
+            } else {
+                Some(profile.program_name.clone())
+            },
+            in_scope: profile.in_scope.clone(),
+            out_of_scope: profile.out_of_scope.clone(),
+            notes: profile.roe_notes.clone(),
+        }
+    } else {
+        bugfound_policy::ScopeConfig::default()
+    }
+}
+
+pub(crate) fn sync_goal_lock_for_profile(
+    store: &bugfound_store::Store,
+    session_id: &str,
+    profile: &bugfound_store::SessionProfile,
+    reason: &str,
+) {
+    let has_lock = store
+        .get_goal_lock(session_id)
+        .ok()
+        .flatten()
+        .is_some();
+    if profile.is_locked() || has_lock {
+        let scope = scope_config_from_profile(profile);
+        let _ = bugfound_core::sync_session_goal_lock(store, session_id, &scope, reason);
+    }
+}
+
 pub fn session_profile_save(
     state: &AppState,
     session_id: &str,
@@ -452,7 +672,14 @@ pub fn session_profile_save(
         profile.run_status = "paused".into();
         state.runtime.pause(session_id);
     }
-    storage(state.store.save_session_profile(&profile))
+    let saved = storage(state.store.save_session_profile(&profile))?;
+    sync_goal_lock_for_profile(
+        &state.store,
+        session_id,
+        &saved,
+        "goal lock synced after Scope & ROE profile save",
+    );
+    Ok(saved)
 }
 
 pub fn session_scope_lock(
@@ -497,7 +724,18 @@ pub fn session_scope_lock(
             "Scope unlocked — returned to open discussion & brief intake",
         );
     }
-    storage(state.store.save_session_profile(&profile))
+    let saved = storage(state.store.save_session_profile(&profile))?;
+    sync_goal_lock_for_profile(
+        &state.store,
+        session_id,
+        &saved,
+        if locked {
+            "goal lock bound to locked session Scope & ROE"
+        } else {
+            "goal lock reset to unlocked discussion profile"
+        },
+    );
+    Ok(saved)
 }
 
 pub fn session_harness_control(
@@ -586,14 +824,22 @@ pub async fn session_import_brief(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
-    let (source_text, fetched_from_url) = if let Some(raw) = raw_clean {
-        (raw, false)
+    let (source_text, _fetched_from_url) = if let Some(raw) = raw_clean {
+        let clean = crate::runtime::inspect_brief_response(None, &raw)
+            .map_err(|(_, _, msg)| AppError::InvalidInput(msg))?;
+        (clean, false)
     } else if let Some(ref url) = url_clean {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err(AppError::InvalidInput(
                 "Program brief URL must start with http:// or https://".into(),
             ));
         }
+        let net_cfg = state
+            .config
+            .lock()
+            .map_err(|e| AppError::Config(format!("config lock poisoned: {e}")))?
+            .network
+            .clone();
         let fetcher = HttpRequestTool::with_options(ToolOptions {
             scope_in: Vec::new(),
             scope_out: Vec::new(),
@@ -601,6 +847,9 @@ pub async fn session_import_brief(
             allowed_methods: Some(vec!["GET".into()]),
             max_rps: Some(2),
             allow_network_write: false,
+            trusted_local_targets: net_cfg.trusted_local_targets,
+            allow_proxy: net_cfg.allow_proxy,
+            proxy_url: net_cfg.proxy_url,
             ..Default::default()
         });
         let result = fetcher
@@ -611,7 +860,13 @@ pub async fn session_import_brief(
             }))
             .await
             .map_err(|error| AppError::InvalidInput(format!("brief fetch failed: {error}")))?;
-        let text = result
+        if !result.ok {
+            return Err(AppError::InvalidInput(format!(
+                "brief fetch failed: {}",
+                redact(&result.output)
+            )));
+        }
+        let raw_response = result
             .structured
             .as_ref()
             .and_then(|v| v.get("capture"))
@@ -619,7 +874,9 @@ pub async fn session_import_brief(
             .and_then(|r| r.as_str())
             .map(str::to_string)
             .unwrap_or(result.output);
-        (text, true)
+        let body = crate::runtime::inspect_brief_response(result.structured.as_ref(), &raw_response)
+            .map_err(|(_, _, msg)| AppError::InvalidInput(msg))?;
+        (body, true)
     } else {
         return Err(AppError::InvalidInput(
             "Provide either a public program URL or brief text to import.".into(),
@@ -627,8 +884,9 @@ pub async fn session_import_brief(
     };
 
     let url_ref = url_clean.as_deref().unwrap_or("https://program.local/");
+    let plain_text = bugfound_engagement::brief_plain_text(&source_text);
     let extracted = bugfound_engagement::extract_profile_from_text(&source_text, url_ref);
-    let roe = bugfound_engagement::parse_roe(&source_text);
+    let roe = bugfound_engagement::parse_roe(&plain_text);
 
     let mut profile = storage(state.store.get_session_profile(session_id))?;
     if !extracted.engagement.trim().is_empty() && extracted.engagement != "unknown engagement" {
@@ -977,5 +1235,38 @@ mod tests {
             Ok(_) => panic!("tampered report must not be served"),
         }
         let _ = std::fs::remove_dir_all(file.parent().expect("temp dir"));
+    }
+
+    #[tokio::test]
+    async fn session_import_brief_parses_html_and_rejects_challenge_pages() {
+        let store = Store::open(":memory:").expect("store");
+        let session = store.create_session("brief-import").expect("session");
+        let state = test_state(store);
+
+        let challenge_err = session_import_brief(
+            &state,
+            &session.id,
+            BriefImportInput {
+                url: None,
+                raw_text: Some("<html><title>Just a moment...</title><body>Enable JavaScript and cookies to continue</body></html>".into()),
+            },
+        )
+        .await;
+        assert!(challenge_err.is_err());
+
+        let ok = session_import_brief(
+            &state,
+            &session.id,
+            BriefImportInput {
+                url: Some("https://security.example.com".into()),
+                raw_text: Some(
+                    "<html><head><title>Acme Security</title></head><body><h2>In Scope</h2><table><tr><td><code>*.acme.test</code></td><td>API</td></tr></table><h2>Out of Scope</h2><ul><li>legacy.acme.test</li></ul></body></html>".into(),
+                ),
+            },
+        )
+        .await
+        .expect("valid html brief should parse");
+        assert!(ok.profile.in_scope.contains(&"*.acme.test".to_string()));
+        assert!(ok.profile.out_of_scope.contains(&"legacy.acme.test".to_string()));
     }
 }

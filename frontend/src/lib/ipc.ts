@@ -151,8 +151,7 @@ export function settingsSave(
 
 export async function settingsSaveExtended(update: ExtendedSettingsUpdate): Promise<void> {
   if (!isTauriRuntime()) return webRuntime.settingsSaveExtended(update);
-  await settingsSave(update.baseUrl, update.apiKey, update.defaultModel);
-  await modeSet(update.mode);
+  return call<void>("settings_save_extended", { update });
 }
 
 export function engagementStart(

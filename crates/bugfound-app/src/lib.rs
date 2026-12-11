@@ -1,8 +1,8 @@
 use bugfound_desktop_core::dto::{
     AppError, AppResult, AppSnapshot, ApprovalSummary, AuditEventView, BriefImportInput,
-    BriefImportResult, BudgetStatus, EvidenceCaptureView, EvidenceDiffView, FindingSummary,
-    InvestigationView, ReplayRequestInput, ReplayResultView, ReportView, SessionProfilePatch,
-    SessionProfileView, SessionSummary, TimelineItem,
+    BriefImportResult, BudgetStatus, EvidenceCaptureView, EvidenceDiffView, ExtendedSettingsInput,
+    FindingSummary, InvestigationView, ReplayRequestInput, ReplayResultView, ReportView,
+    SessionProfilePatch, SessionProfileView, SessionSummary, TimelineItem,
 };
 use bugfound_desktop_core::runtime::{RuntimeEvent, RuntimeStatus};
 use bugfound_desktop_core::AppState;
@@ -309,6 +309,14 @@ fn settings_save(
 }
 
 #[tauri::command]
+fn settings_save_extended(
+    state: tauri::State<'_, AppState>,
+    update: ExtendedSettingsInput,
+) -> AppResult<()> {
+    bugfound_desktop_core::commands::settings_save_extended(&state, update)
+}
+
+#[tauri::command]
 fn engagement_start(
     state: tauri::State<'_, AppState>,
     url: String,
@@ -434,6 +442,7 @@ pub fn run() {
             pending_approvals,
             engagement_start,
             settings_save,
+            settings_save_extended,
             models_list,
             session_delete,
             session_create,

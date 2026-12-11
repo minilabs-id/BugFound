@@ -265,11 +265,6 @@ export function SettingsDialog({
           requestsPerMinute: numOrZero(rpm),
           maxTokens: numOrZero(maxTokens),
         },
-        scope: {
-          inScope: [],
-          outOfScope: [],
-          notes: "",
-        },
         network: {
           allowProxy,
           proxyUrl,

@@ -6,9 +6,12 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 toml.workspace = true
+bugfound-kernel-traits = { path = "../bugfound-kernel-traits" }
 bugfound-policy = { path = "../bugfound-policy" }
 bugfound-store = { path = "../bugfound-store" }
 bugfound-core = { path = "../bugfound-core" }

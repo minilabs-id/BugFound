@@ -289,6 +289,131 @@ pub struct ScopeRuleTrace {
     pub section: String,
 }
 
+fn strip_bullet_prefix(line: &str) -> &str {
+    let trimmed = line.trim();
+    for prefix in ["- ", "• ", "* ", "◦ ", "▪ "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix('-') {
+        if !rest.starts_with('-') {
+            return rest.trim();
+        }
+    }
+    // Strip numbered list prefix like "1. " or "2) "
+    let bytes = trimmed.as_bytes();
+    let mut digits = 0usize;
+    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    if digits > 0
+        && digits + 1 < bytes.len()
+        && matches!(bytes[digits], b'.' | b')')
+        && bytes[digits + 1].is_ascii_whitespace()
+    {
+        return trimmed[digits + 2..].trim();
+    }
+    trimmed
+}
+
+fn is_scope_pattern_candidate(candidate: &str) -> bool {
+    if candidate.is_empty()
+        || candidate.contains(char::is_whitespace)
+        || candidate.contains('<')
+        || candidate.contains('>')
+        || candidate.starts_with('[')
+        || candidate.ends_with('.')
+    {
+        return false;
+    }
+    if candidate == "*" {
+        return false;
+    }
+    if candidate.starts_with("http://") || candidate.starts_with("https://") {
+        return candidate.len() > 10 && candidate.contains('.');
+    }
+    if candidate.starts_with("*.") {
+        return candidate.len() > 3 && candidate[2..].contains('.');
+    }
+    if candidate.contains('/') {
+        let head = candidate.split('/').next().unwrap_or_default();
+        return head.contains('.') || head.contains(':');
+    }
+    if candidate.contains(':') {
+        return candidate.parse::<IpAddr>().is_ok()
+            || candidate
+                .rsplit_once(':')
+                .is_some_and(|(h, p)| h.contains('.') && p.chars().all(|c| c.is_ascii_digit()));
+    }
+    let parts: Vec<&str> = candidate.split('.').collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+}
+
+fn clean_annotated_candidate(raw: &str) -> &str {
+    let mut s = raw.trim().trim_matches(['`', '"', '\'']).trim();
+    // Handle Markdown table rows: `| *.example.com | Web |`
+    if s.starts_with('|') {
+        if let Some(first_cell) = s
+            .split('|')
+            .map(str::trim)
+            .find(|cell| !cell.is_empty())
+        {
+            s = first_cell.trim_matches(['`', '"', '\'']).trim();
+        }
+    }
+    // Strip trailing inline notes like ` (API)` or ` — web` or `,`
+    if let Some(pos) = s.find(" (") {
+        let head = s[..pos].trim();
+        if is_scope_pattern_candidate(head) {
+            s = head;
+        }
+    }
+    if let Some(pos) = s.find(" —") {
+        let head = s[..pos].trim();
+        if is_scope_pattern_candidate(head) {
+            s = head;
+        }
+    }
+    if let Some(pos) = s.find(" - ") {
+        let head = s[..pos].trim();
+        if is_scope_pattern_candidate(head) {
+            s = head;
+        }
+    }
+    s.trim_matches(['`', '"', '\'', ',', ';'])
+}
+
+fn extract_json_scope_candidate(line: &str) -> Option<String> {
+    let trimmed = line.trim().trim_end_matches(',');
+    let (key, val) = trimmed.split_once(':')?;
+    let key_clean = key.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    if !matches!(
+        key_clean.as_str(),
+        "asset_identifier"
+            | "asset"
+            | "target"
+            | "domain"
+            | "host"
+            | "hostname"
+            | "url"
+            | "endpoint"
+            | "in_scope"
+            | "out_of_scope"
+    ) {
+        return None;
+    }
+    let val_clean = val.trim().trim_matches(['"', '\'', '`', ',', ';']);
+    if is_scope_pattern_candidate(val_clean) {
+        Some(val_clean.to_string())
+    } else {
+        None
+    }
+}
+
 /// Parse with provenance. The legacy [`parse_scope_brief`] delegates here and
 /// discards the traces, giving one implementation of matching semantics.
 pub fn parse_scope_brief_traced(text: &str) -> (ScopeConfig, Vec<ScopeRuleTrace>) {
@@ -302,51 +427,70 @@ pub fn parse_scope_brief_traced(text: &str) -> (ScopeConfig, Vec<ScopeRuleTrace>
         if line.is_empty() {
             continue;
         }
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("out of scope") || lower.contains("out-of-scope") {
+        // Skip Markdown table separator lines like `|---|---|`
+        let stripped_bars = line.trim_matches(['|', ' ', ':', '-']);
+        if stripped_bars.is_empty() && line.contains('-') {
+            continue;
+        }
+        let heading_clean = line.trim_start_matches('#').trim();
+        let lower = heading_clean.to_ascii_lowercase();
+        if lower.contains("out of scope")
+            || lower.contains("out-of-scope")
+            || lower == "exclusions"
+            || lower == "excluded targets"
+            || lower == "prohibited"
+            || lower.starts_with("out_of_scope:")
+        {
             out_section = true;
             continue;
         }
-        if lower.contains("in scope") || lower.contains("in-scope") {
+        if lower.contains("in scope")
+            || lower.contains("in-scope")
+            || lower == "eligible targets"
+            || lower == "target scope"
+            || lower.starts_with("in_scope:")
+        {
             out_section = false;
             continue;
         }
-        if let Some(value) = line
+        if let Some(value) = heading_clean
             .strip_prefix("Program:")
-            .or_else(|| line.strip_prefix("Engagement:"))
+            .or_else(|| heading_clean.strip_prefix("Engagement:"))
         {
-            scope.engagement = Some(value.trim().to_string());
+            let name = value.trim();
+            if !name.is_empty() {
+                scope.engagement = Some(name.to_string());
+            }
             continue;
         }
-        let candidate = line
-            .strip_prefix("- ")
-            .or_else(|| line.strip_prefix('-'))
-            .unwrap_or(line)
-            .trim();
-        let looks_like_pattern = !candidate.is_empty()
-            && !candidate.contains(char::is_whitespace)
-            && (candidate.starts_with("*.")
-                || candidate.contains('.')
-                || candidate.contains('/')
-                || candidate.contains(':'));
-        if looks_like_pattern {
+        let stripped_bullet = strip_bullet_prefix(line);
+        let candidate = clean_annotated_candidate(stripped_bullet);
+        let extracted_candidate = if is_scope_pattern_candidate(candidate) {
+            Some(candidate.to_string())
+        } else {
+            extract_json_scope_candidate(line)
+        };
+        if let Some(pattern) = extracted_candidate {
             let kind = if out_section { "scope_out" } else { "scope_in" };
-            if out_section {
-                scope.out_of_scope.push(candidate.to_string());
+            let target_list = if out_section {
+                &mut scope.out_of_scope
             } else {
-                scope.in_scope.push(candidate.to_string());
+                &mut scope.in_scope
+            };
+            if !target_list.iter().any(|existing| existing == &pattern) {
+                target_list.push(pattern.clone());
+                traces.push(ScopeRuleTrace {
+                    kind,
+                    value: pattern,
+                    quote: line.to_string(),
+                    section: if out_section {
+                        "Out of scope"
+                    } else {
+                        "In scope"
+                    }
+                    .to_string(),
+                });
             }
-            traces.push(ScopeRuleTrace {
-                kind,
-                value: candidate.to_string(),
-                quote: line.to_string(),
-                section: if out_section {
-                    "Out of scope"
-                } else {
-                    "In scope"
-                }
-                .to_string(),
-            });
             continue;
         }
         if !out_section {
@@ -534,8 +678,11 @@ impl PolicyEngine {
             );
         }
 
-        // 3) exec/network/network-write/intrusive require elevated trust
-        let elevated = matches!(risk, "exec" | "network" | "network-write" | "intrusive");
+        // 3) exec/write/network/network-write/intrusive require elevated trust
+        let elevated = matches!(
+            risk,
+            "exec" | "write" | "network" | "network-write" | "intrusive"
+        );
 
         match self.cfg.mode {
             Mode::Ask => {
@@ -1037,5 +1184,45 @@ mod provenance_tests {
             target: Some("https://example.com/data".into()),
         });
         assert_eq!(d, Decision::Allow, "{reason}");
+    }
+
+    #[test]
+    fn write_risk_requires_approval_in_ask_mode() {
+        let p = PolicyEngine::new(PolicyConfig::default());
+        let (d, _) = p.evaluate(&ActionRequest {
+            tool: "intake_lock_scope".into(),
+            risk: "write".into(),
+            target: None,
+        });
+        assert_eq!(d, Decision::Ask);
+    }
+
+    #[test]
+    fn scope_brief_parser_handles_markdown_tables_bullets_and_annotations() {
+        let brief = "\
+## In Scope
+| Asset | Type |
+|---|---|
+| `*.app.example.com` | Web |
+* https://api.example.com/v1 (Public REST API)
+1. portal.example.com — customer portal
+
+### Out of Scope
+• admin.example.com (Internal)
+\"asset_identifier\": \"legacy.example.com\"
+";
+        let scope = parse_scope_brief(brief);
+        assert_eq!(
+            scope.in_scope,
+            vec![
+                "*.app.example.com",
+                "https://api.example.com/v1",
+                "portal.example.com"
+            ]
+        );
+        assert_eq!(
+            scope.out_of_scope,
+            vec!["admin.example.com", "legacy.example.com"]
+        );
     }
 }

@@ -37,6 +37,96 @@ pub struct ClassifiedLine<'a> {
     pub rule_id: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoeConstraint {
+    RequiredHeader { name: String, value: String },
+    RateLimitRps(u64),
+    ConcurrencyLimit(usize),
+    TestAccountHint(String),
+}
+
+pub fn extract_roe_constraints(text: &str) -> Vec<RoeConstraint> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+
+        // Required headers such as `X-Bug-Bounty: researcher` or `User-Agent: ...`
+        for header_name in ["x-bug-bounty", "x-hackerone", "user-agent"] {
+            if let Some(pos) = lower.find(header_name) {
+                let after = &line[pos + header_name.len()..];
+                if let Some(rest) = after.trim_start().strip_prefix(':') {
+                    let val = rest
+                        .split([';', ','])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+                    if !val.is_empty() && !val.contains(' ') {
+                        let canonical_name = match header_name {
+                            "x-bug-bounty" => "X-Bug-Bounty",
+                            "x-hackerone" => "X-HackerOne",
+                            _ => "User-Agent",
+                        };
+                        let item = RoeConstraint::RequiredHeader {
+                            name: canonical_name.to_string(),
+                            value: val.to_string(),
+                        };
+                        if !out.contains(&item) {
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Requests per second patterns: e.g. `5 req/s`, `max 10 rps`, `3 requests per second`
+        let tokens: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '/')
+            .filter(|t| !t.is_empty())
+            .collect();
+        for (idx, tok) in tokens.iter().enumerate() {
+            if let Ok(num) = tok.parse::<u64>() {
+                if num > 0 && num <= 1000 {
+                    let next = tokens.get(idx + 1).copied().unwrap_or("");
+                    let next2 = tokens.get(idx + 2).copied().unwrap_or("");
+                    let next3 = tokens.get(idx + 3).copied().unwrap_or("");
+                    if matches!(next, "rps" | "req/s" | "reqs/s")
+                        || (next == "requests" && next2 == "per" && next3 == "second")
+                    {
+                        let item = RoeConstraint::RateLimitRps(num);
+                        if !out.contains(&item) {
+                            out.push(item);
+                        }
+                    } else if matches!(next, "concurrent" | "threads" | "workers") {
+                        let item = RoeConstraint::ConcurrencyLimit(num as usize);
+                        if !out.contains(&item) {
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Test account rules / safe email conventions
+        if lower.contains("@bugcrowdninja.com")
+            || lower.contains("@wearehackerone.com")
+            || lower.contains("test account")
+            || lower.contains("only test accounts you own")
+        {
+            let hint: String = line.chars().take(180).collect();
+            let item = RoeConstraint::TestAccountHint(hint);
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
 fn tokenize(text: &str) -> Vec<String> {
     text.to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -435,5 +525,23 @@ mod tests {
         assert_eq!(classified.class, BriefLineClass::ActionableTechnical);
         assert_eq!(classified.rule_id, "operational_marker");
         assert!(is_abortable(classified.class, false));
+    }
+
+    #[test]
+    fn extract_roe_constraints_parses_headers_rates_and_accounts() {
+        let brief = "\
+            Include header X-Bug-Bounty: team-alpha on all requests.\n\
+            Maximum 5 requests per second and 2 concurrent workers.\n\
+            Use @wearehackerone.com test accounts you own.\n";
+        let constraints = extract_roe_constraints(brief);
+        assert!(constraints.contains(&RoeConstraint::RequiredHeader {
+            name: "X-Bug-Bounty".into(),
+            value: "team-alpha".into(),
+        }));
+        assert!(constraints.contains(&RoeConstraint::RateLimitRps(5)));
+        assert!(constraints.contains(&RoeConstraint::ConcurrencyLimit(2)));
+        assert!(constraints
+            .iter()
+            .any(|c| matches!(c, RoeConstraint::TestAccountHint(h) if h.contains("@wearehackerone.com"))));
     }
 }

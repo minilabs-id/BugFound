@@ -318,13 +318,17 @@ pub fn sanitize_model_tokens(text: &str) -> String {
 /// Neutralize delimiters that would let wrapped tool bytes break out of the
 /// `<untrusted_tool_output>` envelope or impersonate a conversation role. The
 /// replacements are inert text, and benign output is returned byte-identical.
-fn neutralize_envelope(text: &str) -> String {
+pub fn neutralize_envelope(text: &str) -> String {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
         [
             (
                 r"(?i)</\s*untrusted_tool_output\s*>",
                 "<\\/untrusted_tool_output>",
+            ),
+            (
+                r"(?i)</\s*untrusted_brief_metadata\s*>",
+                "<\\/untrusted_brief_metadata>",
             ),
             (r"(?i)\[\s*system\s*\]", "[system]"),
             (r"(?i)\[\s*assistant\s*\]", "[assistant]"),
@@ -744,6 +748,42 @@ pub fn steer(store: &Store, session_id: &str, text: &str) -> Result<String> {
     enqueue_prompt(store, session_id, text, true)
 }
 
+/// Canonical JSON representation of authorization scope bound into v2 goal locks.
+pub fn canonical_scope_context_json(scope: &bugfound_policy::ScopeConfig) -> String {
+    let mut in_scope = scope.in_scope.clone();
+    let mut out_of_scope = scope.out_of_scope.clone();
+    in_scope.sort();
+    out_of_scope.sort();
+    serde_json::json!({
+        "in_scope": in_scope,
+        "out_of_scope": out_of_scope,
+        "engagement": scope.engagement,
+        "notes": scope.notes,
+    })
+    .to_string()
+}
+
+/// Re-compute and persist the v2 goal/scope lock for a session after an
+/// operator-authorized Scope & ROE profile change or lock transition.
+pub fn sync_session_goal_lock(
+    store: &Store,
+    session_id: &str,
+    scope: &bugfound_policy::ScopeConfig,
+    reason: &str,
+) -> Result<()> {
+    let Some(session) = store.get_session(session_id)? else {
+        return Ok(());
+    };
+    let context = canonical_scope_context_json(scope);
+    let digest = format!(
+        "{GOAL_LOCK_V2_PREFIX}{}",
+        digest_goal_and_context(&session.goal, Some(&context))
+    );
+    store.set_goal_lock(session_id, &digest)?;
+    let _ = store.add_event(session_id, "info", "goal_lock.relocked", reason);
+    Ok(())
+}
+
 /// Usage inherited from a parent session when a child runner starts. Only
 /// plain counters and an opaque parent id live here; domain vocabulary stays
 /// outside the core (ADR-001).
@@ -1145,18 +1185,7 @@ impl Runner {
     /// Canonical scope bytes bound into the goal lock. Sorting the lists keeps
     /// harmless reordering from looking like an authorization drift.
     fn scope_context_json(&self) -> String {
-        let scope = self.policy.config().scope.clone();
-        let mut in_scope = scope.in_scope;
-        let mut out_of_scope = scope.out_of_scope;
-        in_scope.sort();
-        out_of_scope.sort();
-        serde_json::json!({
-            "in_scope": in_scope,
-            "out_of_scope": out_of_scope,
-            "engagement": scope.engagement,
-            "notes": scope.notes,
-        })
-        .to_string()
+        canonical_scope_context_json(&self.policy.config().scope)
     }
 
     /// Single source of truth for both writing and checking the goal lock.
@@ -1561,7 +1590,7 @@ impl Runner {
             coordinator.finish(session_id, execution::ExecutionState::Idle);
         }
         let from: &[&str] = match state {
-            "running" => &["idle", "waiting_approval", "interrupted"],
+            "running" => &["idle", "waiting_approval", "interrupted", "completed"],
             "waiting_approval" => &["running"],
             _ => &["running", "waiting_approval"],
         };
@@ -1800,7 +1829,44 @@ impl Runner {
         let _ = self
             .store
             .clear_session_flag(session_id, STOP_REQUESTED_FLAG);
+        execution::ExecutionCoordinator::global().clear_cancel(session_id);
+
+        let prior_messages = self.store.list_messages(session_id)?;
+        if prior_messages.is_empty() && self.store.get_goal_lock(session_id)?.is_none() {
+            let lock = self.expected_goal_lock(&session.goal);
+            self.store.set_goal_lock(session_id, &lock)?;
+            self.log_event(
+                session_id,
+                "info",
+                "goal_lock.initialized",
+                "initialized v2 goal/scope lock for session",
+            );
+        }
+        if prior_messages.is_empty() {
+            if let Some(mut system_prompt) = self.effective_system_prompt() {
+                if let Some(extra) = self.domain.additional_system_prompt() {
+                    system_prompt.push(' ');
+                    system_prompt.push_str(&extra);
+                }
+                let _ = self.store.add_message(session_id, "system", &system_prompt);
+            }
+        }
+        if session.owner_id.as_deref() != Some(self.owner_id.as_str()) {
+            self.acquire_claim(session_id)?;
+            self.transition(
+                session_id,
+                "running",
+                "info",
+                "session.running",
+                "chat turn started",
+            );
+        }
+
         self.store.add_message(session_id, "user", text)?;
+        let had_model = session
+            .model
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty());
         let model = match session.model.filter(|model| !model.trim().is_empty()) {
             Some(model) => model,
             None => {
@@ -1808,6 +1874,9 @@ impl Runner {
                     .await??
             }
         };
+        if !had_model {
+            let _ = self.store.set_session_model(session_id, &model);
+        }
         let outcome = self.run_loop(session_id, &model, delta_tx).await;
         self.finish_conversation_on_error(session_id, outcome)
     }
@@ -1858,6 +1927,15 @@ impl Runner {
     }
 
     pub async fn resume_session(&self, session_id: &str, decision: &str) -> Result<String> {
+        self.resume_session_stream(session_id, decision, None).await
+    }
+
+    pub async fn resume_session_stream(
+        &self,
+        session_id: &str,
+        decision: &str,
+        delta_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<String> {
         // opportunistic stale sweep (emits events)
         let _ = self.recover_stale_sessions();
 
@@ -1950,7 +2028,7 @@ impl Runner {
 
         let outcome = match approval {
             Some(approval) => {
-                self.resume_after_approval(session_id, &model, &approval, decision)
+                self.resume_after_approval(session_id, &model, &approval, decision, delta_tx)
                     .await
             }
             None => {
@@ -1960,7 +2038,7 @@ impl Runner {
                     "session.resumed_snapshot",
                     "resuming interrupted session from durable history",
                 );
-                self.run_loop(session_id, &model, None).await
+                self.run_loop(session_id, &model, delta_tx).await
             }
         };
 
@@ -2352,6 +2430,7 @@ impl Runner {
         model: &str,
         approval: &Approval,
         decision: &str,
+        delta_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> Result<String> {
         let approved = decision.eq_ignore_ascii_case("approve");
         if approved {
@@ -2529,7 +2608,7 @@ impl Runner {
                 )?;
             }
         }
-        self.run_loop(session_id, model, None).await
+        self.run_loop(session_id, model, delta_tx).await
     }
 
     /// Best-effort: find the tool_call_id for the pending/last tool call of given name
@@ -2658,7 +2737,30 @@ impl Runner {
             info!(step, session=%session_id, "runner step");
             self.log_event(session_id, "debug", "step.start", &format!("step={step}"));
 
-            let history = self.store.list_messages(session_id)?;
+            let mut history = self.store.list_messages(session_id)?;
+            if let Some(mut live_prompt) = self.effective_system_prompt() {
+                if let Some(extra) = self.domain.additional_system_prompt() {
+                    live_prompt.push(' ');
+                    live_prompt.push_str(&extra);
+                }
+                if let Some(first) = history.first_mut().filter(|m| m.role == "system") {
+                    first.content = live_prompt;
+                } else {
+                    history.insert(
+                        0,
+                        bugfound_store::Message {
+                            id: "live-system".into(),
+                            session_id: session_id.to_string(),
+                            role: "system".into(),
+                            content: live_prompt,
+                            tool_call_id: None,
+                            tool_calls_json: None,
+                            name: None,
+                            created_at: None,
+                        },
+                    );
+                }
+            }
             let history_len = history.len();
             let msgs = Self::build_llm_messages(history);
             if msgs.len() < history_len {
@@ -3226,6 +3328,7 @@ mod tests {
             tool_call_id: tool_call_id.map(str::to_string),
             tool_calls_json: None,
             name: None,
+            created_at: None,
         }
     }
 

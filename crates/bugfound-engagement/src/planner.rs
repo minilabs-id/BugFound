@@ -56,13 +56,55 @@ impl LlmPlanner {
         )
     }
 
-    /// Parse model output defensively. Only objects with a non-empty
-    /// `technique_id` are considered; everything else is ignored.
+    /// Parse model output defensively. Strips optional markdown code fences,
+    /// extracts embedded JSON arrays/objects if surrounded by commentary, and
+    /// accepts either `[...]` or `{"steps":[...]}`. Only objects with a
+    /// non-empty `technique_id` are considered; everything else fails closed.
     fn parse(content: &str) -> Vec<(String, String)> {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
+        let trimmed = content.trim();
+        let unfenced = if let Some(start) = trimmed.find("```") {
+            let after_fence = &trimmed[start + 3..];
+            let body_start = after_fence
+                .find('\n')
+                .map(|idx| idx + 1)
+                .unwrap_or(0);
+            let body = &after_fence[body_start..];
+            if let Some(end) = body.rfind("```") {
+                body[..end].trim()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+
+        let parse_value = serde_json::from_str::<serde_json::Value>(unfenced).ok().or_else(|| {
+            let start_arr = unfenced.find('[');
+            let start_obj = unfenced.find('{');
+            let (open_ch, close_ch, start) = match (start_arr, start_obj) {
+                (Some(a), Some(o)) if o < a => ('{', '}', o),
+                (Some(a), _) => ('[', ']', a),
+                (None, Some(o)) => ('{', '}', o),
+                (None, None) => return None,
+            };
+            let slice = &unfenced[start..];
+            let end = slice.rfind(close_ch)?;
+            if close_ch == '}' && !slice[..=end].contains('{') {
+                return None;
+            }
+            if open_ch == '[' && !slice[..=end].contains('[') {
+                return None;
+            }
+            serde_json::from_str::<serde_json::Value>(&slice[..=end]).ok()
+        });
+
+        let Some(value) = parse_value else {
             return Vec::new();
         };
-        let Some(array) = value.as_array() else {
+        let Some(array) = value
+            .as_array()
+            .or_else(|| value.get("steps").and_then(serde_json::Value::as_array))
+        else {
             return Vec::new();
         };
         array
@@ -76,6 +118,7 @@ impl LlmPlanner {
                     .get("target")
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
+                    .trim()
                     .to_string();
                 Some((technique, target))
             })
@@ -272,5 +315,20 @@ mod tests {
         );
         assert_eq!(steps[0].playbook_id, "custom-extra");
         assert_eq!(steps[0].catalog_version, "custom-catalog-1");
+    }
+
+    #[test]
+    fn llm_planner_parses_fenced_prose_and_steps_envelope() {
+        let fenced = "```json\n[{\"technique_id\":\"wstg-info\",\"target\":\"example.test\"}]\n```";
+        assert_eq!(
+            LlmPlanner::parse(fenced),
+            vec![("wstg-info".into(), "example.test".into())]
+        );
+
+        let wrapped = "Here are the next steps:\n{\"steps\":[{\"technique_id\":\"wstg-info\",\"target\":\"app.example.test\"},{\"technique_id\":\"  \",\"target\":\"bad.test\"}]}\nUse them carefully.";
+        assert_eq!(
+            LlmPlanner::parse(wrapped),
+            vec![("wstg-info".into(), "app.example.test".into())]
+        );
     }
 }

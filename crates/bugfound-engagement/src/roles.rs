@@ -75,7 +75,7 @@ pub fn role_profile(id: RoleId) -> RoleProfile {
             ],
             max_steps: 8,
             max_tool_calls: 8,
-            max_tools: 5,
+            max_tools: 12,
         },
         RoleId::Recon => RoleProfile {
             id,
@@ -94,7 +94,7 @@ pub fn role_profile(id: RoleId) -> RoleProfile {
             ],
             max_steps: 12,
             max_tool_calls: 16,
-            max_tools: 5,
+            max_tools: 12,
         },
         RoleId::Research => RoleProfile {
             id,
@@ -108,7 +108,7 @@ pub fn role_profile(id: RoleId) -> RoleProfile {
             ],
             max_steps: 8,
             max_tool_calls: 8,
-            max_tools: 5,
+            max_tools: 8,
         },
         RoleId::Testing => RoleProfile {
             id,
@@ -134,7 +134,7 @@ pub fn role_profile(id: RoleId) -> RoleProfile {
             ],
             max_steps: 10,
             max_tool_calls: 10,
-            max_tools: 5,
+            max_tools: 10,
         },
         RoleId::Report => RoleProfile {
             id,
@@ -290,6 +290,26 @@ mod tests {
             let scoped = build_role_tools(&base, role);
             let actual: Vec<String> = scoped.specs().into_iter().map(|s| s.name).collect();
             assert_eq!(actual, expected, "{role:?} should inherit the whole base");
+        }
+    }
+
+    #[test]
+    fn explicit_role_allowlists_are_not_truncated_by_max_tools() {
+        for role in [
+            RoleId::ProgramIntel,
+            RoleId::Recon,
+            RoleId::Research,
+            RoleId::Verification,
+        ] {
+            let profile = role_profile(role);
+            let base = base_with(profile.allow_tools);
+            let scoped = build_role_tools(&base, role);
+            for name in profile.allow_tools {
+                assert!(
+                    has(&scoped, name),
+                    "{role:?} allow-listed tool {name} was truncated by max_tools"
+                );
+            }
         }
     }
 }

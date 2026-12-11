@@ -3277,28 +3277,146 @@ pub(crate) fn is_login_page(requested: &str, final_url: &str) -> bool {
             .any(|marker| lower.contains(marker))
 }
 
-/// Strip HTML to readable text while keeping list/bullet boundaries so the
-/// scope heuristic can still recognise `-` and `*.` lines.
+fn extract_embedded_json_scripts(html: &str) -> Vec<String> {
+    let script_re = Regex::new(
+        r#"(?is)<script\b[^>]*\b(?:id\s*=\s*["']__NEXT_DATA__["']|type\s*=\s*["']application/(?:ld\+)?json["'])[^>]*>(.*?)</script\s*>"#,
+    )
+    .unwrap();
+    let mut lines = Vec::new();
+    for caps in script_re.captures_iter(html) {
+        let raw = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        if raw.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(raw) {
+            collect_json_scope_lines(&val, &mut lines, 0);
+        }
+    }
+    lines
+}
+
+fn collect_json_scope_lines(val: &Value, out: &mut Vec<String>, depth: usize) {
+    if depth > 8 || out.len() >= 120 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "in_scope" | "inscope" | "eligible" | "targets" | "scopes"
+                ) {
+                    out.push("In scope:".to_string());
+                } else if matches!(
+                    kl.as_str(),
+                    "out_of_scope" | "outofscope" | "excluded" | "exclusions"
+                ) {
+                    out.push("Out of scope:".to_string());
+                }
+                match v {
+                    Value::String(s)
+                        if matches!(
+                            kl.as_str(),
+                            "asset_identifier"
+                                | "asset"
+                                | "target"
+                                | "domain"
+                                | "host"
+                                | "hostname"
+                                | "url"
+                                | "endpoint"
+                        ) =>
+                    {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && !trimmed.contains(char::is_whitespace) {
+                            out.push(format!("- {trimmed}"));
+                        }
+                    }
+                    Value::String(s)
+                        if matches!(kl.as_str(), "name" | "title" | "program_name")
+                            && !s.trim().is_empty() =>
+                    {
+                        out.push(format!("Program: {}", s.trim()));
+                    }
+                    Value::Array(items)
+                        if matches!(
+                            kl.as_str(),
+                            "in_scope" | "inscope" | "out_of_scope" | "outofscope" | "domains"
+                        ) =>
+                    {
+                        for item in items {
+                            if let Some(s) = item.as_str() {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty() && !trimmed.contains(char::is_whitespace) {
+                                    out.push(format!("- {trimmed}"));
+                                }
+                            } else {
+                                collect_json_scope_lines(item, out, depth + 1);
+                            }
+                        }
+                    }
+                    _ => collect_json_scope_lines(v, out, depth + 1),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_json_scope_lines(item, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Strip HTML to readable text while keeping list/bullet/table boundaries and
+/// embedded Next.js/JSON-LD brief data so scope extraction works on modern sites.
 pub(crate) fn html_to_text(html: &str) -> String {
-    let clean =
-        Regex::new(r"(?is)<(?:script|style|noscript)\b[^>]*>.*?</(?:script|style|noscript)\s*>")
-            .unwrap()
-            .replace_all(html, "\n");
-    let with_breaks = Regex::new(
-        r"(?i)<br\s*/?>|</(p|div|li|ul|ol|tr|td|th|h[1-6]|section|article|header|footer|table)\s*>",
+    let mut prefix_lines = Vec::new();
+    if let Some(caps) = Regex::new(r"(?is)<title\b[^>]*>(.*?)</title\s*>")
+        .unwrap()
+        .captures(html)
+    {
+        let title = decode_entities(caps.get(1).map(|m| m.as_str()).unwrap_or(""))
+            .trim()
+            .to_string();
+        if !title.is_empty() && title.len() <= 140 {
+            prefix_lines.push(format!("Program: {title}"));
+        }
+    }
+    let embedded_lines = extract_embedded_json_scripts(html);
+
+    let without_comments = Regex::new(r"(?s)<!--.*?-->")
+        .unwrap()
+        .replace_all(html, " ");
+    let clean = Regex::new(
+        r"(?is)<(?:script|style|noscript|svg)\b[^>]*>.*?</(?:script|style|noscript|svg)\s*>",
     )
     .unwrap()
-    .replace_all(&clean, "\n");
+    .replace_all(&without_comments, "\n");
+    let with_cells = Regex::new(r"(?i)</(?:td|th)\s*>")
+        .unwrap()
+        .replace_all(&clean, " | ");
+    let with_breaks = Regex::new(
+        r"(?i)<br\s*/?>|</(p|div|li|ul|ol|tr|h[1-6]|section|article|header|footer|table)\s*>",
+    )
+    .unwrap()
+    .replace_all(&with_cells, "\n");
     let stripped = Regex::new(r"(?s)<[^>]*>")
         .unwrap()
         .replace_all(&with_breaks, " ");
     let decoded = decode_entities(&stripped);
-    decoded
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+
+    let mut lines: Vec<String> = prefix_lines;
+    lines.extend(
+        decoded
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string),
+    );
+    lines.extend(embedded_lines);
+    lines.join("\n")
 }
 
 pub(crate) fn decode_entities(input: &str) -> String {
@@ -3310,22 +3428,34 @@ pub(crate) fn decode_entities(input: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
+        .replace("&#42;", "*")
+        .replace("&#x2a;", "*")
+        .replace("&#x2A;", "*")
+        .replace("&#47;", "/")
+        .replace("&#x2f;", "/")
+        .replace("&#x2F;", "/")
+        .replace("&ndash;", "-")
+        .replace("&mdash;", "—")
+        .replace("&bull;", "•")
 }
 
-// ---------------------------------------------------------------------------
-// Profile extraction
-// ---------------------------------------------------------------------------
+/// Convert HTML program briefs (including `<title>`, tables, and embedded
+/// `__NEXT_DATA__`/JSON-LD scope objects) to plain text; returns non-HTML text
+/// as-is so ROE and scope parsers operate on clean visible lines.
+pub fn brief_plain_text(text: &str) -> String {
+    if text.contains('<') && text.contains('>') {
+        html_to_text(text)
+    } else {
+        text.to_string()
+    }
+}
 
 /// Deterministic, offline extraction of an [`EngagementProfile`] from brief
 /// text (raw HTML is accepted too). Scans in-scope/out-of-scope sections and
 /// `-` or `*.` bullet lines. An empty `scope.in_scope` is the caller's signal
 /// to fail closed.
 pub fn extract_profile_from_text(text: &str, url: &str) -> EngagementProfile {
-    let plain = if text.contains('<') && text.contains('>') {
-        html_to_text(text)
-    } else {
-        text.to_string()
-    };
+    let plain = brief_plain_text(text);
     let mut scope = bugfound_policy::parse_scope_brief(&plain);
     expand_relative_scope_patterns(&mut scope, Some(url));
     scope.in_scope = scope
@@ -8093,5 +8223,34 @@ mod r12_tests {
         let rows = store.list_coverage("s").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, "covered");
+    }
+
+    #[test]
+    fn extract_profile_parses_html_tables_entities_and_next_data() {
+        let html = r#"<!doctype html>
+        <html>
+          <head><title>Cake Security</title></head>
+          <body>
+            <h2>In Scope</h2>
+            <table>
+              <tr><td>&#42;.clockify.me</td><td>Web</td></tr>
+            </table>
+            <script id="__NEXT_DATA__" type="application/json">
+              {"props":{"pageProps":{"out_of_scope":[{"asset_identifier":"status.clockify.me"}]}}}
+            </script>
+          </body>
+        </html>"#;
+        let profile = extract_profile_from_text(html, "https://security.cake.com/");
+        assert_eq!(profile.engagement, "Cake Security");
+        assert!(profile
+            .scope
+            .in_scope
+            .iter()
+            .any(|v| v == "*.clockify.me"));
+        assert!(profile
+            .scope
+            .out_of_scope
+            .iter()
+            .any(|v| v == "status.clockify.me"));
     }
 }

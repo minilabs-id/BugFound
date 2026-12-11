@@ -98,11 +98,11 @@ export function Composer({
                 <button
                   className="button small composer-start-btn"
                   type="button"
-                  title={`Import public brief from ${detectedUrl}`}
+                  title={`Start a brief-intake session directly from ${detectedUrl} (or press Enter to discuss with the agent first)`}
                   onClick={onStartEngagement}
                 >
                   <Icon name="globe" size={14} />
-                  <span>Import brief</span>
+                  <span>Quick brief</span>
                 </button>
               )}
               <button

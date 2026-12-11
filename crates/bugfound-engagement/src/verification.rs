@@ -217,6 +217,43 @@ impl Verification {
     }
 }
 
+/// Structured proof for `OracleOutcome::StateDelta` (e.g. BOLA/IDOR cross-account
+/// response divergence backed by Evidence Vault captures).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateDeltaProof {
+    pub baseline_status: u16,
+    pub replay_status: u16,
+    pub length_delta: i64,
+    #[serde(default)]
+    pub leaked_marker: Option<String>,
+    #[serde(default)]
+    pub cross_account_diff: bool,
+}
+
+/// Structured proof for `OracleOutcome::Timing` (paired baseline vs payload vs benign control).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimingStatsProof {
+    pub baseline_median_ms: u64,
+    pub payload_median_ms: u64,
+    pub control_median_ms: u64,
+    pub sample_count: usize,
+}
+
+/// Structured proof for `OracleOutcome::BrowserDeferred` (DOM execution sink + canary match).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserDomProof {
+    pub canary: String,
+    pub dom_sink: String,
+    pub console_or_alert_observed: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeterministicEvidence {
+    pub state_delta: Option<StateDeltaProof>,
+    pub timing: Option<TimingStatsProof>,
+    pub browser_dom: Option<BrowserDomProof>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Verifier;
 
@@ -295,6 +332,142 @@ impl Verifier {
             },
             reason: "deterministic oracle with paired control".into(),
             ..base
+        }
+    }
+
+    /// Promote with explicit deterministic structured proofs for StateDelta,
+    /// Timing, and BrowserDom oracles while keeping bare calls without proofs
+    /// inconclusive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_with_evidence(
+        &self,
+        oracle: OracleOutcome,
+        control: ControlOutcome,
+        catalog_version: &str,
+        tlp_label: &str,
+        counterevidence: &str,
+        oob: &dyn OobOracle,
+        interaction_key: &str,
+        roe_ok: bool,
+        evidence: &DeterministicEvidence,
+    ) -> Verification {
+        let base = Verification {
+            verdict: Verdict::Observed,
+            confidence: Confidence::Unknown,
+            oracle: oracle.as_str().into(),
+            catalog_version: catalog_version.to_string(),
+            tlp_label: tlp_label.to_string(),
+            counterevidence: counterevidence.to_string(),
+            reason: String::new(),
+        };
+        if control == ControlOutcome::RuledOut {
+            return Verification {
+                verdict: Verdict::Rejected,
+                reason: "paired negative control ruled the candidate out".into(),
+                ..base
+            };
+        }
+        if !roe_ok {
+            return Verification {
+                verdict: Verdict::Rejected,
+                reason: "rules of engagement deny this finding".into(),
+                ..base
+            };
+        }
+        if control == ControlOutcome::Missing {
+            return Verification {
+                verdict: Verdict::Inconclusive,
+                reason: "paired control missing".into(),
+                ..base
+            };
+        }
+
+        let confidence = if counterevidence.trim().is_empty() {
+            Confidence::Reasonable
+        } else {
+            Confidence::Confirmed
+        };
+
+        match oracle {
+            OracleOutcome::StateDelta => {
+                let proven = evidence.state_delta.as_ref().is_some_and(|sd| {
+                    sd.cross_account_diff
+                        || sd.baseline_status != sd.replay_status
+                        || sd.length_delta.abs() >= 64
+                        || sd
+                            .leaked_marker
+                            .as_deref()
+                            .is_some_and(|m| !m.trim().is_empty())
+                });
+                if proven {
+                    Verification {
+                        verdict: Verdict::Proven,
+                        confidence,
+                        reason: "deterministic state-delta proof with paired control".into(),
+                        ..base
+                    }
+                } else {
+                    Verification {
+                        verdict: Verdict::Inconclusive,
+                        reason: "state_delta oracle requires authoritative StateDeltaProof".into(),
+                        ..base
+                    }
+                }
+            }
+            OracleOutcome::Timing => {
+                let proven = evidence.timing.as_ref().is_some_and(|t| {
+                    t.sample_count >= 5
+                        && t.baseline_median_ms > 0
+                        && t.payload_median_ms >= t.baseline_median_ms.saturating_mul(3)
+                        && t.payload_median_ms >= t.baseline_median_ms.saturating_add(1500)
+                        && t.control_median_ms < t.payload_median_ms / 2
+                });
+                if proven {
+                    Verification {
+                        verdict: Verdict::Proven,
+                        confidence,
+                        reason: "deterministic paired timing proof".into(),
+                        ..base
+                    }
+                } else {
+                    Verification {
+                        verdict: Verdict::Inconclusive,
+                        reason: "timing oracle requires >=5 paired samples with clear delta".into(),
+                        ..base
+                    }
+                }
+            }
+            OracleOutcome::BrowserDeferred => {
+                let proven = evidence.browser_dom.as_ref().is_some_and(|b| {
+                    b.console_or_alert_observed
+                        && !b.canary.trim().is_empty()
+                        && !b.dom_sink.trim().is_empty()
+                });
+                if proven {
+                    Verification {
+                        verdict: Verdict::Proven,
+                        confidence,
+                        reason: "deterministic browser DOM canary execution proof".into(),
+                        ..base
+                    }
+                } else {
+                    Verification {
+                        verdict: Verdict::Inconclusive,
+                        reason: "browser oracle requires observed DOM sink & canary proof".into(),
+                        ..base
+                    }
+                }
+            }
+            _ => self.decide(
+                oracle,
+                control,
+                catalog_version,
+                tlp_label,
+                counterevidence,
+                oob,
+                interaction_key,
+                roe_ok,
+            ),
         }
     }
 
@@ -507,5 +680,92 @@ mod tests {
             );
             assert_eq!(verification.verdict, Verdict::Inconclusive);
         }
+    }
+
+    #[test]
+    fn structured_proofs_promote_only_when_complete() {
+        let state_ok = Verifier.decide_with_evidence(
+            OracleOutcome::StateDelta,
+            ControlOutcome::Passed,
+            "catalog-1",
+            "TLP:RED",
+            "verified user_b cannot normally read user_a",
+            &NoOob,
+            "",
+            true,
+            &DeterministicEvidence {
+                state_delta: Some(StateDeltaProof {
+                    baseline_status: 403,
+                    replay_status: 200,
+                    length_delta: 420,
+                    leaked_marker: Some("user_a_email".into()),
+                    cross_account_diff: true,
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state_ok.verdict, Verdict::Proven);
+
+        let timing_weak = Verifier.decide_with_evidence(
+            OracleOutcome::Timing,
+            ControlOutcome::Passed,
+            "catalog-1",
+            "TLP:RED",
+            "",
+            &NoOob,
+            "",
+            true,
+            &DeterministicEvidence {
+                timing: Some(TimingStatsProof {
+                    baseline_median_ms: 100,
+                    payload_median_ms: 250,
+                    control_median_ms: 110,
+                    sample_count: 3,
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(timing_weak.verdict, Verdict::Inconclusive);
+
+        let timing_ok = Verifier.decide_with_evidence(
+            OracleOutcome::Timing,
+            ControlOutcome::Passed,
+            "catalog-1",
+            "TLP:RED",
+            "benign control stayed ~120ms",
+            &NoOob,
+            "",
+            true,
+            &DeterministicEvidence {
+                timing: Some(TimingStatsProof {
+                    baseline_median_ms: 120,
+                    payload_median_ms: 3200,
+                    control_median_ms: 125,
+                    sample_count: 5,
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(timing_ok.verdict, Verdict::Proven);
+
+        let dom_ok = Verifier.decide_with_evidence(
+            OracleOutcome::BrowserDeferred,
+            ControlOutcome::Passed,
+            "catalog-1",
+            "TLP:RED",
+            "alert fired on canary payload only",
+            &NoOob,
+            "",
+            true,
+            &DeterministicEvidence {
+                browser_dom: Some(BrowserDomProof {
+                    canary: "bf-canary-123".into(),
+                    dom_sink: "innerHTML".into(),
+                    console_or_alert_observed: true,
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(dom_ok.verdict, Verdict::Proven);
     }
 }

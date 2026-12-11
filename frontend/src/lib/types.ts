@@ -37,7 +37,7 @@ export interface ExtendedSettingsUpdate {
   mode: string;
   llmPlanning: boolean;
   budgets: BudgetSnapshot;
-  scope: ScopeSettings;
+  scope?: ScopeSettings;
   network: NetworkSettings;
   externalTools: ExternalToolsSettings;
 }

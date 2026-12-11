@@ -59,6 +59,35 @@ pub struct SessionSummary {
     pub updated_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeSettingsSnapshot {
+    #[serde(default)]
+    pub in_scope: Vec<String>,
+    #[serde(default)]
+    pub out_of_scope: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkSettingsSnapshot {
+    pub allow_proxy: bool,
+    #[serde(default)]
+    pub proxy_url: String,
+    pub allow_network_write: bool,
+    pub allow_intrusive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalToolsSettingsSnapshot {
+    pub enabled: bool,
+    pub auto_detect: bool,
+    pub browser_adapter: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsSnapshot {
@@ -74,9 +103,15 @@ pub struct SettingsSnapshot {
     pub default_model: Option<String>,
     pub storage_path: String,
     pub budgets: BudgetSnapshot,
+    pub timeout_ms: u64,
+    pub retention_days: usize,
+    pub llm_planning: bool,
+    pub scope: ScopeSettingsSnapshot,
+    pub network: NetworkSettingsSnapshot,
+    pub external_tools: ExternalToolsSettingsSnapshot,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BudgetSnapshot {
     pub max_steps: usize,
@@ -84,6 +119,23 @@ pub struct BudgetSnapshot {
     pub max_network_calls: usize,
     pub requests_per_minute: u64,
     pub max_tokens: u64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtendedSettingsInput {
+    pub workspace: Option<String>,
+    pub retention_days: Option<usize>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub default_model: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub mode: Option<String>,
+    pub llm_planning: Option<bool>,
+    pub budgets: Option<BudgetSnapshot>,
+    pub scope: Option<ScopeSettingsSnapshot>,
+    pub network: Option<NetworkSettingsSnapshot>,
+    pub external_tools: Option<ExternalToolsSettingsSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize)]

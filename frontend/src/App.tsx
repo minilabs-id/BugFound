@@ -122,6 +122,7 @@ export default function App() {
     toggleDrawer: () => {},
   });
   const autoRetryRef = useRef({ count: 0, last: 0 });
+  const lastArtifactPollRef = useRef(0);
 
   const { status: runStatus, events } = runtime;
   const activeSession = pendingNew
@@ -139,6 +140,23 @@ export default function App() {
   const sessionApprovals = approvals.filter((approval) => approval.sessionId === activeSession);
   const isScopeLocked = profile?.scopeStatus === "locked";
   const isPaused = profile?.runStatus === "paused";
+
+  const refreshWorkspaceArtifacts = useCallback(
+    async (sessionId: string) => {
+      const [nextProfile, nextEvidence, nextDiffs, nextFindings] = await Promise.all([
+        sessionProfileGet(sessionId).catch(() => null),
+        evidenceList(sessionId, 50).catch(() => []),
+        evidenceDiffsList(sessionId, 30).catch(() => []),
+        findingsList(sessionId).catch(() => []),
+      ]);
+      if (activeSessionRef.current !== sessionId) return;
+      if (nextProfile) setProfile(nextProfile);
+      setEvidence(nextEvidence);
+      setDiffs(nextDiffs);
+      setFindings(nextFindings);
+    },
+    [],
+  );
 
   const refreshSessionWorkspace = useCallback(
     async (sessionId: string) => {
@@ -223,6 +241,12 @@ export default function App() {
       }
       void initialize();
     }
+    if (event.kind === "status") {
+      const statusSession = turnSessionRef.current ?? activeSessionRef.current;
+      if (statusSession && statusSession === activeSessionRef.current) {
+        void refreshWorkspaceArtifacts(statusSession);
+      }
+    }
     if (event.kind === "delta") {
       const owner = turnSessionRef.current ?? event.sessionId;
       if (event.sessionId === owner) {
@@ -290,7 +314,7 @@ export default function App() {
       void initialize();
     }
     setRuntime((current) => applyRuntimeEvent(current, event));
-  }, [initialize, refreshSessionWorkspace]);
+  }, [initialize, refreshSessionWorkspace, refreshWorkspaceArtifacts]);
 
   const reportError = useCallback(
     (err: unknown, options: { sessionId?: string | null; preserveStatus?: boolean } = {}) => {
@@ -353,6 +377,10 @@ export default function App() {
         budgetStatus(activeSession)
           .then(setBudget)
           .catch((err: unknown) => reportError(err, { preserveStatus: true }));
+        if (runStatus.busy && Date.now() - lastArtifactPollRef.current >= 2000) {
+          lastArtifactPollRef.current = Date.now();
+          void refreshWorkspaceArtifacts(activeSession);
+        }
       } else {
         setBudget(null);
       }
@@ -367,7 +395,7 @@ export default function App() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [activeSession, connection, initialize, reportError]);
+  }, [activeSession, connection, initialize, refreshWorkspaceArtifacts, reportError, runStatus.busy]);
 
   // Load full per-session workspace state whenever activeSession changes.
   useEffect(() => {

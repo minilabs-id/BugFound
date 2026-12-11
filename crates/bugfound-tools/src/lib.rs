@@ -1781,6 +1781,18 @@ impl HttpRequestTool {
             structured: Some(structured),
         }
     }
+
+    fn attach_auth_profile(input: &Value, mut result: ToolResult) -> ToolResult {
+        let profile = input
+            .get("auth_profile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let (Some(profile), Some(structured)) = (profile, result.structured.as_mut()) {
+            structured["auth_profile"] = Value::String(redact(profile));
+        }
+        result
+    }
 }
 #[async_trait]
 impl Tool for HttpRequestTool {
@@ -1799,7 +1811,8 @@ impl Tool for HttpRequestTool {
                     "cookies":{"description":"Cookie pairs as an object or a raw `a=1; b=2` string", "oneOf":[{"type":"object","additionalProperties":{"type":"string"}},{"type":"string"}]},
                     "use_cookie_jar":{"type":"boolean","default":false,"description":"Attach matching cookies from the shared jar and store Set-Cookie responses"},
                     "follow_redirects":{"type":"boolean","default":false,"description":"Manually follow 301/302/303/307/308 after revalidating every hop"},
-                    "max_redirects":{"type":"integer","minimum":0,"maximum":100,"default":0}
+                    "max_redirects":{"type":"integer","minimum":0,"maximum":100,"default":0},
+                    "auth_profile":{"type":"string","description":"Optional identity label for BOLA/IDOR comparisons (e.g. unauth, user_a, user_b, admin)"}
                 },
                 "required":["url"]
             }),
@@ -2171,17 +2184,20 @@ impl Tool for HttpRequestTool {
                     Err(_) => {
                         // A malformed Location is not an out-of-scope target;
                         // report the redirect response itself instead.
-                        return Ok(Self::finalize(
-                            ok,
-                            &current,
-                            status,
-                            &raw_headers,
-                            &raw_body,
-                            truncated,
-                            bytes.len(),
-                            &canary,
-                            request_repr,
-                            redirect_chain,
+                        return Ok(Self::attach_auth_profile(
+                            &input,
+                            Self::finalize(
+                                ok,
+                                &current,
+                                status,
+                                &raw_headers,
+                                &raw_body,
+                                truncated,
+                                bytes.len(),
+                                &canary,
+                                request_repr,
+                                redirect_chain,
+                            ),
                         ));
                     }
                 };
@@ -2243,17 +2259,20 @@ impl Tool for HttpRequestTool {
                 continue;
             }
 
-            return Ok(Self::finalize(
-                ok,
-                &current,
-                status,
-                &raw_headers,
-                &raw_body,
-                truncated,
-                bytes.len(),
-                &canary,
-                request_repr,
-                redirect_chain,
+            return Ok(Self::attach_auth_profile(
+                &input,
+                Self::finalize(
+                    ok,
+                    &current,
+                    status,
+                    &raw_headers,
+                    &raw_body,
+                    truncated,
+                    bytes.len(),
+                    &canary,
+                    request_repr,
+                    redirect_chain,
+                ),
             ));
         }
     }
@@ -5106,7 +5125,8 @@ impl Tool for HttpReplayTool {
                     "headers": { "type": "object", "additionalProperties": { "type": "string" } },
                     "body": { "type": "string" },
                     "parent_capture_id": { "type": "string", "description": "Optional baseline capture ID for Evidence Vault lineage" },
-                    "baseline_response": { "type": "string", "description": "Optional baseline response text to compute a differential summary" }
+                    "baseline_response": { "type": "string", "description": "Optional baseline response text to compute a differential summary" },
+                    "auth_profile": { "type": "string", "description": "Optional identity label for BOLA/IDOR replay comparisons (e.g. unauth, user_a, user_b)" }
                 },
                 "required": ["url"]
             }),
@@ -5127,6 +5147,9 @@ impl Tool for HttpReplayTool {
         }
         if let Some(body) = input.get("body") {
             req_input.insert("body".into(), body.clone());
+        }
+        if let Some(auth_profile) = input.get("auth_profile") {
+            req_input.insert("auth_profile".into(), auth_profile.clone());
         }
         let mut result = self.http.run(Value::Object(req_input)).await?;
         let baseline = input

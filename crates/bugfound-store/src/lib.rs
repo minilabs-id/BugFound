@@ -38,6 +38,8 @@ pub struct Message {
     pub tool_calls_json: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -559,7 +561,7 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS messages(
                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
-               tool_call_id TEXT, tool_calls_json TEXT, name TEXT
+               tool_call_id TEXT, tool_calls_json TEXT, name TEXT, created_at TEXT
              );
              CREATE TABLE IF NOT EXISTS approvals(
                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
@@ -922,6 +924,7 @@ impl Store {
             ("messages", "tool_call_id", "ALTER TABLE messages ADD COLUMN tool_call_id TEXT"),
             ("messages", "tool_calls_json", "ALTER TABLE messages ADD COLUMN tool_calls_json TEXT"),
             ("messages", "name", "ALTER TABLE messages ADD COLUMN name TEXT"),
+            ("messages", "created_at", "ALTER TABLE messages ADD COLUMN created_at TEXT"),
             ("evidence", "request_bytes", "ALTER TABLE evidence ADD COLUMN request_bytes BLOB"),
             ("evidence", "response_bytes", "ALTER TABLE evidence ADD COLUMN response_bytes BLOB"),
             ("evidence", "artifact_bytes", "ALTER TABLE evidence ADD COLUMN artifact_bytes BLOB"),
@@ -1403,10 +1406,11 @@ impl Store {
         name: Option<&str>,
     ) -> Result<()> {
         let id = Uuid::new_v4().to_string();
+        let created_at = now();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO messages(id,session_id,role,content,tool_call_id,tool_calls_json,name) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![id, session_id, role, content, tool_call_id, tool_calls_json, name],
+            "INSERT INTO messages(id,session_id,role,content,tool_call_id,tool_calls_json,name,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, session_id, role, content, tool_call_id, tool_calls_json, name, created_at],
         )?;
         Ok(())
     }
@@ -1414,7 +1418,7 @@ impl Store {
     pub fn list_messages(&self, session_id: &str) -> Result<Vec<Message>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id,session_id,role,content,tool_call_id,tool_calls_json,name FROM messages WHERE session_id=?1 ORDER BY rowid ASC",
+            "SELECT id,session_id,role,content,tool_call_id,tool_calls_json,name,created_at FROM messages WHERE session_id=?1 ORDER BY rowid ASC",
         )?;
         let rows = stmt.query_map(params![session_id], |r| {
             Ok(Message {
@@ -1425,6 +1429,7 @@ impl Store {
                 tool_call_id: r.get(4)?,
                 tool_calls_json: r.get(5)?,
                 name: r.get(6)?,
+                created_at: r.get(7)?,
             })
         })?;
         let mut out = vec![];

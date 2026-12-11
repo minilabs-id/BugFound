@@ -236,7 +236,7 @@ impl Default for LlmCfg {
 impl Default for AgentCfg {
     fn default() -> Self {
         Self {
-            mode: "full_auto".into(),
+            mode: "ask".into(),
             // 0 = unset; desktop default is unlimited steps and tool calls.
             max_steps: 0,
             system_prompt: None,
@@ -249,7 +249,7 @@ impl Default for AgentCfg {
             max_rounds: default_max_rounds(),
             llm_planning: false,
             resume_from_checkpoint: false,
-            auto_approve_all: true,
+            auto_approve_all: false,
             workspace: default_workspace(),
         }
     }
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn defaults_match_example_config() {
         let cfg = AppConfig::default();
-        assert_eq!(cfg.agent.mode, "full_auto");
+        assert_eq!(cfg.agent.mode, "ask");
         assert_eq!(cfg.agent.max_steps, 0);
         assert_eq!(cfg.effective_budgets().max_steps, usize::MAX);
         assert_eq!(cfg.llm.base_url, "https://api.openai.com");
@@ -624,7 +624,7 @@ mod tests {
         assert!(!cfg.network.allow_proxy);
         assert!(!cfg.network.allow_network_write);
         assert!(!cfg.network.allow_intrusive);
-        assert!(cfg.agent.auto_approve_all);
+        assert!(!cfg.agent.auto_approve_all);
         assert!(cfg.external_tools.enabled);
         assert!(cfg.external_tools.auto_detect);
         assert!(cfg.external_tools.commands.contains_key("chrome_mcp"));
@@ -721,7 +721,7 @@ allow_intrusive = true
         ));
         let _ = std::fs::remove_file(&path);
         let cfg = AppConfig::load(&path).unwrap();
-        assert_eq!(cfg.agent.mode, "full_auto");
+        assert_eq!(cfg.agent.mode, "ask");
         assert!(cfg.external_tools.commands.contains_key("chrome_mcp"));
         assert!(cfg.external_tools.commands.contains_key("playwright"));
     }

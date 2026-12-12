@@ -71,6 +71,34 @@ pub fn validate_base_url(raw: &str) -> Result<()> {
     Ok(())
 }
 
+/// Normalize provider base URLs so shorthand endpoints (such as
+/// `https://openrouter.ai` or `https://openrouter.ai/api`) and accidentally
+/// pasted `/models` or `/chat/completions` paths resolve cleanly to the API root.
+pub fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let mut path = parsed.path().trim_end_matches('/').to_string();
+    if let Some(stripped) = path.strip_suffix("/chat/completions") {
+        path = stripped.to_string();
+    } else if let Some(stripped) = path.strip_suffix("/models") {
+        path = stripped.to_string();
+    }
+    if let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) {
+        if (host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
+            && (path.is_empty() || path == "/v1" || path == "/api")
+        {
+            path = "/api/v1".to_string();
+        }
+    }
+    parsed.set_path(&path);
+    parsed.to_string().trim_end_matches('/').to_string()
+}
+
 /// Remove credentials and query/fragment data before a URL is put in an error
 /// message or an event. Authentication material must never be echoed back.
 fn sanitize_url(raw: &str) -> String {

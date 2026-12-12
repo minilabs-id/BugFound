@@ -1,62 +1,43 @@
-import { useEffect, useRef } from "react";
+import { useLayoutEffect, useRef, type KeyboardEvent, type RefObject } from "react";
 import { Icon } from "../../components/Icon";
-import type { BudgetStatus } from "../../lib/types";
-import { looksLikeTargetUrl } from "../../lib/format";
-import type { KeyboardEvent } from "react";
-import { ComposerFooter } from "./ComposerFooter";
+import { extractTargetUrl } from "../../lib/format";
 
 interface Props {
-  mode: string;
-  models: string[];
-  model: string | null;
-  budget: BudgetStatus | null;
   busy: boolean;
   stopping: boolean;
-  /** False while the app is still handshaking; nothing can be sent yet. */
-  connected: boolean;
-  /** A turn is running, but in another session than the one on screen. */
-  busyElsewhere: boolean;
   input: string;
   setInput: (value: string) => void;
-  onModeChange: (mode: string) => void;
-  onModelChange: (model: string) => void;
+  inputRef?: RefObject<HTMLTextAreaElement | null>;
   onSubmit: () => void;
+  onStartEngagement: () => void;
   onSteer: () => void;
   onStop: () => void;
 }
 
-/**
- * One input, one action, and a footer that describes the next turn.
- * Enter sends (or steers a running turn), Escape stops, a bare target URL asks
- * for confirmation before it starts an engagement, and the single button
- * becomes Stop while busy.
- */
+const MAX_COMPOSER_HEIGHT = 168;
+
 export function Composer({
-  mode,
-  models,
-  model,
-  budget,
   busy,
   stopping,
-  connected,
-  busyElsewhere,
   input,
   setInput,
-  onModeChange,
-  onModelChange,
+  inputRef,
   onSubmit,
+  onStartEngagement,
   onSteer,
   onStop,
 }: Props) {
-  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const localRef = useRef<HTMLTextAreaElement | null>(null);
+  const resolvedRef = inputRef ?? localRef;
 
-  // Height is fully CSS-owned (see `.composer-input`): one line by default,
-  // internal scroll beyond that. No JS measurement — in this webview a
-  // scrollHeight-driven inline height repeatedly inflated the composer into
-  // a tall empty hole, and stale inline heights beat the stylesheet.
-  useEffect(() => {
-    if (connected) inputRef.current?.focus();
-  }, [connected]);
+  useLayoutEffect(() => {
+    const el = resolvedRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const nextHeight = Math.min(el.scrollHeight, MAX_COMPOSER_HEIGHT);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = el.scrollHeight > MAX_COMPOSER_HEIGHT ? "auto" : "hidden";
+  }, [input, resolvedRef]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey) {
@@ -71,82 +52,73 @@ export function Composer({
     }
   };
 
-  const disabled = !connected;
-  // A bare target URL never starts quietly: the draft is labelled as an
-  // engagement before Enter asks for confirmation.
-  const targetHost = !busy && looksLikeTargetUrl(input)
-    ? (() => {
-        try {
-          return new URL(input.trim()).host;
-        } catch {
-          return input.trim();
-        }
-      })()
-    : null;
-  const placeholder = disabled
-    ? "Connecting to the core…"
-    : busyElsewhere
-      ? "A turn is running in another session — open it to steer…"
-      : busy
-        ? "Steer the running turn, or press Esc to stop…"
-        : "Message BugFound, or paste a target URL…";
+  const hasText = input.trim().length > 0;
+  const detectedUrl = !busy ? extractTargetUrl(input) : null;
 
   return (
-    <footer className="composer">
-      <div className={`composer-box${disabled ? " is-disabled" : ""}`}>
-        {targetHost && (
-          <div className="engagement-chip" role="status">
-            <Icon name="target" size={13} />
-            <span>
-              Engagement on <span className="engagement-host">{targetHost}</span> — Enter asks
-              before it starts
-            </span>
-          </div>
-        )}
+    <footer className="composer-wrap">
+      <div className="composer-shell">
         <textarea
-          ref={inputRef}
+          ref={resolvedRef}
           className="composer-input"
           value={input}
           onChange={(event) => setInput(event.target.value)}
           onKeyDown={onKeyDown}
-          placeholder={placeholder}
+          placeholder="Discuss a bug bounty program, paste a brief URL, or guide the agent…"
           aria-label="Message BugFound"
           rows={1}
-          disabled={disabled}
         />
         <div className="composer-actions">
-          {busy && !busyElsewhere && input.trim() && (
-            <button
-              className="text-button"
-              type="button"
-              title="Send this as a steering instruction (Enter)"
-              onClick={onSteer}
-            >
-              Steer
-            </button>
+          {busy ? (
+            <>
+              <button
+                className="button small"
+                type="button"
+                title="Steer the running turn (Enter)"
+                onClick={onSteer}
+                disabled={!hasText}
+              >
+                <Icon name="steer" size={14} />
+                <span>Steer</span>
+              </button>
+              <button
+                className="icon-button danger"
+                type="button"
+                title={stopping ? "Stopping" : "Stop (Esc)"}
+                aria-label={stopping ? "Stopping session" : "Stop session"}
+                onClick={onStop}
+                disabled={stopping}
+              >
+                <Icon name="stop" size={14} />
+              </button>
+            </>
+          ) : (
+            <>
+              {detectedUrl && (
+                <button
+                  className="button small composer-start-btn"
+                  type="button"
+                  title={`Start a brief-intake session directly from ${detectedUrl} (or press Enter to discuss with the agent first)`}
+                  onClick={onStartEngagement}
+                >
+                  <Icon name="globe" size={14} />
+                  <span>Quick brief</span>
+                </button>
+              )}
+              <button
+                className="icon-button primary"
+                type="button"
+                title="Send (Enter)"
+                aria-label="Send message"
+                onClick={onSubmit}
+                disabled={!hasText}
+              >
+                <Icon name="send" size={15} />
+              </button>
+            </>
           )}
-          <button
-            className={`icon-button ${busy ? "danger" : "primary"}`}
-            type="button"
-            title={stopping ? "Stopping" : busy ? "Stop (Esc)" : "Send (Enter)"}
-            aria-label={stopping ? "Stopping session" : busy ? "Stop the running turn" : "Send message"}
-            onClick={busy ? onStop : onSubmit}
-            disabled={disabled || stopping || (!busy && !input.trim())}
-          >
-            <Icon name={busy ? "stop" : "send"} size={18} />
-          </button>
         </div>
       </div>
-      <ComposerFooter
-        mode={mode}
-        models={models}
-        model={model}
-        tokensUsed={budget ? budget.tokensUsed : null}
-        tokensMax={budget ? budget.tokensMax : null}
-        disabled={disabled}
-        onModeChange={onModeChange}
-        onModelChange={onModelChange}
-      />
     </footer>
   );
 }

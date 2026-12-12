@@ -32,8 +32,6 @@ export function applyRuntimeEvent(state: RuntimeUiState, event: RuntimeEvent): R
       }
       break;
     case "status":
-    case "toolAction":
-    case "approvalRequired":
     default:
       break;
   }
@@ -79,11 +77,25 @@ export function describeEvent(event: RuntimeEvent): string {
       return `error · ${event.text}`;
     case "status":
       return `status · ${event.state}`;
-    case "toolAction":
-      return `tool · ${event.tool} · ${event.ok ? "ok" : "failed"}`;
-    case "approvalRequired":
-      return `approval required · ${short}`;
     default:
       return `event · ${String((event as { kind?: string }).kind ?? "unknown")}`;
   }
+}
+
+const TOOL_FAILURE_PREFIXES = [
+  "tool failed",
+  "tool error",
+  "gagal tool",
+  "tool",
+];
+
+/** True when a timeline item's text looks like a tool failure report.
+ *  Single source so the Timeline and any future surface share the same
+ *  vocabulary instead of each hardcoding prefixes. */
+export function isToolFailureText(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  return (
+    TOOL_FAILURE_PREFIXES.some((prefix) => lower.startsWith(prefix)) &&
+    /(fail|gagal|error|denied|reject)/i.test(text)
+  );
 }

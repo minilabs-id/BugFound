@@ -4876,6 +4876,88 @@ impl Tool for HttpDiffTool {
     }
 }
 
+/// Scoped HTTP replay tool with optional differential comparison against a
+/// baseline response. Delegates transport to `HttpRequestTool` so every ROE
+/// gate (scope, exclusion-wins, allowed_methods, max_rps, pinned-DNS SSRF
+/// protection, and authoritative capture minting) is enforced identically.
+pub struct HttpReplayTool {
+    pub http: HttpRequestTool,
+}
+
+#[async_trait]
+impl Tool for HttpReplayTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "http_replay".into(),
+            description: "Replay a scoped HTTP request with controlled modifications and optionally diff the response against a baseline capture.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "In-scope target URL to replay" },
+                    "method": { "type": "string", "default": "GET" },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "body": { "type": "string" },
+                    "parent_capture_id": { "type": "string", "description": "Optional baseline capture ID for Evidence Vault lineage" },
+                    "baseline_response": { "type": "string", "description": "Optional baseline response text to compute a differential summary" },
+                    "auth_profile": { "type": "string", "description": "Optional identity label for BOLA/IDOR replay comparisons (e.g. unauth, user_a, user_b)" }
+                },
+                "required": ["url"]
+            }),
+            risk: "network".into(),
+        }
+    }
+
+    async fn run(&self, input: Value) -> Result<ToolResult> {
+        let mut req_input = serde_json::Map::new();
+        if let Some(url) = input.get("url") {
+            req_input.insert("url".into(), url.clone());
+        }
+        if let Some(method) = input.get("method") {
+            req_input.insert("method".into(), method.clone());
+        }
+        if let Some(headers) = input.get("headers") {
+            req_input.insert("headers".into(), headers.clone());
+        }
+        if let Some(body) = input.get("body") {
+            req_input.insert("body".into(), body.clone());
+        }
+        if let Some(auth_profile) = input.get("auth_profile") {
+            req_input.insert("auth_profile".into(), auth_profile.clone());
+        }
+        let mut result = self.http.run(Value::Object(req_input)).await?;
+        let baseline = input
+            .get("baseline_response")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if let Some(baseline_text) = baseline {
+            let replay_text = result
+                .structured
+                .as_ref()
+                .and_then(|s| s.get("capture"))
+                .and_then(|c| c.get("response"))
+                .and_then(|r| r.as_str())
+                .unwrap_or(&result.output);
+            if let Ok(diff_res) = HttpDiffTool
+                .run(json!({ "a": baseline_text, "b": replay_text, "max_lines": 40 }))
+                .await
+            {
+                if let Some(diff_structured) = diff_res.structured {
+                    if let Some(Value::Object(map)) = result.structured.as_mut() {
+                        map.insert("diff".into(), diff_structured.clone());
+                    }
+                    let summary = format!(
+                        "{}\n\n[replay_diff]\n{}",
+                        result.output, diff_res.output
+                    );
+                    result.output = truncate(&summary);
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
 pub fn try_default_registry_with_options(
     cwd: impl AsRef<Path>,
     options: ToolOptions,

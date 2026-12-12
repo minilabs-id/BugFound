@@ -3,19 +3,31 @@ import {
   isAppError,
   type AppSnapshot,
   type ApprovalSummary,
-  type BudgetStatus,
   type AuditEventView,
+  type BriefImportInput,
+  type BriefImportResult,
+  type BudgetStatus,
+  type EvidenceCapture,
+  type EvidenceDiff,
+  type ExtendedSettingsUpdate,
   type FindingSummary,
+  type HarnessControlAction,
+  type HarnessPhase,
   type InvestigationView,
+  type ReplayRequestInput,
+  type ReplayResultView,
   type ReportView,
   type RuntimeEvent,
   type RuntimeStatus,
+  type SessionProfile,
+  type SessionProfilePatch,
   type TimelineItem,
 } from "./types";
+import type { ModelsListOptions } from "./providerDiscovery";
 
 /**
- * The webview's only door to Rust. Add commands here as the phases progress;
- * never open a DB connection or call a network API from the renderer.
+ * The webview's only door to Rust. This build is desktop-only: every call
+ * crosses the Tauri IPC boundary into the audited Rust backend.
  */
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   try {
@@ -90,29 +102,33 @@ export function pendingApprovals(): Promise<ApprovalSummary[]> {
   return call<ApprovalSummary[]>("pending_approvals");
 }
 
-/** Models advertised by the configured provider, for the model picker. */
-export function modelsList(): Promise<string[]> {
-  return call<string[]>("models_list");
+/** Models advertised by the configured (or draft) provider, for the Settings picker. */
+export function modelsList(options?: ModelsListOptions): Promise<string[]> {
+  const args: Record<string, unknown> = {};
+  if (options?.baseUrl !== undefined) {
+    args.baseUrl = options.baseUrl;
+  }
+  if (options?.apiKey !== undefined) {
+    args.apiKey = options.apiKey;
+  }
+  return call<string[]>("models_list", Object.keys(args).length > 0 ? args : undefined);
 }
 
-/**
- * Save LLM endpoint/key from Settings.
- *
- * The renderer never receives a stored key, so an untouched field must not be
- * read as "erase it": `keepApiKey` says explicitly that the stored value stays.
- */
+/** Save LLM endpoint/key from Settings. The key is never echoed back. */
 export function settingsSave(
   baseUrl: string,
   apiKey: string,
   defaultModel: string | null,
-  keepApiKey: boolean,
 ): Promise<void> {
   return call<void>("settings_save", {
     baseUrl,
     apiKey,
     defaultModel,
-    keepApiKey,
   });
+}
+
+export async function settingsSaveExtended(update: ExtendedSettingsUpdate): Promise<void> {
+  return call<void>("settings_save_extended", { update });
 }
 
 export function engagementStart(
@@ -171,4 +187,64 @@ export function runtimeDecide(
     channel: runtimeChannel(onEvent),
     ...(approvalId ? { approvalId } : {}),
   });
+}
+
+export function sessionProfileGet(sessionId: string): Promise<SessionProfile> {
+  return call<SessionProfile>("session_profile_get", { sessionId });
+}
+
+export function sessionProfileSave(
+  sessionId: string,
+  patch: SessionProfilePatch,
+): Promise<SessionProfile> {
+  return call<SessionProfile>("session_profile_save", { sessionId, patch });
+}
+
+export function sessionScopeLock(
+  sessionId: string,
+  locked: boolean,
+): Promise<SessionProfile> {
+  return call<SessionProfile>("session_scope_lock", { sessionId, locked });
+}
+
+export function sessionHarnessControl(
+  sessionId: string,
+  action: HarnessControlAction,
+  phase?: HarnessPhase,
+): Promise<SessionProfile> {
+  return call<SessionProfile>("session_harness_control", {
+    sessionId,
+    action,
+    ...(phase ? { phase } : {}),
+  });
+}
+
+export function sessionImportBrief(
+  sessionId: string,
+  input: BriefImportInput,
+): Promise<BriefImportResult> {
+  return call<BriefImportResult>("session_import_brief", { sessionId, input });
+}
+
+export function evidenceList(sessionId: string, limit = 50): Promise<EvidenceCapture[]> {
+  return call<EvidenceCapture[]>("evidence_list", { sessionId, limit });
+}
+
+export function evidenceDiffsList(sessionId: string, limit = 30): Promise<EvidenceDiff[]> {
+  return call<EvidenceDiff[]>("evidence_diffs_list", { sessionId, limit });
+}
+
+export function evidenceReplay(
+  sessionId: string,
+  req: ReplayRequestInput,
+): Promise<ReplayResultView> {
+  return call<ReplayResultView>("evidence_replay", { sessionId, req });
+}
+
+export function evidenceBindFinding(
+  sessionId: string,
+  captureId: string,
+  findingId: string,
+): Promise<void> {
+  return call<void>("evidence_bind_finding", { sessionId, captureId, findingId });
 }

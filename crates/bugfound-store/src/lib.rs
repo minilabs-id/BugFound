@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+﻿use anyhow::{anyhow, Context, Result};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -884,7 +884,40 @@ impl Store {
                 confidence TEXT NOT NULL DEFAULT 'unknown',
                 oracle TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
-              );",
+              );
+              CREATE TABLE IF NOT EXISTS session_profiles(
+                session_id TEXT PRIMARY KEY,
+                profile_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS evidence_captures(
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                parent_capture_id TEXT,
+                source_tool TEXT NOT NULL,
+                method TEXT NOT NULL,
+                url TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                request_redacted TEXT NOT NULL,
+                response_redacted TEXT NOT NULL,
+                headers_json TEXT NOT NULL,
+                sha256_digest TEXT NOT NULL,
+                finding_id TEXT,
+                created_at TEXT NOT NULL
+              );
+              CREATE INDEX IF NOT EXISTS idx_evidence_captures_session
+                ON evidence_captures(session_id, created_at);
+              CREATE TABLE IF NOT EXISTS evidence_diffs(
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                baseline_capture_id TEXT NOT NULL,
+                replay_capture_id TEXT NOT NULL,
+                diff_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+              );
+              CREATE INDEX IF NOT EXISTS idx_evidence_diffs_session
+                ON evidence_diffs(session_id, created_at);",
         )?;
         // D16: an ordered migration ledger replaces the decorative
         // schema_version writes. Versions 1-3 describe the pre-v4 schema that
@@ -1629,7 +1662,7 @@ impl Store {
             )?;
         }
         // T4: a waiting session whose approval just expired must leave the
-        // waiting state — otherwise it is parked forever with no live
+        // waiting state â€” otherwise it is parked forever with no live
         // approval and no recovery path. Move it to `interrupted` (the
         // snapshot-resume path) when no other live approval remains.
         tx.execute(
@@ -1815,7 +1848,7 @@ impl Store {
                 return Ok(false);
             }
         } else if total > 0 {
-            // S4: events exist but their anchor row is gone — the tail may
+            // S4: events exist but their anchor row is gone â€” the tail may
             // have been truncated and re-anchored away. Fail verification.
             return Ok(false);
         }
@@ -5672,6 +5705,378 @@ impl Store {
     }
 }
 
+/// Per-session bug bounty scope, ROE policy, and harness lifecycle state.
+/// New sessions start unlocked in the `intake` phase so discussion and public
+/// brief analysis are never blocked by stale or global scope entries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionProfile {
+    pub session_id: String,
+    #[serde(default)]
+    pub program_name: String,
+    #[serde(default)]
+    pub program_url: String,
+    #[serde(default = "default_platform")]
+    pub platform: String,
+    #[serde(default = "default_tlp")]
+    pub tlp_label: String,
+    /// `unlocked` (Stage 1: open discussion & brief intake) or `locked` (Stage 2: autonomous scoped harness).
+    #[serde(default = "default_scope_status")]
+    pub scope_status: String,
+    #[serde(default)]
+    pub in_scope: Vec<String>,
+    #[serde(default)]
+    pub out_of_scope: Vec<String>,
+    #[serde(default = "default_allowed_methods")]
+    pub allowed_methods: Vec<String>,
+    #[serde(default = "default_max_rps")]
+    pub max_rps: u64,
+    #[serde(default)]
+    pub allow_network_write: bool,
+    #[serde(default)]
+    pub roe_notes: String,
+    /// `intake` | `recon` | `mapping` | `hypothesis` | `verification` | `reporting`
+    #[serde(default = "default_phase")]
+    pub phase: String,
+    /// `idle` | `running` | `paused` | `stopped`
+    #[serde(default = "default_run_status")]
+    pub run_status: String,
+    #[serde(default)]
+    pub locked_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn default_platform() -> String {
+    "generic".into()
+}
+fn default_tlp() -> String {
+    "TLP:RED".into()
+}
+fn default_scope_status() -> String {
+    "unlocked".into()
+}
+fn default_allowed_methods() -> Vec<String> {
+    vec!["GET".into(), "HEAD".into(), "OPTIONS".into()]
+}
+fn default_max_rps() -> u64 {
+    5
+}
+fn default_phase() -> String {
+    "intake".into()
+}
+fn default_run_status() -> String {
+    "idle".into()
+}
+
+impl SessionProfile {
+    pub fn unlocked_default(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            program_name: String::new(),
+            program_url: String::new(),
+            platform: default_platform(),
+            tlp_label: default_tlp(),
+            scope_status: default_scope_status(),
+            in_scope: Vec::new(),
+            out_of_scope: Vec::new(),
+            allowed_methods: default_allowed_methods(),
+            max_rps: default_max_rps(),
+            allow_network_write: false,
+            roe_notes: String::new(),
+            phase: default_phase(),
+            run_status: default_run_status(),
+            locked_at: None,
+            updated_at: now(),
+        }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.scope_status.eq_ignore_ascii_case("locked") && !self.in_scope.is_empty()
+    }
+}
+
+/// Authoritative, redacted HTTP capture stored in the local Evidence Vault.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceCapture {
+    pub id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub parent_capture_id: Option<String>,
+    pub source_tool: String,
+    pub method: String,
+    pub url: String,
+    pub status_code: u16,
+    pub latency_ms: u64,
+    pub request_redacted: String,
+    pub response_redacted: String,
+    pub headers_json: String,
+    pub sha256_digest: String,
+    #[serde(default)]
+    pub finding_id: Option<String>,
+    pub created_at: String,
+}
+
+/// Structured differential comparison between a baseline capture and a replay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceDiff {
+    pub id: String,
+    pub session_id: String,
+    pub baseline_capture_id: String,
+    pub replay_capture_id: String,
+    pub status_a: Option<u16>,
+    pub status_b: Option<u16>,
+    pub length_delta: i64,
+    pub variant_count: usize,
+    pub invariant_count: usize,
+    pub added_lines: Vec<String>,
+    pub removed_lines: Vec<String>,
+    pub signals: Vec<String>,
+    pub created_at: String,
+}
+
+impl Store {
+    /// Load a session's per-session Scope/ROE/Harness profile. Returns a clean
+    /// unlocked intake profile when none has been saved yet.
+    pub fn get_session_profile(&self, session_id: &str) -> Result<SessionProfile> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT profile_json FROM session_profiles WHERE session_id=?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => {
+                let mut profile: SessionProfile =
+                    serde_json::from_str(&json).context("parse session profile")?;
+                profile.session_id = session_id.to_string();
+                Ok(profile)
+            }
+            None => Ok(SessionProfile::unlocked_default(session_id)),
+        }
+    }
+
+    /// Persist a session's Scope/ROE/Harness profile atomically and bump the
+    /// parent session's `updated_at` timestamp.
+    pub fn save_session_profile(&self, profile: &SessionProfile) -> Result<SessionProfile> {
+        let mut saved = profile.clone();
+        saved.updated_at = now();
+        saved.program_name = redact(&saved.program_name);
+        saved.program_url = redact(&saved.program_url);
+        saved.roe_notes = redact(&saved.roe_notes);
+        let json = serde_json::to_string(&saved).context("serialize session profile")?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO session_profiles(session_id, profile_json, updated_at)
+             VALUES(?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET
+               profile_json = excluded.profile_json,
+               updated_at = excluded.updated_at",
+            params![saved.session_id, json, saved.updated_at],
+        )?;
+        let _ = conn.execute(
+            "UPDATE sessions SET updated_at=?2 WHERE id=?1",
+            params![saved.session_id, saved.updated_at],
+        );
+        Ok(saved)
+    }
+
+    /// Store an authoritative HTTP capture in the Evidence Vault. Credentials
+    /// and canary tokens are redacted prior to persistence and a SHA-256 digest
+    /// is computed when the caller did not supply one.
+    pub fn record_evidence_capture(&self, capture: &EvidenceCapture) -> Result<EvidenceCapture> {
+        let mut saved = capture.clone();
+        if saved.id.trim().is_empty() {
+            saved.id = Uuid::new_v4().to_string();
+        }
+        if saved.created_at.trim().is_empty() {
+            saved.created_at = now();
+        }
+        saved.request_redacted = redact(&saved.request_redacted);
+        saved.response_redacted = redact(&saved.response_redacted);
+        saved.headers_json = redact(&saved.headers_json);
+        if saved.sha256_digest.trim().is_empty() {
+            let mut hasher = Sha256::new();
+            hasher.update(saved.method.as_bytes());
+            hasher.update(b"\n");
+            hasher.update(saved.url.as_bytes());
+            hasher.update(b"\n");
+            hasher.update(saved.request_redacted.as_bytes());
+            hasher.update(b"\n---\n");
+            hasher.update(saved.response_redacted.as_bytes());
+            saved.sha256_digest = format!("{:x}", hasher.finalize());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO evidence_captures(
+                id, session_id, parent_capture_id, source_tool, method, url,
+                status_code, latency_ms, request_redacted, response_redacted,
+                headers_json, sha256_digest, finding_id, created_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![
+                saved.id,
+                saved.session_id,
+                saved.parent_capture_id,
+                saved.source_tool,
+                saved.method,
+                saved.url,
+                i64::from(saved.status_code),
+                saved.latency_ms as i64,
+                saved.request_redacted,
+                saved.response_redacted,
+                saved.headers_json,
+                saved.sha256_digest,
+                saved.finding_id,
+                saved.created_at,
+            ],
+        )?;
+        Ok(saved)
+    }
+
+    pub fn list_evidence_captures(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<EvidenceCapture>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, parent_capture_id, source_tool, method, url,
+                    status_code, latency_ms, request_redacted, response_redacted,
+                    headers_json, sha256_digest, finding_id, created_at
+             FROM evidence_captures
+             WHERE session_id=?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, limit as i64], |row| {
+            Ok(EvidenceCapture {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                parent_capture_id: row.get(2)?,
+                source_tool: row.get(3)?,
+                method: row.get(4)?,
+                url: row.get(5)?,
+                status_code: row.get::<_, i64>(6)?.clamp(0, u16::MAX as i64) as u16,
+                latency_ms: row.get::<_, i64>(7)?.max(0) as u64,
+                request_redacted: row.get(8)?,
+                response_redacted: row.get(9)?,
+                headers_json: row.get(10)?,
+                sha256_digest: row.get(11)?,
+                finding_id: row.get(12)?,
+                created_at: row.get(13)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn get_evidence_capture(
+        &self,
+        session_id: &str,
+        capture_id: &str,
+    ) -> Result<Option<EvidenceCapture>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT id, session_id, parent_capture_id, source_tool, method, url,
+                        status_code, latency_ms, request_redacted, response_redacted,
+                        headers_json, sha256_digest, finding_id, created_at
+                 FROM evidence_captures
+                 WHERE session_id=?1 AND id=?2",
+                params![session_id, capture_id],
+                |row| {
+                    Ok(EvidenceCapture {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        parent_capture_id: row.get(2)?,
+                        source_tool: row.get(3)?,
+                        method: row.get(4)?,
+                        url: row.get(5)?,
+                        status_code: row.get::<_, i64>(6)?.clamp(0, u16::MAX as i64) as u16,
+                        latency_ms: row.get::<_, i64>(7)?.max(0) as u64,
+                        request_redacted: row.get(8)?,
+                        response_redacted: row.get(9)?,
+                        headers_json: row.get(10)?,
+                        sha256_digest: row.get(11)?,
+                        finding_id: row.get(12)?,
+                        created_at: row.get(13)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn bind_evidence_to_finding(
+        &self,
+        session_id: &str,
+        capture_id: &str,
+        finding_id: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE evidence_captures SET finding_id=?3 WHERE session_id=?1 AND id=?2",
+            params![session_id, capture_id, finding_id],
+        )?;
+        if updated == 0 {
+            return Err(anyhow!(
+                "evidence capture '{capture_id}' not found in session '{session_id}'"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn record_evidence_diff(&self, diff: &EvidenceDiff) -> Result<EvidenceDiff> {
+        let mut saved = diff.clone();
+        if saved.id.trim().is_empty() {
+            saved.id = Uuid::new_v4().to_string();
+        }
+        if saved.created_at.trim().is_empty() {
+            saved.created_at = now();
+        }
+        let json = serde_json::to_string(&saved).context("serialize evidence diff")?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO evidence_diffs(
+                id, session_id, baseline_capture_id, replay_capture_id, diff_json, created_at
+             ) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                saved.id,
+                saved.session_id,
+                saved.baseline_capture_id,
+                saved.replay_capture_id,
+                json,
+                saved.created_at,
+            ],
+        )?;
+        Ok(saved)
+    }
+
+    pub fn list_evidence_diffs(&self, session_id: &str, limit: usize) -> Result<Vec<EvidenceDiff>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT diff_json FROM evidence_diffs
+             WHERE session_id=?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, limit as i64], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row?;
+            if let Ok(diff) = serde_json::from_str::<EvidenceDiff>(&json) {
+                out.push(diff);
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7022,7 +7427,7 @@ mod tests {
             .unwrap();
         }
         // T8: a still-empty digest (never backfilled, e.g. wiped by an
-        // attacker) is rejected too — legacy rows in real DBs are backfilled
+        // attacker) is rejected too â€” legacy rows in real DBs are backfilled
         // at open, so an empty digest here means tampering, not legacy.
         assert!(store.get_capture(&finding.id).is_err());
     }
@@ -8629,7 +9034,7 @@ impl Store {
     pub fn verify_investigation_event_chain(&self, engagement_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         // T9 (completed): consult the anchor maintained by
-        // append_investigation_event — without it, deleting trailing events
+        // append_investigation_event â€” without it, deleting trailing events
         // (or the whole chain) verified cleanly.
         let anchor: Option<(String, i64)> = conn
             .query_row(

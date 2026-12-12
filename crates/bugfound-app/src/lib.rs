@@ -1,6 +1,9 @@
 use bugfound_desktop_core::dto::{
-    AppError, AppResult, AppSnapshot, ApprovalSummary, AuditEventView, BudgetStatus,
-    FindingSummary, InvestigationView, ReportView, SessionSummary, TimelineItem,
+    AppError, AppResult, AppSnapshot, ApprovalSummary, AuditEventView, BriefImportInput,
+    BriefImportResult, BudgetStatus, EvidenceCaptureView, EvidenceDiffView,
+    ExtendedSettingsInput, FindingSummary, InvestigationView, ReplayRequestInput,
+    ReplayResultView, ReportView, SessionProfilePatch, SessionProfileView, SessionSummary,
+    TimelineItem,
 };
 use bugfound_desktop_core::runtime::{RuntimeEvent, RuntimeStatus};
 use bugfound_desktop_core::AppState;
@@ -244,10 +247,29 @@ fn settings_save(
     base_url: String,
     api_key: String,
     default_model: Option<String>,
-    keep_api_key: bool,
 ) -> AppResult<()> {
-    let base_url = base_url.trim().to_string();
-    let api_key = api_key.trim().to_string();
+    let mut api_key = api_key.trim().to_string();
+    // Keep the stored key when the field is left empty so an env:VAR config
+    // is never accidentally wiped by saving the dialog. A blank key is valid:
+    // resolve_api_key() only runs when the LLM is actually used.
+    if api_key.is_empty() {
+        let existing = state
+            .config
+            .lock()
+            .map_err(|error| AppError::Config(error.to_string()))?
+            .llm
+            .api_key
+            .clone();
+        api_key = existing;
+    }
+    let mut base_url = bugfound_llm::normalize_base_url(&base_url);
+    if api_key.starts_with("sk-or-")
+        && (base_url.is_empty()
+            || base_url.eq_ignore_ascii_case("https://api.openai.com")
+            || base_url.eq_ignore_ascii_case("https://api.openai.com/v1"))
+    {
+        base_url = "https://openrouter.ai/api/v1".to_string();
+    }
     let model = default_model
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -257,22 +279,8 @@ fn settings_save(
         .lock()
         .map_err(|error| AppError::Config(error.to_string()))?
         .clone();
-    if keep_api_key {
-        // "Keep" only means something when a key is already stored; otherwise
-        // saving the endpoint alone leaves the app unusable with no clue why.
-        if config.llm.api_key.trim().is_empty() {
-            return Err(AppError::Config(
-                "no API key is stored; enter a key or env:NAME".into(),
-            ));
-        }
-    } else if api_key.is_empty() {
-        return Err(AppError::Config(
-            "an API key is required (a literal key or env:NAME)".into(),
-        ));
-    } else {
-        config.llm.api_key = api_key;
-    }
     config.llm.base_url = base_url;
+    config.llm.api_key = api_key;
     config.llm.default_model = model;
     config
         .validate_shape()
@@ -285,6 +293,14 @@ fn settings_save(
         .lock()
         .map_err(|error| AppError::Config(error.to_string()))? = config;
     Ok(())
+}
+
+#[tauri::command]
+fn settings_save_extended(
+    state: tauri::State<'_, AppState>,
+    update: ExtendedSettingsInput,
+) -> AppResult<()> {
+    bugfound_desktop_core::commands::settings_save_extended(&state, update)
 }
 
 #[tauri::command]
@@ -303,6 +319,88 @@ fn engagement_start(
         .runtime
         .engagement_start(config, url, cwd, event_bridge(channel));
     Ok(())
+}
+
+#[tauri::command]
+fn session_profile_get(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+) -> AppResult<SessionProfileView> {
+    bugfound_desktop_core::commands::session_profile_get(&state, &session_id)
+}
+
+#[tauri::command]
+fn session_profile_save(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    patch: SessionProfilePatch,
+) -> AppResult<SessionProfileView> {
+    bugfound_desktop_core::commands::session_profile_save(&state, &session_id, patch)
+}
+
+#[tauri::command]
+fn session_scope_lock(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    locked: bool,
+) -> AppResult<SessionProfileView> {
+    bugfound_desktop_core::commands::session_scope_lock(&state, &session_id, locked)
+}
+
+#[tauri::command]
+fn session_harness_control(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    action: String,
+    phase: Option<String>,
+) -> AppResult<SessionProfileView> {
+    bugfound_desktop_core::commands::session_harness_control(&state, &session_id, &action, phase)
+}
+
+#[tauri::command]
+async fn session_import_brief(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    input: BriefImportInput,
+) -> AppResult<BriefImportResult> {
+    bugfound_desktop_core::commands::session_import_brief(&state, &session_id, input).await
+}
+
+#[tauri::command]
+fn evidence_list(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    limit: Option<usize>,
+) -> AppResult<Vec<EvidenceCaptureView>> {
+    bugfound_desktop_core::commands::evidence_list(&state, &session_id, limit.unwrap_or(50))
+}
+
+#[tauri::command]
+fn evidence_diffs_list(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    limit: Option<usize>,
+) -> AppResult<Vec<EvidenceDiffView>> {
+    bugfound_desktop_core::commands::evidence_diffs_list(&state, &session_id, limit.unwrap_or(30))
+}
+
+#[tauri::command]
+async fn evidence_replay(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    req: ReplayRequestInput,
+) -> AppResult<ReplayResultView> {
+    bugfound_desktop_core::commands::evidence_replay(&state, &session_id, req).await
+}
+
+#[tauri::command]
+fn evidence_bind_finding(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    capture_id: String,
+    finding_id: String,
+) -> AppResult<()> {
+    bugfound_desktop_core::commands::evidence_bind_finding(&state, &session_id, &capture_id, &finding_id)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -331,9 +429,19 @@ pub fn run() {
             pending_approvals,
             engagement_start,
             settings_save,
+            settings_save_extended,
             models_list,
             session_delete,
-            session_create
+            session_create,
+            session_profile_get,
+            session_profile_save,
+            session_scope_lock,
+            session_harness_control,
+            session_import_brief,
+            evidence_list,
+            evidence_diffs_list,
+            evidence_bind_finding,
+            evidence_replay
         ])
         .run(tauri::generate_context!())
         .expect("error while running BugFound");

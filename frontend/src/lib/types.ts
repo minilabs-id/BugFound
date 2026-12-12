@@ -27,6 +27,28 @@ export interface ExternalToolsSettings {
   browserAdapter: "chrome_mcp" | "playwright" | "disabled";
 }
 
+export interface ProviderView {
+  id: string;
+  label: string;
+  baseUrl: string;
+  active: boolean;
+  /** `env` | `literal` | `missing` — never the key itself. */
+  apiKeySource: string;
+  /** Only `env:VAR`; empty for a literal key. Never a secret. */
+  apiKeyHint: string;
+}
+
+export interface ProviderSaveInput {
+  /** Empty creates a new provider (id derived from the label). */
+  id?: string | null;
+  label: string;
+  baseUrl: string;
+  /** Empty keeps the stored key for an existing provider. */
+  apiKey?: string | null;
+  /** Mirror this provider into the active LLM endpoint after saving. */
+  activate?: boolean;
+}
+
 export interface ExtendedSettingsUpdate {
   workspace: string;
   retentionDays: number;

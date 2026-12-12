@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "../../components/Dialog";
 import { Icon, type IconName } from "../../components/Icon";
-import { modelsList, settingsSaveExtended } from "../../lib/ipc";
+import {
+  modelsList,
+  providerActivate,
+  providerDelete,
+  providerSave,
+  providersList,
+  settingsSaveExtended,
+} from "../../lib/ipc";
 import {
   PROVIDER_PRESETS,
   detectProviderPreset,
@@ -12,13 +19,14 @@ import {
   shouldAutoFetchModels,
 } from "../../lib/providerDiscovery";
 import { errorMessage } from "../../lib/runtimeEvents";
-import type { ExternalToolsSettings, SettingsSnapshot } from "../../lib/types";
+import type { ExternalToolsSettings, ProviderView, SettingsSnapshot } from "../../lib/types";
 import { useAppStore, type Theme } from "../../state/appStore";
 import type { ViewMode } from "../../state/uiStore";
 
 export type SettingsTab =
   | "general"
   | "provider"
+  | "model"
   | "policy"
   | "scope"
   | "tools"
@@ -39,7 +47,8 @@ type SaveState = "idle" | "saving" | "saved" | "error";
 
 const NAV_ITEMS: { id: SettingsTab; icon: IconName; label: string; subtitle: string }[] = [
   { id: "general", icon: "sliders", label: "General", subtitle: "Appearance, workspace path, and local storage." },
-  { id: "provider", icon: "model", label: "Provider & Model", subtitle: "LLM endpoint, credentials, default model, and timeout." },
+  { id: "provider", icon: "key", label: "Provider", subtitle: "Manage LLM providers: endpoint, credentials, and which one is active." },
+  { id: "model", icon: "model", label: "Model", subtitle: "Models auto-detected from the active provider; pick the one to use." },
   { id: "policy", icon: "shield", label: "Policy & Budgets", subtitle: "Approval guardrails, planning mode, and session limits." },
   { id: "scope", icon: "globe", label: "Network & Proxy", subtitle: "Local proxy routing, write guardrails, and network defaults." },
   { id: "tools", icon: "terminal", label: "Tools & Adapters", subtitle: "External scanners and browser automation adapters." },
@@ -127,6 +136,14 @@ export function SettingsDialog({
   const [modelsError, setModelsError] = useState("");
   const [modelFilter, setModelFilter] = useState("");
   const [providerNotice, setProviderNotice] = useState("");
+  const [providers, setProviders] = useState<ProviderView[]>([]);
+  const [providersState, setProvidersState] = useState<"loading" | "idle" | "error">("idle");
+  const [providersError, setProvidersError] = useState("");
+  const [providerAction, setProviderAction] = useState("");
+  const [providerLabel, setProviderLabel] = useState("");
+  const [providerBaseUrl, setProviderBaseUrl] = useState("");
+  const [providerApiKey, setProviderApiKey] = useState("");
+  const [showProviderKey, setShowProviderKey] = useState(false);
   const modelsRequestIdRef = useRef(0);
   const didMountModelsRef = useRef(false);
 
@@ -194,6 +211,85 @@ export function SettingsDialog({
     }, 400);
     return () => window.clearTimeout(timer);
   }, [baseUrl, apiKey, loadModels, settings.baseUrl, settings.apiKeyHint]);
+
+  const loadProviders = useCallback(async () => {
+    setProvidersState("loading");
+    setProvidersError("");
+    try {
+      const list = await providersList();
+      setProviders(list);
+      setProvidersState("idle");
+    } catch (error) {
+      setProvidersState("error");
+      setProvidersError(errorMessage(error));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadProviders();
+  }, [loadProviders]);
+
+  const applyActiveProvider = (provider: ProviderView) => {
+    setBaseUrl(provider.baseUrl);
+    setApiKey("");
+    setModelFilter("");
+    setProviderNotice(`${provider.label} is now the active provider.`);
+    // An empty key makes the backend resolve the key stored for this provider.
+    void loadModels({ baseUrl: provider.baseUrl, apiKey: "" });
+  };
+
+  const handleProviderSave = async () => {
+    if (!providerLabel.trim() || !providerBaseUrl.trim()) {
+      setProvidersError("Provider name and base URL are required.");
+      return;
+    }
+    setProviderAction("saving");
+    setProvidersError("");
+    try {
+      const saved = await providerSave({
+        label: providerLabel,
+        baseUrl: providerBaseUrl,
+        apiKey: providerApiKey,
+        activate: true,
+      });
+      setProviderLabel("");
+      setProviderBaseUrl("");
+      setProviderApiKey("");
+      await loadProviders();
+      applyActiveProvider(saved);
+    } catch (error) {
+      setProvidersError(errorMessage(error));
+    } finally {
+      setProviderAction("");
+    }
+  };
+
+  const handleProviderActivate = async (id: string) => {
+    setProviderAction(id);
+    setProvidersError("");
+    try {
+      const activated = await providerActivate(id);
+      await loadProviders();
+      applyActiveProvider(activated);
+    } catch (error) {
+      setProvidersError(errorMessage(error));
+    } finally {
+      setProviderAction("");
+    }
+  };
+
+  const handleProviderDelete = async (id: string) => {
+    setProviderAction(id);
+    setProvidersError("");
+    try {
+      await providerDelete(id);
+      await loadProviders();
+    } catch (error) {
+      setProvidersError(errorMessage(error));
+    } finally {
+      setProviderAction("");
+    }
+  };
 
   const markDirty = () => {
     setDirty(true);
@@ -279,6 +375,7 @@ export function SettingsDialog({
       });
       await useAppStore.getState().initialize();
       onSaved?.();
+      void loadProviders();
       void loadModels({ baseUrl: normalizedUrl || baseUrl, apiKey });
       setDirty(false);
       setSaveState("saved");
@@ -403,6 +500,122 @@ export function SettingsDialog({
 
             {tab === "provider" && (
               <div className="settings-form">
+                <div className="provider-list">
+                  {providersState === "loading" && providers.length === 0 && (
+                    <span className="form-status">Loading providers…</span>
+                  )}
+                  {providersState === "error" && (
+                    <span className="form-status err">{providersError}</span>
+                  )}
+                  {providers.length === 0 && providersState === "idle" && (
+                    <span className="form-status">
+                      No providers yet. Add the LLM provider you use below.
+                    </span>
+                  )}
+                  {providers.map((provider) => (
+                    <div
+                      key={provider.id}
+                      className={`provider-row${provider.active ? " is-active" : ""}`}
+                    >
+                      <div className="provider-row-main">
+                        <span className="provider-row-label">
+                          {provider.label}
+                          {provider.active && <span className="provider-badge">Active</span>}
+                        </span>
+                        <span className="provider-row-url mono">{provider.baseUrl}</span>
+                        <span className="form-status">
+                          {provider.apiKeySource === "env"
+                            ? `Key: environment variable${provider.apiKeyHint ? ` (${provider.apiKeyHint})` : ""}`
+                            : provider.apiKeySource === "literal"
+                              ? "Key: stored on disk"
+                              : "Key: not set — add it when editing"}
+                        </span>
+                      </div>
+                      <div className="provider-row-actions">
+                        {!provider.active && (
+                          <button
+                            type="button"
+                            className="button"
+                            onClick={() => void handleProviderActivate(provider.id)}
+                            disabled={providerAction !== ""}
+                          >
+                            <Icon name="check" size={13} />
+                            <span>Use</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="icon-button ghost danger"
+                          aria-label={`Delete provider ${provider.label}`}
+                          onClick={() => void handleProviderDelete(provider.id)}
+                          disabled={providerAction !== ""}
+                        >
+                          <Icon name="trash" size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="field">
+                  <span className="field-label">Add or update a provider</span>
+                  <div className="settings-grid-2">
+                    <label className="field">
+                      <span className="field-sublabel">Name</span>
+                      <input
+                        value={providerLabel}
+                        onChange={(event) => setProviderLabel(event.target.value)}
+                        placeholder="OpenRouter"
+                        spellCheck={false}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-sublabel">Base URL</span>
+                      <input
+                        value={providerBaseUrl}
+                        onChange={(event) => setProviderBaseUrl(event.target.value)}
+                        placeholder="https://openrouter.ai/api/v1"
+                        spellCheck={false}
+                        autoComplete="off"
+                      />
+                    </label>
+                  </div>
+                  <label className="field">
+                    <span className="field-sublabel">API key</span>
+                    <span className="field-input-wrap">
+                      <input
+                        type={showProviderKey ? "text" : "password"}
+                        value={providerApiKey}
+                        onChange={(event) => setProviderApiKey(event.target.value)}
+                        placeholder="Leave empty to keep the stored key"
+                        spellCheck={false}
+                        autoComplete="off"
+                      />
+                      <button
+                        type="button"
+                        className="icon-button field-icon-btn"
+                        title={showProviderKey ? "Hide" : "Show"}
+                        aria-label={showProviderKey ? "Hide API key" : "Show API key"}
+                        onClick={() => setShowProviderKey(!showProviderKey)}
+                      >
+                        <Icon name={showProviderKey ? "eyeOff" : "eye"} size={15} />
+                      </button>
+                    </span>
+                  </label>
+                  <button
+                    type="button"
+                    className="button primary"
+                    onClick={() => void handleProviderSave()}
+                    disabled={providerAction === "saving"}
+                  >
+                    <Icon name="plus" size={14} />
+                    <span>{providerAction === "saving" ? "Saving…" : "Save provider"}</span>
+                  </button>
+                  {providersError && providersState !== "error" && (
+                    <span className="form-status err">{providersError}</span>
+                  )}
+                </div>
+
                 <div className="field">
                   <span className="field-label">Provider preset</span>
                   <div className="segmented theme-segmented" role="group" aria-label="Provider preset">
@@ -464,8 +677,28 @@ export function SettingsDialog({
                   <span className="form-status">{keySourceLabel}</span>
                 </label>
 
+                <label className="field">
+                  <span className="field-label">Request timeout (ms)</span>
+                  <input
+                    type="number"
+                    min={1000}
+                    step={1000}
+                    value={timeoutMs}
+                    onChange={(event) => { setTimeoutMs(event.target.value); markDirty(); }}
+                    className="mono"
+                  />
+                </label>
+              </div>
+            )}
+
+            {tab === "model" && (
+              <div className="settings-form">
                 <div className="field">
                   <span className="field-label">Default model</span>
+                  <span className="form-status">
+                    Models are auto-detected from the active provider endpoint using its
+                    API key. Pick one to use for new turns.
+                  </span>
                   {models.length > 15 && (
                     <input
                       type="search"
@@ -518,18 +751,6 @@ export function SettingsDialog({
                     </span>
                   )}
                 </div>
-
-                <label className="field">
-                  <span className="field-label">Request timeout (ms)</span>
-                  <input
-                    type="number"
-                    min={1000}
-                    step={1000}
-                    value={timeoutMs}
-                    onChange={(event) => { setTimeoutMs(event.target.value); markDirty(); }}
-                    className="mono"
-                  />
-                </label>
               </div>
             )}
 

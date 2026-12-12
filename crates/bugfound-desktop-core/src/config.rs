@@ -93,6 +93,18 @@ impl OobCfg {
     }
 }
 
+/// One managed LLM provider entry. The API key is stored exactly like the
+/// top-level one (a literal key or an `env:VAR` reference) and is never
+/// returned to the renderer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProviderEntry {
+    pub id: String,
+    pub label: String,
+    pub base_url: String,
+    pub api_key: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmCfg {
@@ -107,6 +119,14 @@ pub struct LlmCfg {
     pub max_cost_usd: f64,
     /// Extra models to try when the primary reports ModelNotFound.
     pub fallback_models: Vec<String>,
+    /// Named providers managed from Settings. The active entry's endpoint and
+    /// key are mirrored into `base_url`/`api_key`, so every existing code path
+    /// keeps reading one canonical pair.
+    #[serde(default)]
+    pub providers: Vec<ProviderEntry>,
+    /// Id of the provider whose endpoint/key is mirrored above.
+    #[serde(default)]
+    pub active_provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +247,8 @@ impl Default for LlmCfg {
             cost_per_1k_output: 0.0,
             max_cost_usd: 0.0,
             fallback_models: Vec::new(),
+            providers: Vec::new(),
+            active_provider: None,
         }
     }
 }
@@ -493,6 +515,44 @@ impl AppConfig {
         }
         if self.workspace.trim().is_empty() || self.agent.workspace.trim().is_empty() {
             return Err(anyhow!("workspace must not be empty"));
+        }
+        // Managed providers: ids are the handle the UI activates/deletes, so
+        // they must be unique and non-empty, and every endpoint must be usable.
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for provider in &self.llm.providers {
+            if provider.id.trim().is_empty() {
+                return Err(anyhow!("llm.providers entries must have a non-empty id"));
+            }
+            if !seen_ids.insert(provider.id.trim().to_string()) {
+                return Err(anyhow!(
+                    "duplicate llm.providers id '{}'",
+                    provider.id.trim()
+                ));
+            }
+            let url = provider.base_url.trim();
+            let (scheme, authority) = url
+                .split_once("://")
+                .ok_or_else(|| anyhow!("llm.providers '{}' base_url must start with http:// or https://", provider.id.trim()))?;
+            if !matches!(scheme, "http" | "https") {
+                return Err(anyhow!(
+                    "llm.providers '{}' base_url must use the http or https scheme",
+                    provider.id.trim()
+                ));
+            }
+            if authority.split(['/', '?', '#']).next().unwrap_or_default().trim().is_empty() {
+                return Err(anyhow!(
+                    "llm.providers '{}' base_url must include a host",
+                    provider.id.trim()
+                ));
+            }
+        }
+        if let Some(active) = &self.llm.active_provider {
+            if !self.llm.providers.iter().any(|p| p.id.trim() == active.trim()) {
+                return Err(anyhow!(
+                    "llm.active_provider '{}' does not match any managed provider",
+                    active.trim()
+                ));
+            }
         }
         // A cost ceiling is unenforceable without both token rates.
         if self.llm.max_cost_usd < 0.0 {

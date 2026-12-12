@@ -14,6 +14,8 @@ import {
   type HarnessControlAction,
   type HarnessPhase,
   type InvestigationView,
+  type ProviderSaveInput,
+  type ProviderView,
   type ReplayRequestInput,
   type ReplayResultView,
   type ReportView,
@@ -129,6 +131,22 @@ export function settingsSave(
 
 export async function settingsSaveExtended(update: ExtendedSettingsUpdate): Promise<void> {
   return call<void>("settings_save_extended", { update });
+}
+
+export function providersList(): Promise<ProviderView[]> {
+  return call<ProviderView[]>("providers_list");
+}
+
+export function providerSave(input: ProviderSaveInput): Promise<ProviderView> {
+  return call<ProviderView>("provider_save", { input });
+}
+
+export function providerDelete(id: string): Promise<void> {
+  return call<void>("provider_delete", { id });
+}
+
+export function providerActivate(id: string): Promise<ProviderView> {
+  return call<ProviderView>("provider_activate", { id });
 }
 
 export function engagementStart(

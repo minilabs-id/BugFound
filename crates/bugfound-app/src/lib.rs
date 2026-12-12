@@ -2,8 +2,8 @@ use bugfound_desktop_core::dto::{
     AppError, AppResult, AppSnapshot, ApprovalSummary, AuditEventView, BriefImportInput,
     BriefImportResult, BudgetStatus, EvidenceCaptureView, EvidenceDiffView,
     ExtendedSettingsInput, FindingSummary, InvestigationView, ReplayRequestInput,
-    ReplayResultView, ReportView, SessionProfilePatch, SessionProfileView, SessionSummary,
-    TimelineItem,
+    ProviderSaveInput, ProviderView, ReplayResultView, ReportView, SessionProfilePatch,
+    SessionProfileView, SessionSummary, TimelineItem,
 };
 use bugfound_desktop_core::runtime::{RuntimeEvent, RuntimeStatus};
 use bugfound_desktop_core::AppState;
@@ -214,17 +214,34 @@ fn session_delete(state: tauri::State<'_, AppState>, session: String) -> AppResu
 /// Fetch the provider's model list so the operator can pick one instead of
 /// relying on discovery (the first advertised model may be unusable).
 #[tauri::command]
-async fn models_list(state: tauri::State<'_, AppState>) -> AppResult<Vec<String>> {
+async fn models_list(
+    state: tauri::State<'_, AppState>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> AppResult<Vec<String>> {
     let config = state
         .config
         .lock()
         .map_err(|error| AppError::Config(error.to_string()))?
         .clone();
+    // The Settings dialog passes the provider it is editing (possibly still
+    // unsaved); everything else falls back to the persisted endpoint.
+    let base_url = base_url
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| config.llm.base_url.clone());
+    let api_key_override = api_key;
     let api_key = bugfound_desktop_core::config::resolve_api_key(&config.llm.api_key)
         .map_err(|error| AppError::Config(error.to_string()))?;
     let llm_config = bugfound_llm::LlmConfig {
-        base_url: config.llm.base_url.clone(),
-        api_key,
+        base_url,
+        api_key: match api_key_override {
+            Some(value) if !value.trim().is_empty() => {
+                bugfound_desktop_core::config::resolve_api_key(value.trim())
+                    .map_err(|error| AppError::Config(error.to_string()))?
+            }
+            _ => api_key,
+        },
         default_model: config.llm.default_model.clone(),
         fallback_models: config.llm.fallback_models.clone(),
         timeout_ms: config.llm.timeout_ms,
@@ -301,6 +318,29 @@ fn settings_save_extended(
     update: ExtendedSettingsInput,
 ) -> AppResult<()> {
     bugfound_desktop_core::commands::settings_save_extended(&state, update)
+}
+
+#[tauri::command]
+fn providers_list(state: tauri::State<'_, AppState>) -> AppResult<Vec<ProviderView>> {
+    bugfound_desktop_core::commands::providers_list(&state)
+}
+
+#[tauri::command]
+fn provider_save(
+    state: tauri::State<'_, AppState>,
+    input: ProviderSaveInput,
+) -> AppResult<ProviderView> {
+    bugfound_desktop_core::commands::provider_save(&state, input)
+}
+
+#[tauri::command]
+fn provider_delete(state: tauri::State<'_, AppState>, id: String) -> AppResult<()> {
+    bugfound_desktop_core::commands::provider_delete(&state, &id)
+}
+
+#[tauri::command]
+fn provider_activate(state: tauri::State<'_, AppState>, id: String) -> AppResult<ProviderView> {
+    bugfound_desktop_core::commands::provider_activate(&state, &id)
 }
 
 #[tauri::command]
@@ -430,6 +470,10 @@ pub fn run() {
             engagement_start,
             settings_save,
             settings_save_extended,
+            providers_list,
+            provider_save,
+            provider_delete,
+            provider_activate,
             models_list,
             session_delete,
             session_create,

@@ -227,6 +227,34 @@ pub struct ReportView {
     pub text: String,
 }
 
+/// Managed provider as the UI sees it: the key itself never crosses IPC.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderView {
+    pub id: String,
+    pub label: String,
+    pub base_url: String,
+    pub active: bool,
+    pub api_key_source: String,
+    pub api_key_hint: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSaveInput {
+    /// Empty creates a new provider (the id is derived from the label).
+    #[serde(default)]
+    pub id: Option<String>,
+    pub label: String,
+    pub base_url: String,
+    /// Empty keeps the stored key for an existing provider.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Mirror this provider into the active LLM endpoint after saving.
+    #[serde(default)]
+    pub activate: bool,
+}
+
 pub type SessionProfileView = bugfound_store::SessionProfile;
 pub type EvidenceCaptureView = bugfound_store::EvidenceCapture;
 pub type EvidenceDiffView = bugfound_store::EvidenceDiff;

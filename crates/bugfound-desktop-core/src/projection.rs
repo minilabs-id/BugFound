@@ -2,7 +2,10 @@
 //! user or tool data is redacted here, on the Rust side, before serialization.
 
 use crate::config::AppConfig;
-use crate::dto::{AppSnapshot, BudgetSnapshot, SessionSummary, SettingsSnapshot};
+use crate::dto::{
+    AppSnapshot, BudgetSnapshot, ExternalToolsSettingsSnapshot, NetworkSettingsSnapshot,
+    ScopeSettingsSnapshot, SessionSummary, SettingsSnapshot,
+};
 use bugfound_store::{redact, Store};
 
 /// Maximum sessions sent in the initial snapshot. The full history is loaded
@@ -24,6 +27,15 @@ pub fn app_snapshot(store: &Store, config: &AppConfig) -> anyhow::Result<AppSnap
         .collect();
 
     let budgets = config.effective_budgets();
+    let browser_adapter = if !config.external_tools.enabled {
+        "disabled".to_string()
+    } else if config.external_tools.commands.contains_key("chrome_mcp") {
+        "chrome_mcp".to_string()
+    } else if config.external_tools.commands.contains_key("playwright") {
+        "playwright".to_string()
+    } else {
+        "disabled".to_string()
+    };
     let settings = SettingsSnapshot {
         mode: config.agent.mode.clone(),
         // The workspace is an operator-controlled local path; redact anyway so
@@ -42,6 +54,35 @@ pub fn app_snapshot(store: &Store, config: &AppConfig) -> anyhow::Result<AppSnap
             requests_per_minute: budgets.requests_per_minute,
             max_tokens: budgets.max_tokens,
         },
+        timeout_ms: config.llm.timeout_ms,
+        retention_days: config.storage.retention_days,
+        llm_planning: config.agent.llm_planning,
+        scope: ScopeSettingsSnapshot {
+            in_scope: config.scope.in_scope.clone(),
+            out_of_scope: config.scope.out_of_scope.clone(),
+            notes: config
+                .scope
+                .notes
+                .as_deref()
+                .map(redact)
+                .unwrap_or_default(),
+        },
+        network: NetworkSettingsSnapshot {
+            allow_proxy: config.network.allow_proxy,
+            proxy_url: config
+                .network
+                .proxy_url
+                .as_deref()
+                .map(redact)
+                .unwrap_or_default(),
+            allow_network_write: config.network.allow_network_write,
+            allow_intrusive: config.network.allow_intrusive,
+        },
+        external_tools: ExternalToolsSettingsSnapshot {
+            enabled: config.external_tools.enabled,
+            auto_detect: config.external_tools.auto_detect,
+            browser_adapter,
+        },
     };
 
     Ok(AppSnapshot {
@@ -54,10 +95,13 @@ pub fn app_snapshot(store: &Store, config: &AppConfig) -> anyhow::Result<AppSnap
     })
 }
 
-/// Workspace is not part of `AppConfig`; it lives in UI state until Phase 5
-/// moves it into config. Keep the default here so `app.ready` is stable.
-fn workspace_from_config(_config: &AppConfig) -> String {
-    ".".into()
+fn workspace_from_config(config: &AppConfig) -> String {
+    let resolved = config.workspace();
+    if resolved.trim().is_empty() {
+        ".".into()
+    } else {
+        resolved.to_string()
+    }
 }
 
 fn api_key_source(raw: &str) -> String {

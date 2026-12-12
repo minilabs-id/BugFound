@@ -1,16 +1,9 @@
-/**
- * Shared icon component backed exclusively by Bootstrap Icons (MIT).
- *
- * Call sites keep the app's own semantic names (`send`, `target`, ...); this
- * map translates each to a `bi-*` class from the locally bundled
- * bootstrap-icons font. The font ships with the app bundle (`frontend/dist`),
- * so nothing is fetched at runtime and the strict CSP stays satisfied.
- * There are no custom/inline SVG icons anywhere in the app.
- */
 export type IconName =
+  | "brand"
   | "plus"
   | "send"
   | "target"
+  | "steer"
   | "stop"
   | "settings"
   | "sun"
@@ -18,8 +11,10 @@ export type IconName =
   | "monitor"
   | "key"
   | "link"
+  | "model"
   | "core"
   | "sessions"
+  | "gauge"
   | "finding"
   | "check"
   | "close"
@@ -27,42 +22,83 @@ export type IconName =
   | "eyeOff"
   | "clock"
   | "trash"
+  | "shield"
   | "alert"
+  | "search"
   | "copy"
-  | "chevronDown"
-  | "external"
+  | "copied"
+  | "chevronRight"
+  | "panelRight"
+  | "fileText"
+  | "keyboard"
   | "refresh"
-  | "file"
-  | "arrowDown";
+  | "sliders"
+  | "globe"
+  | "terminal"
+  | "history"
+  | "chevronDown"
+  | "chevronUp"
+  | "arrowUpRight"
+  | "arrowDown"
+  | "reuse"
+  | "download"
+  | "lock"
+  | "unlock"
+  | "pause"
+  | "play"
+  | "layers"
+  | "diff";
 
-/** Semantic name → Bootstrap Icons class. Total: every name must map. */
-const BOOTSTRAP: Record<IconName, string> = {
+const BI_CLASSES: Record<IconName, string> = {
+  brand: "bi-shield-check",
   plus: "bi-plus-lg",
-  send: "bi-send-fill",
-  target: "bi-crosshair",
-  stop: "bi-square-fill",
+  send: "bi-send",
+  target: "bi-bullseye",
+  steer: "bi-compass",
+  stop: "bi-stop-fill",
   settings: "bi-gear",
   sun: "bi-sun",
-  moon: "bi-moon-stars",
+  moon: "bi-moon",
   monitor: "bi-display",
   key: "bi-key",
   link: "bi-link-45deg",
+  model: "bi-cpu",
   core: "bi-activity",
-  sessions: "bi-layout-sidebar-inset",
+  sessions: "bi-layout-sidebar",
+  panelRight: "bi-layout-sidebar-reverse",
+  gauge: "bi-speedometer2",
   finding: "bi-bug",
   check: "bi-check-lg",
   close: "bi-x-lg",
   eye: "bi-eye",
   eyeOff: "bi-eye-slash",
-  clock: "bi-clock-history",
-  trash: "bi-trash",
+  clock: "bi-clock",
+  trash: "bi-trash3",
+  shield: "bi-shield",
   alert: "bi-exclamation-triangle",
-  copy: "bi-copy",
+  search: "bi-search",
+  copy: "bi-clipboard",
+  copied: "bi-clipboard-check",
+  chevronRight: "bi-chevron-right",
   chevronDown: "bi-chevron-down",
-  external: "bi-box-arrow-up-right",
-  refresh: "bi-arrow-clockwise",
-  file: "bi-file-earmark-text",
+  chevronUp: "bi-chevron-up",
+  arrowUpRight: "bi-arrow-up-right",
   arrowDown: "bi-arrow-down",
+  reuse: "bi-arrow-counterclockwise",
+  download: "bi-download",
+  fileText: "bi-file-earmark-text",
+  keyboard: "bi-keyboard",
+  refresh: "bi-arrow-clockwise",
+  sliders: "bi-sliders",
+  globe: "bi-globe2",
+  terminal: "bi-terminal",
+  history: "bi-clock-history",
+  lock: "bi-lock",
+  unlock: "bi-unlock",
+  pause: "bi-pause-fill",
+  play: "bi-play-fill",
+  layers: "bi-layers",
+  diff: "bi-file-diff",
 };
 
 interface IconProps {
@@ -72,10 +108,21 @@ interface IconProps {
 }
 
 export function Icon({ name, size = 16, className }: IconProps) {
+  if (name === "brand") {
+    const classes = `brand-logo-glyph${className ? ` ${className}` : ""}`;
+    return (
+      <span
+        className={classes}
+        style={{ width: `${size}px`, height: `${size}px` }}
+        aria-hidden="true"
+      />
+    );
+  }
+  const classes = `bi ${BI_CLASSES[name]} bi-icon${className ? ` ${className}` : ""}`;
   return (
     <i
-      className={`bi ${BOOTSTRAP[name]}${className ? ` ${className}` : ""}`}
-      style={{ fontSize: size, lineHeight: 1 }}
+      className={classes}
+      style={{ fontSize: `${size}px` }}
       aria-hidden="true"
     />
   );

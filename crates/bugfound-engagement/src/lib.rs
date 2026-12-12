@@ -3316,6 +3316,17 @@ pub(crate) fn decode_entities(input: &str) -> String {
 // Profile extraction
 // ---------------------------------------------------------------------------
 
+/// Convert HTML program briefs (including `<title>`, tables, and embedded
+/// `__NEXT_DATA__`/JSON-LD scope objects) to plain text; returns non-HTML text
+/// as-is so ROE and scope parsers operate on clean visible lines.
+pub fn brief_plain_text(text: &str) -> String {
+    if text.contains('<') && text.contains('>') {
+        html_to_text(text)
+    } else {
+        text.to_string()
+    }
+}
+
 /// Deterministic, offline extraction of an [`EngagementProfile`] from brief
 /// text (raw HTML is accepted too). Scans in-scope/out-of-scope sections and
 /// `-` or `*.` bullet lines. An empty `scope.in_scope` is the caller's signal

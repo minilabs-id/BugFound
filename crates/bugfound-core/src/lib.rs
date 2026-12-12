@@ -744,6 +744,42 @@ pub fn steer(store: &Store, session_id: &str, text: &str) -> Result<String> {
     enqueue_prompt(store, session_id, text, true)
 }
 
+/// Canonical JSON representation of authorization scope bound into v2 goal locks.
+pub fn canonical_scope_context_json(scope: &bugfound_policy::ScopeConfig) -> String {
+    let mut in_scope = scope.in_scope.clone();
+    let mut out_of_scope = scope.out_of_scope.clone();
+    in_scope.sort();
+    out_of_scope.sort();
+    serde_json::json!({
+        "in_scope": in_scope,
+        "out_of_scope": out_of_scope,
+        "engagement": scope.engagement,
+        "notes": scope.notes,
+    })
+    .to_string()
+}
+
+/// Re-compute and persist the v2 goal/scope lock for a session after an
+/// operator-authorized Scope & ROE profile change or lock transition.
+pub fn sync_session_goal_lock(
+    store: &Store,
+    session_id: &str,
+    scope: &bugfound_policy::ScopeConfig,
+    reason: &str,
+) -> Result<()> {
+    let Some(session) = store.get_session(session_id)? else {
+        return Ok(());
+    };
+    let context = canonical_scope_context_json(scope);
+    let digest = format!(
+        "{GOAL_LOCK_V2_PREFIX}{}",
+        digest_goal_and_context(&session.goal, Some(&context))
+    );
+    store.set_goal_lock(session_id, &digest)?;
+    let _ = store.add_event(session_id, "info", "goal_lock.relocked", reason);
+    Ok(())
+}
+
 /// Usage inherited from a parent session when a child runner starts. Only
 /// plain counters and an opaque parent id live here; domain vocabulary stays
 /// outside the core (ADR-001).

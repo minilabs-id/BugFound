@@ -1,149 +1,101 @@
-import { useCallback, useEffect, useId, useRef, type ReactNode } from "react";
-import { createPortal } from "react-dom";
-import { Icon } from "./Icon";
+import { useEffect, useRef, type ReactNode } from "react";
 
 interface Props {
+  /** Accessible label for the dialog, read by screen readers. */
   title: string;
-  icon?: ReactNode;
-  onClose: () => void;
-  /** Extra class for the dialog surface (width presets). */
-  className?: string;
-  /** Optional footer row, rendered after the scrollable body. */
-  actions?: ReactNode;
   children: ReactNode;
+  onClose: () => void;
+  /** Set initial focus to the first focusable element (default true). */
+  initialFocus?: boolean;
+  className?: string;
 }
 
 const FOCUSABLE =
-  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function focusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+    (el) => !el.hasAttribute("hidden") && el.offsetParent !== null,
+  );
+}
 
 /**
- * One modal surface for every dialog in the app.
- *
- * Owns the parts each dialog kept getting wrong on its own: Escape closes,
- * Tab cycles inside the dialog, focus moves to the first control on open, and
- * focus returns to whatever opened it on close. The backdrop is a sibling, not
- * a parent, so a stray click cannot close the dialog by bubbling through the
- * panel.
+ * Accessible modal dialog wrapper (WAI-ARIA APG "Dialog (Modal)" pattern):
+ * focus moves into the dialog on open, Tab/Shift+Tab are trapped inside,
+ * Escape closes, and focus returns to the element that opened it on close.
+ * Background content is marked inert so screen readers can't escape it.
  */
-export function Dialog({ title, icon, onClose, className, actions, children }: Props) {
-  const surfaceRef = useRef<HTMLElement>(null);
-  const restoreRef = useRef<Element | null>(null);
-  const titleId = useId();
-  // Kept in a ref so the mount effect never re-runs on a parent re-render. The
-  // status poll re-renders the whole app every 1.5s; depending on `onClose`
-  // here would steal focus from whatever the operator is typing into.
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+export function Dialog({ title, children, onClose, initialFocus = true, className = "" }: Props) {
+  const ref = useRef<HTMLDivElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  useEffect(() => {    restoreRef.current = document.activeElement;
-    const surface = surfaceRef.current;
-    // Focus the panel itself first: a screen reader then announces the dialog
-    // title before anything else, and Tab moves to the first control inside.
-    surface?.focus();
+  useEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    returnFocusRef.current = document.activeElement as HTMLElement | null;
+
+    // Make everything outside this dialog inert.
+    document.querySelectorAll<HTMLElement>("body > *").forEach((el) => {
+      if (el === node.parentElement || node.contains(el)) return;
+      el.setAttribute("inert", "");
+      el.setAttribute("data-dialog-inert", "1");
+    });
+
+    // Move initial focus once when the dialog opens.
+    if (initialFocus) {
+      const targets = focusableElements(node);
+      (targets[0] ?? node).focus();
+    }
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        closeRef.current();
+        onCloseRef.current();
         return;
       }
-      if (event.key !== "Tab" || !surface) return;
-      const items = Array.from(surface.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
-        (item) => item.offsetParent !== null || item === document.activeElement,
-      );
-      if (!items.length) {
-        event.preventDefault();
-        surface.focus();
-        return;
-      }
-      const first = items[0];
-      const last = items[items.length - 1];
-      const active = document.activeElement;
-      if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      } else if (event.shiftKey && (active === first || active === surface)) {
+      if (event.key !== "Tab") return;
+      const targets = focusableElements(node);
+      if (targets.length === 0) return;
+      const first = targets[0];
+      const last = targets[targets.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
         event.preventDefault();
         last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
       }
     };
 
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("keydown", onKeyDown, true);
-      const restore = restoreRef.current;
-      if (restore instanceof HTMLElement && document.contains(restore)) restore.focus();
+      requestAnimationFrame(() => {
+        // Un-inert everything we previously marked, then restore focus to the
+        // element that opened the dialog.
+        document.querySelectorAll<HTMLElement>("[data-dialog-inert]").forEach((el) => {
+          el.removeAttribute("data-dialog-inert");
+          el.removeAttribute("inert");
+        });
+        returnFocusRef.current?.focus?.();
+      });
     };
-  }, []);
+  }, [initialFocus]);
 
-  return createPortal(
-    <>
-      <div className="dialog-backdrop" aria-hidden="true" onClick={onClose} />
+  return (
+    <div className="dialog-backdrop" role="presentation" onClick={onClose}>
       <section
-        className={`settings-dialog${className ? ` ${className}` : ""}`}
+        ref={ref}
+        className={`settings-dialog ${className}`}
         role="dialog"
         aria-modal="true"
-        aria-labelledby={titleId}
-        tabIndex={-1}
-        ref={surfaceRef}
+        aria-label={title}
+        onClick={(event) => event.stopPropagation()}
       >
-        <div className="dialog-header">
-          <div className="dialog-title">
-            {icon}
-            <h2 id={titleId}>{title}</h2>
-          </div>
-          <button type="button" className="icon-button ghost" aria-label="Close dialog" onClick={onClose}>
-            <Icon name="close" size={16} />
-          </button>
-        </div>
-        <div className="dialog-body">{children}</div>
-        {actions && <div className="dialog-actions">{actions}</div>}
+        {children}
       </section>
-    </>,
-    document.body,
-  );
-}
-
-interface ConfirmProps {
-  title: string;
-  message: string;
-  confirmLabel: string;
-  tone?: "primary" | "danger";
-  onConfirm: () => void;
-  onCancel: () => void;
-}
-
-/** Two-button decision. Used anywhere an action cannot be taken back. */
-export function ConfirmDialog({
-  title,
-  message,
-  confirmLabel,
-  tone = "primary",
-  onConfirm,
-  onCancel,
-}: ConfirmProps) {
-  const cancel = useCallback(() => onCancel(), [onCancel]);
-  return (
-    <Dialog
-      title={title}
-      className="confirm-dialog"
-      onClose={cancel}
-      actions={
-        <>
-          <button type="button" className="button" onClick={cancel}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            className={`button ${tone === "danger" ? "danger" : "primary"}`}
-            onClick={onConfirm}
-          >
-            {confirmLabel}
-          </button>
-        </>
-      }
-    >
-      <p className="dialog-message">{message}</p>
-    </Dialog>
+    </div>
   );
 }

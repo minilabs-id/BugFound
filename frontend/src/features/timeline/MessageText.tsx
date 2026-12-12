@@ -1,121 +1,155 @@
-import { memo, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { parseInline, parseMarkdown, type Inline } from "../../lib/markdown";
+import { parseMarkdownBlocks } from "../../lib/timelineBlocks";
 
-function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <button
-      type="button"
-      className="icon-button ghost code-copy"
-      title={copied ? "Copied" : "Copy code"}
-      aria-label={copied ? "Copied" : "Copy code"}
-      onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
-          setCopied(true);
-          window.setTimeout(() => setCopied(false), 1400);
-        });
-      }}
-    >
-      <Icon name={copied ? "check" : "copy"} size={13} />
-    </button>
-  );
-}
+/** Dependency-free technical Markdown renderer for investigation messages. */
+export function MessageText({ text }: { text: string }) {
+  const blocks = parseMarkdownBlocks(text);
 
-function InlineRuns({ runs }: { runs: Inline[] }) {
   return (
-    <>
-      {runs.map((run, index) => {
-        if (run.type === "code") return <code key={index}>{run.text}</code>;
-        if (run.type === "strong") return <strong key={index}>{run.text}</strong>;
-        if (run.type === "link") {
-          // The webview has no browser plugin, so an anchor would be a dead
-          // control. The target stays available through the tooltip instead.
+    <div className="msg-blocks">
+      {blocks.map((block, index) => {
+        if (block.type === "code") {
+          return <CodeBlock key={index} lang={block.lang} content={block.content} />;
+        }
+        if (block.type === "heading") {
+          const Tag = block.level === 1 ? "h2" : block.level === 2 ? "h3" : "h4";
           return (
-            <span className="msg-link" key={index} title={run.href}>
-              {run.text}
-            </span>
+            <Tag className={`msg-h msg-h-${block.level}`} key={index}>
+              {inlineFormat(block.text)}
+            </Tag>
           );
         }
-        return <span key={index}>{run.text}</span>;
-      })}
-    </>
-  );
-}
-
-function Inline({ text }: { text: string }) {
-  return <InlineRuns runs={parseInline(text)} />;
-}
-
-/**
- * Renderer for the agent's markdown-ish replies.
- *
- * Fenced code is the reason this exists: security answers are mostly HTTP
- * requests and payloads, and showing them as one wrapped paragraph destroys
- * them. Everything else stays conservative (see `lib/markdown.ts`).
- */
-export const MessageText = memo(function MessageText({ text }: { text: string }) {
-  // Parsed once per text: the app re-renders on every status poll, and
-  // re-parsing a long transcript each time is pure waste.
-  const blocks = useMemo(() => parseMarkdown(text), [text]);
-  return (
-    <div className="msg-body">
-      {blocks.map((block, index): ReactNode => {
-        switch (block.type) {
-          case "code":
-            return (
-              <div className="code-block" key={index}>
-                <div className="code-head">
-                  <span className="code-lang">{block.lang || "text"}</span>
-                  <CopyButton text={block.text} />
-                </div>
-                <pre>
-                  <code>{block.text}</code>
-                </pre>
-              </div>
-            );
-          case "heading":
-            return (
-              <h3 className={`msg-h msg-h${Math.min(block.level, 3)}`} key={index}>
-                <Inline text={block.text} />
-              </h3>
-            );
-          case "ul":
-            return (
-              <ul className="msg-list" key={index}>
-                {block.items.map((item, itemIndex) => (
-                  <li key={itemIndex}>
-                    <Inline text={item} />
-                  </li>
-                ))}
-              </ul>
-            );
-          case "ol":
-            return (
-              <ol className="msg-list" key={index}>
-                {block.items.map((item, itemIndex) => (
-                  <li key={itemIndex}>
-                    <Inline text={item} />
-                  </li>
-                ))}
-              </ol>
-            );
-          case "quote":
-            return (
-              <blockquote className="msg-quote" key={index}>
-                <Inline text={block.text} />
-              </blockquote>
-            );
-          case "hr":
-            return <hr className="msg-rule" key={index} />;
-          default:
-            return (
-              <p className="msg-p" key={index}>
-                <Inline text={block.text} />
-              </p>
-            );
+        if (block.type === "ul") {
+          return (
+            <ul className="msg-ul" key={index}>
+              {block.items.map((item, itemIndex) => (
+                <li key={itemIndex}>{inlineFormat(item)}</li>
+              ))}
+            </ul>
+          );
         }
+        if (block.type === "ol") {
+          return (
+            <ol className="msg-ol" key={index}>
+              {block.items.map((item, itemIndex) => (
+                <li key={itemIndex}>{inlineFormat(item)}</li>
+              ))}
+            </ol>
+          );
+        }
+        if (block.type === "blockquote") {
+          return (
+            <blockquote className="msg-blockquote" key={index}>
+              {block.lines.map((line, lineIndex) => (
+                <p key={lineIndex}>{inlineFormat(line)}</p>
+              ))}
+            </blockquote>
+          );
+        }
+        return (
+          <p className="msg-p" key={index}>
+            {inlineFormat(block.text)}
+          </p>
+        );
       })}
     </div>
   );
-});
+}
+
+function CodeBlock({ lang, content }: { lang: string; content: string }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  async function copyCode() {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      /* Clipboard may be unavailable in restricted contexts. */
+    }
+  }
+
+  return (
+    <div className="msg-code-block">
+      <div className="msg-code-bar">
+        <span className="msg-code-lang mono">{lang}</span>
+        <button
+          type="button"
+          className="msg-code-copy"
+          onClick={copyCode}
+          aria-label={`Copy ${lang} code`}
+        >
+          <Icon name={copied ? "check" : "copy"} size={12} />
+          <span>{copied ? "Copied" : "Copy"}</span>
+        </button>
+      </div>
+      <pre className="msg-code-pre">
+        <code>{content}</code>
+      </pre>
+    </div>
+  );
+}
+
+const INLINE_TOKEN_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|https?:\/\/[^\s<>()]+)/g;
+
+function splitTrailingPunctuation(url: string): { clean: string; trailing: string } {
+  const match = url.match(/^(.*?)([.,!?:;]+)$/);
+  if (!match) return { clean: url, trailing: "" };
+  return { clean: match[1], trailing: match[2] };
+}
+
+function inlineFormat(text: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  const re = new RegExp(INLINE_TOKEN_RE.source, "g");
+
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    const key = `${match.index}-${token.length}`;
+
+    if (token.startsWith("`") && token.endsWith("`")) {
+      nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
+    } else if (token.startsWith("**") && token.endsWith("**")) {
+      nodes.push(<strong key={key}>{token.slice(2, -2)}</strong>);
+    } else if (token.startsWith("*") && token.endsWith("*") && token.length > 2) {
+      nodes.push(<em key={key}>{token.slice(1, -1)}</em>);
+    } else if (token.startsWith("http://") || token.startsWith("https://")) {
+      const { clean, trailing } = splitTrailingPunctuation(token);
+      nodes.push(
+        <a
+          key={key}
+          className="msg-link"
+          href={clean}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          {clean}
+        </a>,
+      );
+      if (trailing) nodes.push(trailing);
+    } else {
+      nodes.push(token);
+    }
+
+    lastIndex = match.index + token.length;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+
+  return nodes;
+}

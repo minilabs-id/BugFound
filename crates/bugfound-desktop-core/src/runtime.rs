@@ -442,6 +442,26 @@ impl RuntimeHandle {
         }
     }
 
+    pub fn pause(&self, session: &str) {
+        request_stop(&self.store, session);
+        if let Some(db_path) = &self.db_path {
+            if self.store.get_engagement(session).ok().flatten().is_some() {
+                let _ = bugfound_engagement::pause_at(db_path, session);
+            }
+        }
+    }
+
+    pub fn resume(&self, session: &str) {
+        let _ = self
+            .store
+            .clear_session_flag(session, bugfound_core::STOP_REQUESTED_FLAG);
+        if let Some(db_path) = &self.db_path {
+            if self.store.get_engagement(session).ok().flatten().is_some() {
+                let _ = bugfound_engagement::resume_at(db_path, session);
+            }
+        }
+    }
+
     pub fn decide(
         &self,
         config: AppConfig,
@@ -794,6 +814,107 @@ fn build_runner(store: &Store, config: &AppConfig) -> anyhow::Result<Runner> {
         build_policy_config(policy),
         agent,
     ))
+}
+
+pub(crate) fn strip_http_response_headers(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with("HTTP/") {
+        if let Some(pos) = trimmed.find("\r\n\r\n") {
+            return &trimmed[pos + 4..];
+        }
+        if let Some(pos) = trimmed.find("\n\n") {
+            return &trimmed[pos + 2..];
+        }
+    }
+    raw
+}
+
+/// Inspect a fetched program-brief response: reject empty bodies, WAF/bot
+/// challenge pages, and empty JavaScript SPA shells so the caller surfaces an
+/// actionable message instead of importing junk as scope.
+pub(crate) fn inspect_brief_response(
+    structured: Option<&serde_json::Value>,
+    raw_response_or_text: &str,
+) -> std::result::Result<String, (Option<u16>, &'static str, String)> {
+    let status = structured
+        .and_then(|v| v.get("status"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| n as u16);
+
+    let stripped = strip_http_response_headers(raw_response_or_text).trim();
+    let body = if stripped.is_empty() {
+        structured
+            .and_then(|v| v.get("body"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+    } else {
+        stripped
+    };
+
+    if body.is_empty() {
+        return Err((
+            status,
+            "empty_brief_response",
+            "Fetched page returned an empty response body. Paste the program scope/ROE text directly into chat or the Scope Importer.".into(),
+        ));
+    }
+
+    let body_lower = body.to_ascii_lowercase();
+    let blocked_status = matches!(status, Some(401 | 403 | 429 | 503));
+    let title_blocked = body_lower.contains("<title>access denied")
+        || body_lower.contains("<title>403 forbidden")
+        || body_lower.contains("<title>just a moment");
+    let waf_marker = body_lower.contains("just a moment...")
+        || body_lower.contains("cf-browser-verification")
+        || body_lower.contains("/cdn-cgi/challenge-platform")
+        || body_lower.contains("cf_chl_opt")
+        || body_lower.contains("enable javascript and cookies to continue")
+        || body_lower.contains("attention required! | cloudflare")
+        || body_lower.contains("checking your browser before accessing")
+        || body_lower.contains("perimeterx")
+        || body_lower.contains("incapsula incident id")
+        || title_blocked;
+
+    if blocked_status || waf_marker {
+        let status_label = status
+            .map(|code| format!("HTTP {code} / "))
+            .unwrap_or_default();
+        return Err((
+            status,
+            "challenge_or_waf_detected",
+            format!(
+                "Program brief fetch was blocked ({status_label}bot-protection or JS challenge detected). Open the program page in your browser and paste its scope/ROE text directly into chat or Brief Importer."
+            ),
+        ));
+    }
+
+    let plain = bugfound_engagement::brief_plain_text(body);
+    let looks_like_html = body_lower.contains("<html")
+        || body_lower.contains("<!doctype")
+        || body_lower.contains("<div");
+    let has_spa_shell = body_lower.contains("id=\"root\"")
+        || body_lower.contains("id=\"app\"")
+        || body_lower.contains("id=\"__next\"")
+        || body_lower.contains("id='root'")
+        || body_lower.contains("id='app'")
+        || body_lower.contains("id='__next'")
+        || body_lower.contains("you need to enable javascript");
+    let visible_chars: usize = plain
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("Program:"))
+        .map(str::len)
+        .sum();
+    if looks_like_html && has_spa_shell && visible_chars < 120 {
+        return Err((
+            status,
+            "empty_spa_shell",
+            "Program page rendered as an empty JavaScript SPA shell without inline brief data. Open the page in a browser and paste the visible scope/ROE text into chat or Brief Importer.".into(),
+        ));
+    }
+
+    Ok(body.to_string())
 }
 
 #[cfg(test)]

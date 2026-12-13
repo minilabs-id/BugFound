@@ -176,15 +176,21 @@ impl RuntimeHandle {
                             worker_busy.clone(),
                         );
                         let forwarder = forward_deltas(delta_rx, &events, String::new());
+                        // NOTE: `runtime.block_on` must stay in this scope but no
+                        // guard of `active`/`busy` may be held across it, and no
+                        // re-lock of `active` may happen inside it: the watcher
+                        // thread holds `busy` while it polls `active`. Selecting
+                        // the session after the turn therefore happens after the
+                        // join, never inside the blocking section.
                         let outcome = runtime.block_on(async {
                             let runner = build_runner(&store, &config)?;
                             let text = runner
                                 .run_goal_stream_reported(&text, Some(delta_tx), Some(session_tx))
                                 .await?;
-                            let session = newest_session(&store);
-                            set_active(&worker_active, session.clone());
-                            Ok((session.unwrap_or_default(), text))
+                            Ok(text)
                         });
+                        let outcome =
+                            outcome.map(|text| (newest_session(&store).unwrap_or_default(), text));
                         emit_terminal(forwarder, &events, outcome);
                         let _ = started_forwarder.join();
                         set_busy(&worker_busy, false);

@@ -4946,10 +4946,8 @@ impl Tool for HttpReplayTool {
                     if let Some(Value::Object(map)) = result.structured.as_mut() {
                         map.insert("diff".into(), diff_structured.clone());
                     }
-                    let summary = format!(
-                        "{}\n\n[replay_diff]\n{}",
-                        result.output, diff_res.output
-                    );
+                    let summary =
+                        format!("{}\n\n[replay_diff]\n{}", result.output, diff_res.output);
                     result.output = truncate(&summary);
                 }
             }

@@ -1,9 +1,9 @@
 use bugfound_desktop_core::dto::{
     AppError, AppResult, AppSnapshot, ApprovalSummary, AuditEventView, BriefImportInput,
-    BriefImportResult, BudgetStatus, EvidenceCaptureView, EvidenceDiffView,
-    ExtendedSettingsInput, FindingSummary, InvestigationView, ReplayRequestInput,
-    ProviderSaveInput, ProviderView, ReplayResultView, ReportView, SessionProfilePatch,
-    SessionProfileView, SessionSummary, TimelineItem,
+    BriefImportResult, BudgetStatus, EvidenceCaptureView, EvidenceDiffView, ExtendedSettingsInput,
+    FindingSummary, InvestigationView, ProviderSaveInput, ProviderView, ReplayRequestInput,
+    ReplayResultView, ReportView, SessionProfilePatch, SessionProfileView, SessionSummary,
+    TimelineItem,
 };
 use bugfound_desktop_core::runtime::{RuntimeEvent, RuntimeStatus};
 use bugfound_desktop_core::AppState;
@@ -440,7 +440,12 @@ fn evidence_bind_finding(
     capture_id: String,
     finding_id: String,
 ) -> AppResult<()> {
-    bugfound_desktop_core::commands::evidence_bind_finding(&state, &session_id, &capture_id, &finding_id)
+    bugfound_desktop_core::commands::evidence_bind_finding(
+        &state,
+        &session_id,
+        &capture_id,
+        &finding_id,
+    )
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

@@ -530,16 +530,25 @@ impl AppConfig {
                 ));
             }
             let url = provider.base_url.trim();
-            let (scheme, authority) = url
-                .split_once("://")
-                .ok_or_else(|| anyhow!("llm.providers '{}' base_url must start with http:// or https://", provider.id.trim()))?;
+            let (scheme, authority) = url.split_once("://").ok_or_else(|| {
+                anyhow!(
+                    "llm.providers '{}' base_url must start with http:// or https://",
+                    provider.id.trim()
+                )
+            })?;
             if !matches!(scheme, "http" | "https") {
                 return Err(anyhow!(
                     "llm.providers '{}' base_url must use the http or https scheme",
                     provider.id.trim()
                 ));
             }
-            if authority.split(['/', '?', '#']).next().unwrap_or_default().trim().is_empty() {
+            if authority
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            {
                 return Err(anyhow!(
                     "llm.providers '{}' base_url must include a host",
                     provider.id.trim()
@@ -547,7 +556,12 @@ impl AppConfig {
             }
         }
         if let Some(active) = &self.llm.active_provider {
-            if !self.llm.providers.iter().any(|p| p.id.trim() == active.trim()) {
+            if !self
+                .llm
+                .providers
+                .iter()
+                .any(|p| p.id.trim() == active.trim())
+            {
                 return Err(anyhow!(
                     "llm.active_provider '{}' does not match any managed provider",
                     active.trim()

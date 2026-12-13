@@ -10,9 +10,6 @@ import {
   settingsSaveExtended,
 } from "../../lib/ipc";
 import {
-  PROVIDER_PRESETS,
-  detectProviderPreset,
-  isOpenRouterHost,
   normalizeProviderBaseUrl,
   resolveBaseUrlForApiKey,
   sanitizeDiscoveryError,
@@ -48,7 +45,7 @@ type SaveState = "idle" | "saving" | "saved" | "error";
 const NAV_ITEMS: { id: SettingsTab; icon: IconName; label: string; subtitle: string }[] = [
   { id: "general", icon: "sliders", label: "General", subtitle: "Appearance, workspace path, and local storage." },
   { id: "provider", icon: "key", label: "Provider", subtitle: "Manage LLM providers: endpoint, credentials, and which one is active." },
-  { id: "model", icon: "model", label: "Model", subtitle: "Models auto-detected from the active provider; pick the one to use." },
+  { id: "model", icon: "model", label: "Model", subtitle: "" },
   { id: "policy", icon: "shield", label: "Policy & Budgets", subtitle: "Approval guardrails, planning mode, and session limits." },
   { id: "scope", icon: "globe", label: "Network & Proxy", subtitle: "Local proxy routing, write guardrails, and network defaults." },
   { id: "tools", icon: "terminal", label: "Tools & Adapters", subtitle: "External scanners and browser automation adapters." },
@@ -151,17 +148,34 @@ export function SettingsDialog({
     setTab(initialTab);
   }, [initialTab]);
 
-  const activePreset = useMemo(() => detectProviderPreset(baseUrl), [baseUrl]);
-  const activePresetConfig = useMemo(
-    () => PROVIDER_PRESETS.find((preset) => preset.id === activePreset),
-    [activePreset],
-  );
-
-  const filteredModels = useMemo(() => {
+  // The pinned model is persisted as the default model; the list below only
+  // offers the models that are not pinned yet and match the search box.
+  const pinnedModel = model.trim();
+  const searchResults = useMemo(() => {
     const query = modelFilter.trim().toLowerCase();
-    if (!query) return models;
-    return models.filter((id) => id.toLowerCase().includes(query));
-  }, [models, modelFilter]);
+    const pinnedKey = model.trim().toLowerCase();
+    return models.filter((id) => {
+      const key = id.toLowerCase();
+      if (pinnedKey && key === pinnedKey) return false;
+      return query ? key.includes(query) : true;
+    });
+  }, [models, modelFilter, model]);
+
+  const pinModel = (id: string) => {
+    setModel(id);
+    setModelFilter("");
+    markDirty();
+    setSaveState("idle");
+    setSaveError("");
+  };
+
+  const unpinModel = () => {
+    setModel("");
+    setModelFilter("");
+    markDirty();
+    setSaveState("idle");
+    setSaveError("");
+  };
 
   const keySourceLabel =
     settings.apiKeySource === "literal"
@@ -299,17 +313,6 @@ export function SettingsDialog({
     }
   };
 
-  const handlePresetSelect = (nextBaseUrl: string) => {
-    if (normalizeProviderBaseUrl(baseUrl) === normalizeProviderBaseUrl(nextBaseUrl)) return;
-    setBaseUrl(nextBaseUrl);
-    if (apiKey.trim() === "env:OPENAI_API_KEY" && detectProviderPreset(nextBaseUrl) !== "openai") {
-      setApiKey("");
-    }
-    setModelFilter("");
-    setProviderNotice("");
-    markDirty();
-  };
-
   const handleApiKeyChange = (nextKey: string) => {
     setApiKey(nextKey);
     const resolvedUrl = resolveBaseUrlForApiKey(baseUrl, nextKey);
@@ -416,7 +419,7 @@ export function SettingsDialog({
           <div className="settings-content-header">
             <div className="settings-content-heading">
               <h2>{activeNav.label}</h2>
-              <p>{activeNav.subtitle}</p>
+              {activeNav.subtitle && <p>{activeNav.subtitle}</p>}
             </div>
             <button type="button" className="icon-button ghost" aria-label="Close settings" onClick={onClose}>
               <Icon name="close" size={16} />
@@ -616,22 +619,6 @@ export function SettingsDialog({
                   )}
                 </div>
 
-                <div className="field">
-                  <span className="field-label">Provider preset</span>
-                  <div className="segmented theme-segmented" role="group" aria-label="Provider preset">
-                    {PROVIDER_PRESETS.map((preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        className={activePreset === preset.id ? "is-active" : ""}
-                        onClick={() => handlePresetSelect(preset.baseUrl)}
-                      >
-                        <span>{preset.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
                 <label className="field">
                   <span className="field-label">Base URL</span>
                   <input
@@ -659,7 +646,7 @@ export function SettingsDialog({
                       placeholder={
                         settings.apiKeySource === "literal"
                           ? "••••••••"
-                          : (activePresetConfig?.keyPlaceholder ?? "env:OPENAI_API_KEY")
+                          : "env:OPENAI_API_KEY"
                       }
                       spellCheck={false}
                       autoComplete="off"
@@ -692,64 +679,69 @@ export function SettingsDialog({
             )}
 
             {tab === "model" && (
-              <div className="settings-form">
-                <div className="field">
-                  <span className="field-label">Default model</span>
-                  <span className="form-status">
-                    Models are auto-detected from the active provider endpoint using its
-                    API key. Pick one to use for new turns.
-                  </span>
-                  {models.length > 15 && (
+              <div className="model-page">
+                <div className="model-search-row">
+                  <span className="field-input-wrap">
                     <input
                       type="search"
-                      aria-label="Filter models"
+                      aria-label="Search models"
                       value={modelFilter}
                       onChange={(event) => setModelFilter(event.target.value)}
-                      placeholder={`Filter ${models.length} models (e.g. claude, gpt, gemini, deepseek)...`}
+                      placeholder="Search models"
                       spellCheck={false}
                       autoComplete="off"
                     />
-                  )}
-                  <span className="field-input-wrap">
-                    <select
-                      aria-label="Default model"
-                      value={model}
-                      onChange={(event) => { setModel(event.target.value); markDirty(); }}
-                    >
-                      <option value="">Auto (discovery)</option>
-                      {filteredModels.map((id) => <option key={id} value={id}>{id}</option>)}
-                      {model && !filteredModels.includes(model) && (
-                        <option value={model}>
-                          {models.includes(model) ? model : `${model} (saved)`}
-                        </option>
-                      )}
-                    </select>
                     <button
                       type="button"
                       className="icon-button field-icon-btn"
-                      title="Reload models from provider"
-                      aria-label="Reload models from provider"
+                      aria-label="Refresh models"
                       onClick={() => void loadModels({ baseUrl, apiKey })}
                       disabled={modelsState === "loading"}
                     >
                       <Icon name="refresh" size={15} />
                     </button>
                   </span>
-                  {modelsState === "loading" && (
-                    <span className="form-status">Loading models from provider…</span>
+                </div>
+
+                {modelsState === "error" && (
+                  <span className="form-status err">
+                    {modelsError || "Could not load models."}
+                  </span>
+                )}
+
+                {pinnedModel && (
+                  <div className="model-row is-pinned">
+                    <span className="model-row-name mono">{pinnedModel}</span>
+                    <button
+                      type="button"
+                      className="icon-button ghost"
+                      aria-label={`Unpin ${pinnedModel}`}
+                      onClick={() => unpinModel()}
+                    >
+                      <Icon name="close" size={14} />
+                    </button>
+                  </div>
+                )}
+
+                <div className="model-list" role="listbox" aria-label="Models">
+                  {modelsState === "loading" && <div className="model-empty">Loading…</div>}
+                  {modelsState !== "loading" && searchResults.length === 0 && (
+                    <div className="model-empty">
+                      {models.length === 0 ? "No models available." : "No models match your search."}
+                    </div>
                   )}
-                  {modelsState === "error" && (
-                    <span className="form-status err">
-                      {modelsError || "Could not load models."}
-                    </span>
-                  )}
-                  {modelsState === "idle" && models.length > 0 && (
-                    <span className={`form-status${isOpenRouterHost(baseUrl) ? " ok" : ""}`}>
-                      {modelFilter.trim()
-                        ? `Showing ${filteredModels.length} of ${models.length} models.`
-                        : `${models.length} models loaded${isOpenRouterHost(baseUrl) ? " from OpenRouter" : ""}.`}
-                    </span>
-                  )}
+                  {searchResults.map((id) => (
+                    <button
+                      key={id}
+                      type="button"
+                      role="option"
+                      aria-selected={false}
+                      className="model-row"
+                      onClick={() => pinModel(id)}
+                    >
+                      <span className="model-row-name mono">{id}</span>
+                    </button>
+                  ))}
                 </div>
               </div>
             )}

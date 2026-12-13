@@ -89,7 +89,10 @@ export function investigationView(engagementId: string): Promise<InvestigationVi
 }
 
 export function auditEvents(engagementId: string, limit = 50): Promise<AuditEventView[]> {
-  return call<AuditEventView[]>("audit_events", { engagementId, limit });
+  // `limit` is required by the command; clamp to the same window the backend
+  // accepts so a caller can never send 0 or an absurd page size.
+  const safeLimit = Number.isFinite(limit) ? Math.min(Math.max(Math.floor(limit), 1), 500) : 50;
+  return call<AuditEventView[]>("audit_events", { engagementId, limit: safeLimit });
 }
 
 export function reportRead(engagementId: string): Promise<ReportView> {

@@ -2224,6 +2224,73 @@ select:hover {
   gap: var(--space-4);
 }
 
+/* Model picker (Settings > Model): a list, not a dropdown */
+.model-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-height: 0;
+}
+
+.model-search-row input {
+  width: 100%;
+  height: 36px;
+}
+
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 340px;
+  overflow-y: auto;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+  padding: 7px var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.model-row:hover {
+  background: var(--surface-hover);
+}
+
+.model-row.is-pinned {
+  border: 1px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  cursor: default;
+}
+
+.model-row-name {
+  font-size: var(--text-12);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-empty {
+  padding: var(--space-4);
+  font-size: var(--text-12);
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.model-empty.err {
+  color: var(--danger);
+}
+
 /* Managed providers list (Settings > Provider) */
 .provider-list {
   display: flex;

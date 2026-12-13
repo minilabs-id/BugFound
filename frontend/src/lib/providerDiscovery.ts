@@ -225,8 +225,14 @@ export function shouldAutoFetchModels(baseUrl: string, apiKey: string): boolean 
   if (isOpenRouterHost(normalized) || isLocalHostUrl(normalized)) {
     return true;
   }
-  if (!trimmedKey || trimmedKey.startsWith("env:")) {
-    return false;
+  // An empty field means "use the key already stored for this provider": the
+  // Rust backend resolves it, so discovery must still run.
+  if (!trimmedKey) {
+    return true;
+  }
+  // An `env:VAR` reference is resolved server-side too — never gate on its length.
+  if (trimmedKey.startsWith("env:")) {
+    return true;
   }
   return trimmedKey.length >= 12;
 }

@@ -932,6 +932,27 @@ fn search_rounds_retry_needs_review_playbook_with_different_angle() {
     let tasks = Store::open(&paths.db).unwrap().list_tasks(&id).unwrap();
     assert!(tasks.iter().all(|task| task.status == "needs-review"));
     assert!(report_from(&events).contains("Search rounds: 2 of 2"));
+
+    // M11: the stop reason is persisted on the investigation state and mirrored
+    // as a hash-chained audit event so a later run can explain why it stopped.
+    let store = Store::open(&paths.db).unwrap();
+    if let Some(got) = store.get_investigation_state(&id).unwrap() {
+        let state: serde_json::Value = serde_json::from_str(&got.state_json).unwrap();
+        let reason = state["stop_reason"].as_str().expect("stop_reason set");
+        assert!(
+            reason.to_lowercase().contains("round budget") || reason.contains("playbook"),
+            "unexpected stop reason: {reason}"
+        );
+    }
+    let stops: Vec<serde_json::Value> = store
+        .list_investigation_events(&id, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "stop_reason")
+        .map(|event| serde_json::from_str(&event.payload_json).unwrap())
+        .collect();
+    assert!(!stops.is_empty(), "stop_reason audit event not recorded");
+    assert!(stops.iter().all(|payload| payload["reason"].is_string()));
 }
 
 #[test]

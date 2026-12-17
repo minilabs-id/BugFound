@@ -2591,6 +2591,48 @@ async fn run_engagement(
     // engagement that stopped early is never stamped `completed`.
     let _ = store.set_engagement_state(id, outcome);
     let _ = store.upsert_engagement_control(id, outcome);
+    // M11: record why the run stopped on the investigation state, and mirror it
+    // as a hash-chained audit event. Best effort: a bookkeeping failure must
+    // never hide the report that was just produced.
+    let stop_detail = if aborted {
+        "operator abort".to_string()
+    } else if ack_applied {
+        "operator acknowledgement applied to unparsed ROE constraint(s)".to_string()
+    } else if status.tasks_done < status.tasks_total {
+        format!(
+            "round budget spent with {} of {} playbook tasks evidenced",
+            status.tasks_done, status.tasks_total
+        )
+    } else if coverage == 0 {
+        "no coverage recorded".to_string()
+    } else if open_hypotheses > 0 {
+        format!("{open_hypotheses} hypotheses left unresolved")
+    } else {
+        "all playbooks evidenced and hypotheses resolved".to_string()
+    };
+    if let Ok((mut state, revision)) = investigation::load(store, id) {
+        state.stop_reason = Some(stop_detail.clone());
+        state.phase = outcome.to_string();
+        if investigation::save(store, &state, revision).is_ok() {
+            let _ = investigation::audit(
+                store,
+                investigation::AuditInput {
+                    engagement_id: id,
+                    run_id: id,
+                    step_id: &rounds_run.to_string(),
+                    call_id: "outcome",
+                    kind: "stop_reason",
+                    actor: "harness",
+                    payload: &json!({
+                        "outcome": outcome,
+                        "reason": stop_detail,
+                        "rounds_run": rounds_run,
+                        "max_rounds": max_rounds,
+                    }),
+                },
+            );
+        }
+    }
     let report = build_canonical_report(
         store,
         ReportContext {

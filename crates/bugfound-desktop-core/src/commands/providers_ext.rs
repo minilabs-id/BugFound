@@ -149,11 +149,12 @@ pub fn provider_save(state: &AppState, input: ProviderSaveInput) -> AppResult<Pr
     config
         .save(&state.config_path)
         .map_err(|error| AppError::Config(error.to_string()))?;
+    let active_id = config.llm.active_provider.clone();
     *state
         .config
         .lock()
         .map_err(|e| AppError::Config(format!("config lock poisoned: {e}")))? = config;
-    Ok(provider_view(&entry, Some(id.as_str())))
+    Ok(provider_view(&entry, active_id.as_deref()))
 }
 
 /// Remove a provider. Deleting the active one promotes the next remaining

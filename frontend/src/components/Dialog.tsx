@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 interface Props {
   /** Accessible label for the dialog, read by screen readers. */
@@ -28,17 +29,28 @@ function focusableElements(container: HTMLElement): HTMLElement[] {
 export function Dialog({ title, children, onClose, initialFocus = true, className = "" }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  const capturedReturnFocusRef = useRef(false);
+  // StrictMode mounts, cleans up, and mounts the same component again. A
+  // per-mount token lets the stale cleanup skip both focus restoration and the
+  // opener capture so the second mount keeps focus inside the dialog.
+  const mountTokenRef = useRef(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
     const node = ref.current;
     if (!node) return;
-    returnFocusRef.current = document.activeElement as HTMLElement | null;
+    const token = ++mountTokenRef.current;
+    if (!capturedReturnFocusRef.current) {
+      capturedReturnFocusRef.current = true;
+      returnFocusRef.current = document.activeElement as HTMLElement | null;
+    }
 
-    // Make everything outside this dialog inert.
+    // Make everything outside this dialog inert. The dialog lives in a portal
+    // directly under <body>, so marking the app root inert isolates the modal
+    // without making the dialog itself inert.
     document.querySelectorAll<HTMLElement>("body > *").forEach((el) => {
-      if (el === node.parentElement || node.contains(el)) return;
+      if (el.contains(node)) return;
       el.setAttribute("inert", "");
       el.setAttribute("data-dialog-inert", "1");
     });
@@ -73,8 +85,10 @@ export function Dialog({ title, children, onClose, initialFocus = true, classNam
     return () => {
       document.removeEventListener("keydown", onKeyDown, true);
       requestAnimationFrame(() => {
-        // Un-inert everything we previously marked, then restore focus to the
-        // element that opened the dialog.
+        // A stale StrictMode cleanup must not undo the remounted dialog's
+        // inert background or steal focus from it.
+        if (mountTokenRef.current !== token) return;
+        // Un-inert everything we previously marked.
         document.querySelectorAll<HTMLElement>("[data-dialog-inert]").forEach((el) => {
           el.removeAttribute("data-dialog-inert");
           el.removeAttribute("inert");
@@ -84,7 +98,7 @@ export function Dialog({ title, children, onClose, initialFocus = true, classNam
     };
   }, [initialFocus]);
 
-  return (
+  return createPortal(
     <div className="dialog-backdrop" role="presentation" onClick={onClose}>
       <section
         ref={ref}
@@ -96,6 +110,7 @@ export function Dialog({ title, children, onClose, initialFocus = true, classNam
       >
         {children}
       </section>
-    </div>
+    </div>,
+    document.body,
   );
 }

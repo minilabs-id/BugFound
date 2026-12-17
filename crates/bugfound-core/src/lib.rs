@@ -36,6 +36,19 @@ pub fn request_stop(store: &Store, session_id: &str) {
     }
 }
 
+/// Internal marker for an operator-requested stop that preempted an in-flight
+/// LLM call. Unlike a real failure, this is reported as a graceful finish.
+#[derive(Debug)]
+struct OperatorStop;
+
+impl std::fmt::Display for OperatorStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stopped by operator")
+    }
+}
+
+impl std::error::Error for OperatorStop {}
+
 /// Upper bound on boot recovery cycles for a single session.
 pub const MAX_BOOT_RESUMES: u64 = 10;
 
@@ -1074,6 +1087,31 @@ impl Runner {
         }
     }
 
+    /// Run `fut` while watching the durable stop flag. An operator stop drops
+    /// the in-flight provider call (closing the stream) instead of waiting for
+    /// the model to finish, then reports `OperatorStop` so the run can settle as
+    /// interrupted rather than as a failure.
+    async fn with_stop_signal<F: Future>(&self, session_id: &str, fut: F) -> Result<F::Output> {
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                out = &mut fut => return Ok(out),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if self.stop_requested(session_id) {
+                        self.finish(
+                            session_id,
+                            "interrupted",
+                            "warn",
+                            "session.stopped",
+                            "stop requested by operator",
+                        );
+                        return Err(OperatorStop.into());
+                    }
+                }
+            }
+        }
+    }
+
     pub fn effective_system_prompt(&self) -> Option<String> {
         self.agent
             .system_prompt
@@ -1882,6 +1920,26 @@ impl Runner {
         match outcome {
             Ok(out) => Ok(out),
             Err(e) => {
+                if e.is::<OperatorStop>() {
+                    // A preempted provider call is an operator action, not a
+                    // failure. `with_stop_signal` already recorded the
+                    // interrupted transition; only clean up the claim here.
+                    if let Ok(Some(s)) = self.store.get_session(session_id) {
+                        if s.state == "running" {
+                            self.transition(
+                                session_id,
+                                "interrupted",
+                                "warn",
+                                "session.stopped",
+                                "stop requested by operator",
+                            );
+                        }
+                        if s.state != "waiting_approval" {
+                            self.release_claim(session_id);
+                        }
+                    }
+                    return Ok("stopped by operator".to_string());
+                }
                 if let Ok(Some(s)) = self.store.get_session(session_id) {
                     if s.state == "running" {
                         self.transition(
@@ -2793,20 +2851,26 @@ impl Runner {
             let tool_specs = self.tools.specs();
 
             let chat_result = match self
-                .with_lease_heartbeat(session_id, async {
-                    match &delta_tx {
-                        Some(tx) => {
-                            self.llm
-                                .chat_stream_full(model, &msgs, &tool_specs, Some(tx.clone()))
-                                .await
+                .with_stop_signal(
+                    session_id,
+                    self.with_lease_heartbeat(session_id, async {
+                        match &delta_tx {
+                            Some(tx) => {
+                                self.llm
+                                    .chat_stream_full(model, &msgs, &tool_specs, Some(tx.clone()))
+                                    .await
+                            }
+                            None => self.llm.chat_full(model, &msgs, &tool_specs).await,
                         }
-                        None => self.llm.chat_full(model, &msgs, &tool_specs).await,
-                    }
-                })
+                    }),
+                )
                 .await
             {
                 Ok(result) => result,
                 Err(e) => {
+                    if e.is::<OperatorStop>() {
+                        return Err(e);
+                    }
                     self.log_event(
                         session_id,
                         "error",
@@ -2817,8 +2881,8 @@ impl Runner {
                 }
             };
             let full = match chat_result {
-                Ok(value) => value,
-                Err(e) => {
+                Ok(Ok(value)) => value,
+                Ok(Err(e)) | Err(e) => {
                     // Typed kind is additive; the legacy message and category
                     // stay byte-identical for existing events and callers.
                     let kind = e

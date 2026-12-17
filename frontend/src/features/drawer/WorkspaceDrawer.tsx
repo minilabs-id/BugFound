@@ -304,7 +304,7 @@ export function WorkspaceDrawer({
       if (willLock && onLockAndStart) {
         setScopeFeedback({
           tone: "ok",
-          text: "Scope locked — autonomous FullAuto harness activated.",
+          text: "Scope locked — harness ready.",
         });
       } else {
         setScopeFeedback({
@@ -505,7 +505,7 @@ export function WorkspaceDrawer({
                 <div className="drawer-section-head">
                   <h3>Session Scope & Guardrails</h3>
                   <span className={`scope-state-label${isLocked ? " is-locked" : ""}`}>
-                    {isLocked ? "Locked · FullAuto" : "Unlocked · Discussion"}
+                    {isLocked ? "Locked · Harness ready" : "Unlocked · Discussion"}
                   </span>
                 </div>
 

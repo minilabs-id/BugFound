@@ -2292,6 +2292,14 @@ select:hover {
 }
 
 /* Managed providers list (Settings > Provider) */
+.provider-form-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: 28px;
+}
+
 .provider-list {
   display: flex;
   flex-direction: column;

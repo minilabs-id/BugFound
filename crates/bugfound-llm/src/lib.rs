@@ -343,6 +343,25 @@ impl LlmClient {
                     // Drain only a bounded number of bytes; the body may carry
                     // tokens/credentials and is deliberately omitted from errors.
                     let _ = read_bounded_body(res, 4096).await;
+                    if matches!(
+                        LlmErrorKind::from_status(status.as_u16(), ""),
+                        LlmErrorKind::Auth
+                    ) {
+                        // A rejected key is terminal: trying the alternate
+                        // `/models` path would overwrite this with a misleading
+                        // parse error from the provider's HTML 404 page.
+                        return Err(LlmError {
+                            kind: LlmErrorKind::Auth,
+                            message: format!(
+                                "models discovery failed at {}: {status} (check the API key)",
+                                sanitize_url(&url)
+                            ),
+                            status: Some(status.as_u16()),
+                            retry_after: None,
+                            model: None,
+                        }
+                        .into());
+                    }
                     last_err = Some(anyhow!(
                         "models discovery failed at {}: {status}",
                         sanitize_url(&url)
@@ -1487,7 +1506,7 @@ mod tests {
     #[tokio::test]
     async fn discovery_error_omits_credentials_and_body() {
         let secret_body = "SUPERSECRET_BODY_MARKER";
-        let (base, server) = serve(vec![(401, secret_body, None), (401, secret_body, None)]);
+        let (base, server) = serve(vec![(401, secret_body, None)]);
         let host = base.trim_start_matches("http://");
         let client = LlmClient::new(LlmConfig {
             base_url: format!("http://user:s3cr3t@{host}/v1?token=QUERYSECRET"),
@@ -1500,7 +1519,14 @@ mod tests {
         assert!(!err.contains("QUERYSECRET"), "query leaked: {err}");
         assert!(!err.contains(secret_body), "body leaked: {err}");
         assert!(err.contains("127.0.0.1"), "host should survive: {err}");
-        server.join().unwrap();
+        assert!(err.contains("401"), "auth status should survive: {err}");
+        assert!(
+            err.to_ascii_lowercase().contains("api key"),
+            "auth errors must not be replaced by a parse error: {err}"
+        );
+        // Auth is terminal: the client must not try the alternate /models path.
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 1, "unexpected follow-up request: {seen:?}");
     }
 
     /// Serve an SSE body in explicit chunks, flushing between each so the

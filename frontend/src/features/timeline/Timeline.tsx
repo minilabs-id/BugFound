@@ -63,7 +63,9 @@ function extractChannel(meta: string | null): string | null {
 
 function ActivityGroup({ block }: { block: ActivityGroupBlock }) {
   const count = block.items.length;
-  const label = `${count} ${count === 1 ? "tool step" : "tool steps"}`;
+  // Activity groups contain lifecycle events too (session.created, step.start,
+  // …), so calling them "tool steps" overstates what happened.
+  const label = `${count} ${count === 1 ? "event" : "events"}`;
 
   return (
     <details className="activity-group">

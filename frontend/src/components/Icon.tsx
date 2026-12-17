@@ -22,6 +22,7 @@ export type IconName =
   | "eyeOff"
   | "clock"
   | "trash"
+  | "edit"
   | "shield"
   | "alert"
   | "search"
@@ -74,6 +75,7 @@ const BI_CLASSES: Record<IconName, string> = {
   eyeOff: "bi-eye-slash",
   clock: "bi-clock",
   trash: "bi-trash3",
+  edit: "bi-pencil",
   shield: "bi-shield",
   alert: "bi-exclamation-triangle",
   search: "bi-search",

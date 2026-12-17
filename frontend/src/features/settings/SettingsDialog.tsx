@@ -9,12 +9,8 @@ import {
   providersList,
   settingsSaveExtended,
 } from "../../lib/ipc";
-import {
-  normalizeProviderBaseUrl,
-  resolveBaseUrlForApiKey,
-  sanitizeDiscoveryError,
-  shouldAutoFetchModels,
-} from "../../lib/providerDiscovery";
+import { normalizeProviderBaseUrl, resolveBaseUrlForApiKey, sanitizeDiscoveryError, shouldAutoFetchModels } from "../../lib/providerDiscovery";
+import { parseBudgetInput } from "../../lib/format";
 import { errorMessage } from "../../lib/runtimeEvents";
 import type { ExternalToolsSettings, ProviderView, SettingsSnapshot } from "../../lib/types";
 import { useAppStore, type Theme } from "../../state/appStore";
@@ -76,8 +72,15 @@ const SHORTCUTS: [string, string][] = [
 ];
 
 function numOrZero(raw: string): number {
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
+  return parseBudgetInput(raw);
+}
+
+/** Trim provider/backend jargon before it reaches the Model picker. */
+function friendlyModelsError(message: string): string {
+  if (/api_key is not set/i.test(message)) {
+    return "No API key configured. Add a provider key under Provider.";
+  }
+  return message;
 }
 
 export function SettingsDialog({
@@ -101,7 +104,6 @@ export function SettingsDialog({
   const [apiKey, setApiKey] = useState(settings.apiKeyHint);
   const [model, setModel] = useState(settings.defaultModel ?? "");
   const [timeoutMs, setTimeoutMs] = useState(String(settings.timeoutMs ?? 60000));
-  const [showKey, setShowKey] = useState(false);
 
   // Policy & Budgets
   const [mode, setMode] = useState(settings.mode || "ask");
@@ -132,7 +134,6 @@ export function SettingsDialog({
   const [modelsState, setModelsState] = useState<"idle" | "loading" | "error">("idle");
   const [modelsError, setModelsError] = useState("");
   const [modelFilter, setModelFilter] = useState("");
-  const [providerNotice, setProviderNotice] = useState("");
   const [providers, setProviders] = useState<ProviderView[]>([]);
   const [providersState, setProvidersState] = useState<"loading" | "idle" | "error">("idle");
   const [providersError, setProvidersError] = useState("");
@@ -141,6 +142,7 @@ export function SettingsDialog({
   const [providerBaseUrl, setProviderBaseUrl] = useState("");
   const [providerApiKey, setProviderApiKey] = useState("");
   const [showProviderKey, setShowProviderKey] = useState(false);
+  const [editingProviderId, setEditingProviderId] = useState<string | null>(null);
   const modelsRequestIdRef = useRef(0);
   const didMountModelsRef = useRef(false);
 
@@ -177,12 +179,25 @@ export function SettingsDialog({
     setSaveError("");
   };
 
-  const keySourceLabel =
-    settings.apiKeySource === "literal"
-      ? "A literal key is stored on disk. Prefer env:VAR."
-      : settings.apiKeySource === "env"
-        ? "Using an environment variable. Leave blank to keep it."
-        : "No key configured. Use env:VAR or a literal key.";
+  const startEditProvider = (provider: ProviderView) => {
+    setEditingProviderId(provider.id);
+    setProviderLabel(provider.label);
+    setProviderBaseUrl(provider.baseUrl);
+    // The stored key never crosses IPC; blank means "keep the current key".
+    setProviderApiKey("");
+    setShowProviderKey(false);
+    setProvidersError("");
+    setProviderAction("");
+  };
+
+  const cancelProviderEdit = () => {
+    setEditingProviderId(null);
+    setProviderLabel("");
+    setProviderBaseUrl("");
+    setProviderApiKey("");
+    setShowProviderKey(false);
+    setProvidersError("");
+  };
 
   const loadModels = useCallback(
     async (override?: { baseUrl?: string; apiKey?: string }) => {
@@ -203,7 +218,7 @@ export function SettingsDialog({
         if (requestId !== modelsRequestIdRef.current) return;
         setModels([]);
         setModelsState("error");
-        setModelsError(sanitizeDiscoveryError(errorMessage(error), targetApiKey));
+        setModelsError(friendlyModelsError(sanitizeDiscoveryError(errorMessage(error), targetApiKey)));
       }
     },
     [baseUrl, apiKey],
@@ -247,7 +262,6 @@ export function SettingsDialog({
     setBaseUrl(provider.baseUrl);
     setApiKey("");
     setModelFilter("");
-    setProviderNotice(`${provider.label} is now the active provider.`);
     // An empty key makes the backend resolve the key stored for this provider.
     void loadModels({ baseUrl: provider.baseUrl, apiKey: "" });
   };
@@ -260,17 +274,23 @@ export function SettingsDialog({
     setProviderAction("saving");
     setProvidersError("");
     try {
+      const isEditing = editingProviderId !== null;
+      const wasActive = providers.find((p) => p.id === editingProviderId)?.active ?? false;
       const saved = await providerSave({
+        id: editingProviderId,
         label: providerLabel,
         baseUrl: providerBaseUrl,
         apiKey: providerApiKey,
-        activate: true,
+        activate: isEditing ? wasActive : true,
       });
+      setEditingProviderId(null);
       setProviderLabel("");
       setProviderBaseUrl("");
       setProviderApiKey("");
       await loadProviders();
-      applyActiveProvider(saved);
+      if (saved.active) {
+        applyActiveProvider(saved);
+      }
     } catch (error) {
       setProvidersError(errorMessage(error));
     } finally {
@@ -313,27 +333,6 @@ export function SettingsDialog({
     }
   };
 
-  const handleApiKeyChange = (nextKey: string) => {
-    setApiKey(nextKey);
-    const resolvedUrl = resolveBaseUrlForApiKey(baseUrl, nextKey);
-    if (resolvedUrl !== baseUrl) {
-      setBaseUrl(resolvedUrl);
-      setModelFilter("");
-      setProviderNotice("OpenRouter API key detected — Base URL switched to OpenRouter.");
-    } else if (providerNotice) {
-      setProviderNotice("");
-    }
-    markDirty();
-  };
-
-  const handleBaseUrlBlur = () => {
-    const normalized = normalizeProviderBaseUrl(baseUrl);
-    if (normalized && normalized !== baseUrl) {
-      setBaseUrl(normalized);
-      markDirty();
-    }
-  };
-
   const handleModeSelect = (nextMode: string) => {
     if (nextMode === mode) return;
     setMode(nextMode);
@@ -350,15 +349,16 @@ export function SettingsDialog({
       }
       await settingsSaveExtended({
         workspace,
-        retentionDays: numOrZero(retentionDays),
+        retentionDays: parseBudgetInput(retentionDays, 36500),
         baseUrl: normalizedUrl || baseUrl,
         apiKey,
         defaultModel: model || null,
-        timeoutMs: Number(timeoutMs),
+        timeoutMs: Math.max(1000, parseBudgetInput(timeoutMs)),
         mode,
         llmPlanning,
         budgets: {
-          maxSteps: numOrZero(maxSteps),
+          // `agent.max_steps` is validated at 200 on the Rust side.
+          maxSteps: parseBudgetInput(maxSteps, 200),
           maxToolCalls: numOrZero(maxToolCalls),
           maxNetworkCalls: numOrZero(maxNetworkCalls),
           requestsPerMinute: numOrZero(rpm),
@@ -548,6 +548,16 @@ export function SettingsDialog({
                         )}
                         <button
                           type="button"
+                          className="icon-button ghost"
+                          aria-label={`Edit provider ${provider.label}`}
+                          title="Edit provider"
+                          onClick={() => startEditProvider(provider)}
+                          disabled={providerAction !== ""}
+                        >
+                          <Icon name="edit" size={14} />
+                        </button>
+                        <button
+                          type="button"
                           className="icon-button ghost danger"
                           aria-label={`Delete provider ${provider.label}`}
                           onClick={() => void handleProviderDelete(provider.id)}
@@ -561,7 +571,16 @@ export function SettingsDialog({
                 </div>
 
                 <div className="field">
-                  <span className="field-label">Add or update a provider</span>
+                  <div className="provider-form-heading">
+                    <span className="field-label">
+                      {editingProviderId ? "Edit provider" : "Add a provider"}
+                    </span>
+                    {editingProviderId && (
+                      <button type="button" className="button small" onClick={cancelProviderEdit}>
+                        Cancel
+                      </button>
+                    )}
+                  </div>
                   <div className="settings-grid-2">
                     <label className="field">
                       <span className="field-sublabel">Name</span>
@@ -590,7 +609,11 @@ export function SettingsDialog({
                         type={showProviderKey ? "text" : "password"}
                         value={providerApiKey}
                         onChange={(event) => setProviderApiKey(event.target.value)}
-                        placeholder="Leave empty to keep the stored key"
+                        placeholder={
+                          editingProviderId
+                            ? "Leave empty to keep the stored key"
+                            : "sk-... or env:VAR"
+                        }
                         spellCheck={false}
                         autoComplete="off"
                       />
@@ -612,57 +635,18 @@ export function SettingsDialog({
                     disabled={providerAction === "saving"}
                   >
                     <Icon name="plus" size={14} />
-                    <span>{providerAction === "saving" ? "Saving…" : "Save provider"}</span>
+                    <span>
+                      {providerAction === "saving"
+                        ? "Saving…"
+                        : editingProviderId
+                          ? "Update provider"
+                          : "Save provider"}
+                    </span>
                   </button>
                   {providersError && providersState !== "error" && (
                     <span className="form-status err">{providersError}</span>
                   )}
                 </div>
-
-                <label className="field">
-                  <span className="field-label">Base URL</span>
-                  <input
-                    value={baseUrl}
-                    onChange={(event) => {
-                      setBaseUrl(event.target.value);
-                      if (providerNotice) setProviderNotice("");
-                      markDirty();
-                    }}
-                    onBlur={handleBaseUrlBlur}
-                    placeholder="https://openrouter.ai/api/v1"
-                    spellCheck={false}
-                    autoComplete="off"
-                  />
-                  {providerNotice && <span className="form-status ok">{providerNotice}</span>}
-                </label>
-
-                <label className="field">
-                  <span className="field-label">API key</span>
-                  <span className="field-input-wrap">
-                    <input
-                      type={showKey ? "text" : "password"}
-                      value={apiKey}
-                      onChange={(event) => handleApiKeyChange(event.target.value)}
-                      placeholder={
-                        settings.apiKeySource === "literal"
-                          ? "••••••••"
-                          : "env:OPENAI_API_KEY"
-                      }
-                      spellCheck={false}
-                      autoComplete="off"
-                    />
-                    <button
-                      type="button"
-                      className="icon-button field-icon-btn"
-                      title={showKey ? "Hide" : "Show"}
-                      aria-label={showKey ? "Hide API key" : "Show API key"}
-                      onClick={() => setShowKey(!showKey)}
-                    >
-                      <Icon name={showKey ? "eyeOff" : "eye"} size={15} />
-                    </button>
-                  </span>
-                  <span className="form-status">{keySourceLabel}</span>
-                </label>
 
                 <label className="field">
                   <span className="field-label">Request timeout (ms)</span>

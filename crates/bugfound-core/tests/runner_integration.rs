@@ -2035,6 +2035,73 @@ async fn request_stop_aborts_before_tool_spawn() {
 }
 
 #[tokio::test]
+async fn request_stop_preempts_an_in_flight_stream() {
+    struct SlowLlm;
+    #[async_trait]
+    impl Llm for SlowLlm {
+        async fn resolve_model(&self) -> Result<String> {
+            Ok("mock-model".into())
+        }
+        async fn chat(
+            &self,
+            _model: &str,
+            _messages: &[ChatMessage],
+            _tools: &[ToolSpec],
+        ) -> Result<ChatResponse> {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok(ChatResponse {
+                content: Some("late answer".into()),
+                tool_calls: Vec::new(),
+                model: "mock-model".into(),
+            })
+        }
+    }
+
+    let store = Store::open(":memory:").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(bugfound_tools::EchoTool));
+    let runner = Runner::new(
+        store.clone(),
+        Arc::new(SlowLlm),
+        tools,
+        build_policy(Mode::Ask),
+        AgentConfig {
+            mode: Mode::Ask,
+            max_steps: 5,
+            ..Default::default()
+        },
+    );
+
+    let run = tokio::spawn(async move { runner.run_goal("slow provider call").await });
+    let session_id = loop {
+        if let Some(session) = store.list_sessions(1).unwrap().first() {
+            if session.state == "running" {
+                break session.id.clone();
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    request_stop(&store, &session_id);
+
+    // Stop must drop the in-flight provider call instead of waiting 30s.
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), run)
+        .await
+        .expect("stop should preempt the in-flight stream promptly")
+        .expect("runner task should not panic");
+    assert!(
+        outcome.is_ok(),
+        "operator stop is graceful, not a failure: {outcome:?}"
+    );
+    let session = store.get_session(&session_id).unwrap().unwrap();
+    assert_eq!(session.state, "interrupted");
+    assert!(store
+        .list_messages(&session_id)
+        .unwrap()
+        .iter()
+        .all(|m| !m.content.contains("late answer")));
+}
+
+#[tokio::test]
 async fn intrusive_risk_tool_counts_toward_network_budget() {
     let store = Store::open(":memory:").unwrap();
     let responses = (0..2)

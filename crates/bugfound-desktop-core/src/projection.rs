@@ -12,6 +12,25 @@ use bugfound_store::{redact, Store};
 /// on demand by `session.history` in a later phase.
 const INITIAL_SESSION_LIMIT: usize = 50;
 
+/// `usize::MAX`/`u64::MAX` are internal "unlimited" sentinels. The renderer
+/// represents unlimited as 0, which also round-trips through Settings save
+/// (a sentinel would reach JavaScript as an unsafe float and fail to parse).
+fn ui_budget(value: usize) -> usize {
+    if value == usize::MAX {
+        0
+    } else {
+        value
+    }
+}
+
+fn ui_budget_u64(value: u64) -> u64 {
+    if value == u64::MAX {
+        0
+    } else {
+        value
+    }
+}
+
 pub fn app_snapshot(store: &Store, config: &AppConfig) -> anyhow::Result<AppSnapshot> {
     let sessions = store
         .list_sessions(INITIAL_SESSION_LIMIT)?
@@ -48,11 +67,11 @@ pub fn app_snapshot(store: &Store, config: &AppConfig) -> anyhow::Result<AppSnap
         default_model: config.llm.default_model.as_ref().map(|m| redact(m)),
         storage_path: redact(&config.storage.path),
         budgets: BudgetSnapshot {
-            max_steps: budgets.max_steps,
-            max_tool_calls: budgets.max_tool_calls,
-            max_network_calls: budgets.max_network_calls,
-            requests_per_minute: budgets.requests_per_minute,
-            max_tokens: budgets.max_tokens,
+            max_steps: ui_budget(budgets.max_steps),
+            max_tool_calls: ui_budget(budgets.max_tool_calls),
+            max_network_calls: ui_budget(budgets.max_network_calls),
+            requests_per_minute: ui_budget_u64(budgets.requests_per_minute),
+            max_tokens: ui_budget_u64(budgets.max_tokens),
         },
         timeout_ms: config.llm.timeout_ms,
         retention_days: config.storage.retention_days,
@@ -151,6 +170,29 @@ mod tests {
         assert_eq!(api_key_hint("env:OPENAI_API_KEY"), "env:OPENAI_API_KEY");
         assert_eq!(api_key_hint("sk-live-1234"), "");
         assert_eq!(api_key_hint(""), "");
+    }
+
+    #[test]
+    fn unlimited_budgets_are_rendered_as_zero() {
+        // usize::MAX/u64::MAX are internal sentinels; JavaScript would receive
+        // them as an unsafe float (1.8446744073709552e19) and a Settings save
+        // would then fail serde's integer check.
+        assert_eq!(ui_budget(usize::MAX), 0);
+        assert_eq!(ui_budget(12), 12);
+        assert_eq!(ui_budget_u64(u64::MAX), 0);
+        assert_eq!(ui_budget_u64(0), 0);
+        assert_eq!(ui_budget_u64(500), 500);
+    }
+
+    #[test]
+    fn default_snapshot_reports_unlimited_steps_as_zero() {
+        let dir = std::env::temp_dir().join(format!("bf-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(dir.join("bf.db")).expect("open temp store");
+        let config = AppConfig::default();
+        let snapshot = app_snapshot(&store, &config).expect("snapshot");
+        assert_eq!(snapshot.settings.budgets.max_steps, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -9,6 +9,19 @@ export function formatBudget(value: number): string {
   return formatCount(value);
 }
 
+/**
+ * Parse an operator-entered numeric budget. Empty/negative/NaN and values
+ * beyond the safe-integer range become 0 ("unlimited"); oversized values are
+ * clamped instead of being sent as a float that serde rejects.
+ */
+export function parseBudgetInput(raw: string, max = Number.MAX_SAFE_INTEGER): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > Number.MAX_SAFE_INTEGER) {
+    return 0;
+  }
+  return Math.min(Math.floor(parsed), max);
+}
+
 const TARGET_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/i;
 
 /** Returns the first valid http(s) target URL embedded in composer text, or null. */

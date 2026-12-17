@@ -5,6 +5,7 @@ import {
   formatBudget,
   formatCompactCount,
   formatCount,
+  parseBudgetInput,
   shouldShowInspector,
 } from "./format";
 
@@ -16,6 +17,16 @@ describe("format helpers", () => {
   it("renders unlimited budgets", () => {
     expect(formatBudget(0)).toBe("unlimited");
     expect(formatBudget(20)).toBe("20");
+  });
+
+  it("parses budgets without emitting unsafe integers", () => {
+    expect(parseBudgetInput("")).toBe(0);
+    expect(parseBudgetInput("-5")).toBe(0);
+    expect(parseBudgetInput("12.9")).toBe(12);
+    expect(parseBudgetInput("500", 200)).toBe(200);
+    // A usize::MAX sentinel arrives as an unsafe float; treat it as unlimited.
+    expect(parseBudgetInput("18446744073709552000")).toBe(0);
+    expect(parseBudgetInput("NaN")).toBe(0);
   });
 
   it("formats compact token counts cleanly", () => {

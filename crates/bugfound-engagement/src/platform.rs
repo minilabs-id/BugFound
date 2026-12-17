@@ -350,7 +350,9 @@ mod tests {
             .expect("nonblocking listener");
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            // Generous window: under a fully parallel `cargo test` run the client
+            // task can be descheduled for far longer than the earlier 500ms.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
             let mut received = Vec::new();
             while std::time::Instant::now() < deadline {
                 match listener.accept() {

@@ -734,8 +734,8 @@ export default function App() {
                 <button
                   type="button"
                   className="header-context-btn mono"
-                  onClick={() => openSettings("provider")}
-                  title="Change provider or model in Settings"
+                  onClick={() => openSettings("model")}
+                  title="Change model in Settings"
                 >
                   {activeModelLabel}
                 </button>

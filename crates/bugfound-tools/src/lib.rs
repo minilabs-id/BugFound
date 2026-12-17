@@ -7295,6 +7295,62 @@ impl Tool for ExternalBackedTool {
 mod tests {
     use super::*;
 
+    /// Deterministic pseudo-random inputs: no extra dev-dependency, reproducible.
+    fn xorshift(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    #[test]
+    fn numeric_host_parsing_and_scope_matching_never_panic() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let alphabet = b"0123456789abcdefxABCDEFX.:[]/%-_*@?# \\\t";
+        let scope_entries = [
+            "*.example.com",
+            "example.com",
+            "10.0.0.0/8",
+            "example.com/admin/*",
+            "[::1]",
+            "*",
+            "",
+            "0x7f.0.0.1",
+            "2130706433",
+        ];
+        for _ in 0..3000 {
+            let len = (xorshift(&mut seed) % 40) as usize;
+            let text: String = (0..len)
+                .map(|_| alphabet[(xorshift(&mut seed) as usize) % alphabet.len()] as char)
+                .collect();
+            // Must return an Option, never panic, for any spelling.
+            let _ = parse_numeric_host_ipv4(&text);
+            let pinned: Vec<String> = scope_entries
+                .iter()
+                .map(|entry| entry.to_string())
+                .collect();
+            let _ = scope_target_allowed(&text, &pinned, &[]);
+            let _ = scope_target_allowed(&text, &[], &pinned);
+        }
+        // Every numeric spelling of loopback must classify as a blocked IP.
+        for spelling in [
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "::1",
+        ] {
+            let trimmed = spelling.trim_matches(['[', ']']);
+            if let Some(ip) =
+                parse_numeric_host_ipv4(trimmed).or_else(|| trimmed.parse::<IpAddr>().ok())
+            {
+                assert!(is_blocked_ip(ip), "{spelling} must be blocked");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn fs_read_confined() {
         let dir = std::env::temp_dir().join(format!("mbt-{}", uuid_like()));

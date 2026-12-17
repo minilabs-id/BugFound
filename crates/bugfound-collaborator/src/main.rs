@@ -338,6 +338,16 @@ impl Store {
 
 type SharedStore = Arc<Mutex<Store>>;
 
+/// Acquire the interaction store even if a previous holder panicked. No guard
+/// is held across an `await`, so the data behind a poisoned lock is still
+/// consistent; propagating the poison would instead kill the whole OOB oracle
+/// for the rest of the process. The panic is already logged by the runtime.
+fn lock_store(store: &SharedStore) -> std::sync::MutexGuard<'_, Store> {
+    store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn json_response(status: &str, body: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -445,7 +455,7 @@ fn handle_http_request(request: &[u8], peer_ip: IpAddr, store: &SharedStore) -> 
     let host = header_value(request, "host");
 
     let (token, known, full) = {
-        let guard = store.lock().unwrap();
+        let guard = lock_store(store);
         let token = token_from_name(&host, &guard.domain_suffix)
             .unwrap_or("")
             .to_string();
@@ -480,7 +490,7 @@ fn handle_http_request(request: &[u8], peer_ip: IpAddr, store: &SharedStore) -> 
         "request_b64": redacted_b64(request),
         "response_b64": redacted_b64(&response),
     });
-    match store.lock().unwrap().record(interaction) {
+    match lock_store(store).record(interaction) {
         Ok(true) => {}
         Ok(false) => eprintln!("bugfound-collaborator: interaction cap reached"),
         Err(err) => eprintln!("bugfound-collaborator: record failed: {err}"),
@@ -500,7 +510,7 @@ fn handle_admin_request(request: &[u8], store: &SharedStore, admin_token: Option
 
     if method == "POST" && path == "/token" {
         let minted = {
-            let mut guard = store.lock().unwrap();
+            let mut guard = lock_store(store);
             let result = guard.mint_token();
             let suffix = guard.domain_suffix.clone();
             result.map(|token| (token, suffix))
@@ -525,7 +535,7 @@ fn handle_admin_request(request: &[u8], store: &SharedStore, admin_token: Option
         }
     } else if method == "GET" && path == "/interactions" {
         let token = query_param(&target, "token");
-        let interactions = store.lock().unwrap().interactions_for(&token);
+        let interactions = lock_store(store).interactions_for(&token);
         let body = serde_json::to_string(&interactions).unwrap_or_else(|_| "[]".to_string());
         json_response("200 OK", &body)
     } else {
@@ -579,7 +589,7 @@ async fn run_dns(listen: SocketAddr, store: SharedStore) -> Result<()> {
         };
 
         let (answer, known, full, domain_suffix) = {
-            let guard = store.lock().unwrap();
+            let guard = lock_store(&store);
             let token = token_from_name(&query.qname, &guard.domain_suffix)
                 .unwrap_or("")
                 .to_string();
@@ -611,7 +621,7 @@ async fn run_dns(listen: SocketAddr, store: SharedStore) -> Result<()> {
                 "client_ip": peer.ip().to_string(),
                 "time_stamp": now_nanos(),
             });
-            match store.lock().unwrap().record(interaction) {
+            match lock_store(&store).record(interaction) {
                 Ok(true) => {}
                 Ok(false) => eprintln!("bugfound-collaborator: interaction cap reached"),
                 Err(err) => eprintln!("bugfound-collaborator: record failed: {err}"),
@@ -780,6 +790,39 @@ mod tests {
         let mut truncated = query_packet("a.oob.example.com", 1);
         truncated[12] = 10;
         assert!(parse_dns_query(&truncated).is_none());
+    }
+
+    #[test]
+    fn arbitrary_packets_never_panic() {
+        // Deterministic xorshift generator: no extra dependency, reproducible.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..5000 {
+            let len = (next() % 96) as usize;
+            let mut packet: Vec<u8> = (0..len).map(|_| (next() & 0xff) as u8).collect();
+            // Half the cases start from a valid query and get one byte mutated,
+            // so mutations land inside the label/pointer parsing loop too.
+            if next() & 1 == 0 {
+                let base = query_packet("abc123.oob.example.com", 1);
+                packet = base;
+                if !packet.is_empty() {
+                    let index = (next() as usize) % packet.len();
+                    packet[index] = (next() & 0xff) as u8;
+                }
+            }
+            if let Some(query) = parse_dns_query(&packet) {
+                // A parsed query must be internally consistent, and building a
+                // response from it must also be panic-free.
+                assert!(12 + query.question_len <= packet.len());
+                let _ = build_dns_response(&query, &packet, Some(Ipv4Addr::LOCALHOST));
+                let _ = build_dns_response(&query, &packet, None);
+            }
+        }
     }
 
     #[test]

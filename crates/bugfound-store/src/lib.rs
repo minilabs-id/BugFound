@@ -287,9 +287,33 @@ pub struct RuleProvenance {
     pub observed_at: String,
 }
 
+/// Mutex that never reports a poisoned lock. A panic while a guard is held
+/// would otherwise make every later database call panic too, and the SQLite
+/// connection behind the guard is left in a consistent state by SQLite's own
+/// error handling (an interrupted statement rolls back). Recovering the inner
+/// guard keeps the long-lived desktop store usable after one bad call.
+struct PoisonProof<T> {
+    inner: Mutex<T>,
+}
+
+impl<T> PoisonProof<T> {
+    fn new(value: T) -> Self {
+        Self {
+            inner: Mutex::new(value),
+        }
+    }
+
+    fn lock(&self) -> std::result::Result<std::sync::MutexGuard<'_, T>, std::convert::Infallible> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<PoisonProof<Connection>>,
 }
 
 /// Versioned investigation-state row. The JSON payload is owned by the domain
@@ -1073,7 +1097,7 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(PoisonProof::new(conn)),
         })
     }
 
@@ -6207,6 +6231,28 @@ mod tests {
         store.add_message(&s.id, "user", "hello").unwrap();
         let got = store.get_session(&s.id).unwrap().unwrap();
         assert_eq!(got.state, "running");
+    }
+
+    #[test]
+    fn store_survives_a_poisoned_connection_lock() {
+        let store = Store::open(":memory:").unwrap();
+        let session = store.create_session("poison goal").unwrap();
+        // Simulate a panic while another thread held the connection guard.
+        let poisoned = store.clone();
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let result = std::panic::catch_unwind(move || {
+            let _guard = poisoned.conn.lock().unwrap();
+            panic!("simulated failure while holding the store lock");
+        });
+        std::panic::set_hook(previous_hook);
+        assert!(result.is_err(), "the simulated panic must have happened");
+        // The lock is poisoned now, but every later call must still succeed
+        // instead of panicking on `lock().unwrap()`.
+        store
+            .add_message(&session.id, "user", "after the panic")
+            .expect("store must keep working after a poisoned lock");
+        assert_eq!(store.list_messages(&session.id).unwrap().len(), 1);
     }
 
     #[test]

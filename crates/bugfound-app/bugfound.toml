@@ -26,14 +26,21 @@ chrome_mcp = "node eval/fixtures/chrome-mcp/chrome-mcp-wrapper.js {action} {url}
 playwright = "node eval/fixtures/browser/playwright-wrapper.js {action} {url} {selector}"
 
 [llm]
-api_key = "env:OPENAI_API_KEY"
-base_url = "https://api.openai.com/v1"
+active_provider = "cip"
+api_key = "env:CIPROUTER_API_KEY"
+base_url = "https://ciprouter.com/v1"
 cost_per_1k_input = 0.0
 cost_per_1k_output = 0.0
 default_model = ""
 fallback_models = []
 max_cost_usd = 0.0
 timeout_ms = 60000
+
+[[llm.providers]]
+api_key = "env:CIPROUTER_API_KEY"
+base_url = "https://ciprouter.com/v1"
+id = "cip"
+label = "cip"
 
 [network]
 allow_intrusive = false

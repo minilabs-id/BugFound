@@ -2381,6 +2381,20 @@ async fn run_engagement(
                 Err(error) => {
                     let message = format!("{error:#}");
                     store.update_task_status(&task.id, "failed")?;
+                    // Persist the failure reason on the playbook so a report,
+                    // trace or status read can say *why* it did not finish
+                    // (e.g. provider rate limit, unknown tool) and not just that
+                    // it did not finish.
+                    let _ = store.append_trace(
+                        id,
+                        id,
+                        "playbook.failed",
+                        &json!({
+                            "playbook_id": task.playbook_id,
+                            "error": message,
+                        })
+                        .to_string(),
+                    );
                     emit(
                         tx,
                         Some(replay),

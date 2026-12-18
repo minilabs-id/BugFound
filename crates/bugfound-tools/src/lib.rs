@@ -6313,7 +6313,7 @@ pub fn write_evidence_artifact(
 pub fn render_canonical_report(input: &ReportInput) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "# {} Ã¢â‚¬â€ Security Assessment Report\n\n",
+        "# {} — Security Assessment Report\n\n",
         inline_view(&input.engagement)
     ));
 
@@ -8618,7 +8618,7 @@ mod tests {
         };
         let markdown = render_canonical_report(&input);
         for section in [
-            "# Acme Spring 2026 Ã¢â‚¬â€ Security Assessment Report",
+            "# Acme Spring 2026 — Security Assessment Report",
             "## Executive Summary",
             "## Scope & ROE",
             "## Methodology",

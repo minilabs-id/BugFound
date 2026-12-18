@@ -1,0 +1,17 @@
+[package]
+name = "eval-live"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone harness: kept out of the main workspace so the product build is
+# unaffected. Run with `cargo run --manifest-path eval/live/Cargo.toml -- ...`.
+[workspace]
+
+[dependencies]
+bugfound-engagement = { path = "../../crates/bugfound-engagement" }
+bugfound-llm = { path = "../../crates/bugfound-llm" }
+bugfound-policy = { path = "../../crates/bugfound-policy" }
+bugfound-store = { path = "../../crates/bugfound-store" }
+anyhow = "1"
+serde_json = "1"

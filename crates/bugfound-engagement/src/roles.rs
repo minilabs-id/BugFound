@@ -158,21 +158,42 @@ pub fn build_role_tools(base: &ToolRegistry, role: RoleId) -> ToolRegistry {
     // such as `http_probe`, `http_request` and `save_finding` are ever seen.
     let inherit_base = profile.allow_tools.is_empty();
     let mut scoped = ToolRegistry::new();
-    let mut non_terminal = 0usize;
-    for spec in base.specs() {
-        if !inherit_base && !profile.allow_tools.iter().any(|name| *name == spec.name) {
-            continue;
-        }
-        if !inherit_base && spec.name != SESSION_FINISH_TOOL {
-            if non_terminal >= profile.max_tools {
+
+    // For an explicit allow-list the *order of the allow-list* is the priority,
+    // not the registry's alphabetical order. Iterating `base.specs()` and
+    // truncating at `max_tools` dropped `http_probe` (mid-alphabet) after
+    // `clue_put/content_discovery/dns_*` filled the quota, so a Research role
+    // could not actually probe. Respect the declared order and then fill from
+    // the base surface for any leftover capacity.
+    let mut registered_any = false;
+    if !inherit_base {
+        let mut count = 0usize;
+        for name in profile.allow_tools {
+            if *name == SESSION_FINISH_TOOL {
                 continue;
             }
-            non_terminal += 1;
+            if count >= profile.max_tools {
+                break;
+            }
+            if let Some(tool) = base.get(name) {
+                scoped.register_with_host_risk(tool, base.host_risk(name).to_string());
+                count += 1;
+                registered_any = true;
+            }
         }
-        let Some(tool) = base.get(&spec.name) else {
-            continue;
-        };
-        scoped.register_with_host_risk(tool, base.host_risk(&spec.name).to_string());
+    }
+    if inherit_base || !registered_any {
+        // Inherit the whole base (empty allow-list), or fall back to the base
+        // surface when the allow-list named no tools that exist on the base.
+        for spec in base.specs() {
+            if !inherit_base && !profile.allow_tools.iter().any(|name| *name == spec.name) {
+                continue;
+            }
+            let Some(tool) = base.get(&spec.name) else {
+                continue;
+            };
+            scoped.register_with_host_risk(tool, base.host_risk(&spec.name).to_string());
+        }
     }
     if scoped.get(SESSION_FINISH_TOOL).is_none() {
         if let Some(tool) = base.get(SESSION_FINISH_TOOL) {
@@ -292,35 +313,69 @@ mod tests {
             assert_eq!(actual, expected, "{role:?} should inherit the whole base");
         }
     }
-}
 
-#[test]
-fn playbook_role_mapping_is_total_and_deterministic() {
-    assert_eq!(role_for_playbook("wstg-info"), RoleId::Recon);
-    assert_eq!(role_for_playbook("wstg-config"), RoleId::Research);
-    assert_eq!(role_for_playbook("wstg-authz"), RoleId::Testing);
-    assert_eq!(role_for_playbook("custom"), RoleId::Testing);
-    assert!(role_profile(RoleId::Verification)
-        .allow_tools
-        .contains(&"role_result"));
-}
+    #[test]
+    fn playbook_role_mapping_is_total_and_deterministic() {
+        assert_eq!(role_for_playbook("wstg-info"), RoleId::Recon);
+        assert_eq!(role_for_playbook("wstg-config"), RoleId::Research);
+        assert_eq!(role_for_playbook("wstg-authz"), RoleId::Testing);
+        assert_eq!(role_for_playbook("custom"), RoleId::Testing);
+        assert!(role_profile(RoleId::Verification)
+            .allow_tools
+            .contains(&"role_result"));
+    }
 
-#[test]
-fn role_tool_cap_excludes_terminal_tool() {
-    let base = ToolRegistry::new();
-    for role in [
-        RoleId::General,
-        RoleId::Recon,
-        RoleId::Research,
-        RoleId::Testing,
-        RoleId::Verification,
-    ] {
-        let scoped = build_role_tools(&base, role);
-        let non_terminal = scoped
-            .specs()
-            .into_iter()
-            .filter(|spec| spec.name != SESSION_FINISH_TOOL)
-            .count();
-        assert!(non_terminal <= role_profile(role).max_tools);
+    #[test]
+    fn role_tool_cap_excludes_terminal_tool() {
+        let base = ToolRegistry::new();
+        for role in [
+            RoleId::General,
+            RoleId::Recon,
+            RoleId::Research,
+            RoleId::Testing,
+            RoleId::Verification,
+        ] {
+            let scoped = build_role_tools(&base, role);
+            let non_terminal = scoped
+                .specs()
+                .into_iter()
+                .filter(|spec| spec.name != SESSION_FINISH_TOOL)
+                .count();
+            assert!(non_terminal <= role_profile(role).max_tools);
+        }
+    }
+
+    #[test]
+    fn explicit_allow_list_keeps_http_probe_over_alphabetical_early_tools() {
+        // Regression: with `max_tools: 5`, iterating the base alphabetically and
+        // truncating dropped `http_probe` once `clue_put/content_discovery/dns_*`
+        // filled the quota, so a Research role could not actually probe. The
+        // allow-list order is the priority, so `http_probe` must be present even
+        // when earlier-alphabet tools exist on the base.
+        let mut base = ToolRegistry::new();
+        for name in [
+            "clue_put",
+            "content_discovery",
+            "dns",
+            "dns_lookup",
+            "dns_resolve",
+            "http_probe",
+            "knowledge_lookup",
+            "read_file",
+            SESSION_FINISH_TOOL,
+        ] {
+            base.register_with_host_risk(std::sync::Arc::new(NamedTool(name)), "safe");
+        }
+        for role in [RoleId::Recon, RoleId::Research] {
+            let scoped = build_role_tools(&base, role);
+            assert!(
+                scoped.get("http_probe").is_some(),
+                "{role:?} must keep http_probe (allow-list priority)"
+            );
+            assert!(
+                scoped.get(SESSION_FINISH_TOOL).is_some(),
+                "{role:?} must keep the terminal tool"
+            );
+        }
     }
 }

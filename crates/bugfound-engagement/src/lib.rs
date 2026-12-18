@@ -5120,6 +5120,20 @@ fn engagement_coverage(
     {
         rows.extend(store.list_coverage(&session.id).unwrap_or_default());
     }
+    // Coverage rows are mirrored onto the engagement id while runners record
+    // them on their own session id, so the same logical row appears twice.
+    // Collapse by the identity the unique index uses, keeping the first (the
+    // mirrored engagement row, which carries the decision fields) so counts
+    // and reports do not double-count one probe.
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|row| {
+        seen.insert((
+            row.target.clone(),
+            row.method.clone(),
+            row.path.clone(),
+            row.requirement_id.clone(),
+        ))
+    });
     rows
 }
 

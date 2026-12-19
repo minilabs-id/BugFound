@@ -430,7 +430,10 @@ impl LlmClient {
                     ));
                     break;
                 }
-                let v: serde_json::Value = match res.json().await {
+                // T4: bound the discovery body too; `res.json()` would buffer
+                // an endless response from a hostile or broken provider.
+                let bytes = read_bounded_body(res, MAX_SSE_BUFFER).await;
+                let v: serde_json::Value = match serde_json::from_slice(&bytes) {
                     Ok(v) => v,
                     Err(_) => {
                         // serde errors echo the offending body fragment — omit it.

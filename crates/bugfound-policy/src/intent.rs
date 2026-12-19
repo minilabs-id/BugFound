@@ -6,7 +6,7 @@
 //! in V3 Phase P2; this preflight is the part that can be enforced today without
 //! leaking domain vocabulary into the kernel.
 
-use crate::{ActionRequest, Decision, PolicyConfig, ScopeConfig};
+use crate::{ActionRequest, Decision, PathMatchMode, PolicyConfig, ScopeConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateResult {
@@ -49,7 +49,7 @@ impl<'a> IntentGate<'a> {
                 .cfg
                 .denied_targets
                 .iter()
-                .any(|denied| ScopeConfig::matches(denied, target))
+                .any(|denied| ScopeConfig::matches(denied, target, PathMatchMode::Aggressive))
             {
                 return Some(GateResult {
                     decision: Decision::Deny,

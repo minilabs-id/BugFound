@@ -17,6 +17,8 @@ use tokio::io::{self, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout, Duration};
 
+use bugfound_policy::{PathMatchMode, ScopeConfig};
+
 pub use bugfound_redact::{
     redact, redact_canaries, redact_canary_text, redact_json, redact_json_value, redact_secrets,
     redact_sensitive, redact_text, redacted_json, scrub_canaries, CANARY_PREFIX, REDACTED,
@@ -850,70 +852,10 @@ fn scope_entry_matches(entry: &str, target: &str) -> bool {
     ip_match || target == entry
 }
 
-/// Normalize a URL path the same way the policy matcher does: lowercase,
-/// leading `/`, no query/fragment, resolved `.`/`..` and duplicate separators.
-/// T11: percent-encoded unreserved bytes (`%61` → `a`) are decoded so an
-/// encoded path cannot slip past a path-scoped rule; reserved escapes (`%2F`)
-/// stay intact and never become separators.
-/// T11 helper: decode `%XX` only when the byte is RFC 3986 *unreserved*
-/// (ALPHA / DIGIT / `-` / `.` / `_` / `~`). Reserved escapes such as `%2F`
-/// are preserved, so decoding can never invent a path separator or a dot
-/// segment the origin would not also see.
-fn decode_unreserved(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            match (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                (Some(hi), Some(lo)) => Some(((hi << 4) | lo) as u8),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        match hex {
-            Some(byte) => {
-                let ch = byte as char;
-                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | '~') {
-                    out.push(ch);
-                } else {
-                    out.push_str(&input[i..i + 3]);
-                }
-                i += 3;
-            }
-            None => {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-fn normalize_scope_path(path: &str) -> String {
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    let decoded = decode_unreserved(path);
-    let path = decoded.as_str();
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            other => segments.push(other),
-        }
-    }
-    format!("/{}", segments.join("/")).to_ascii_lowercase()
-}
-
 /// Match a path-scoped host rule (e.g. `clockify.me/help/*`) against a target.
 /// Host-only targets never match; path-bearing targets match on host plus path.
-fn scope_entry_matches_path(entry: &str, host: &str, path: &str) -> bool {
+/// The policy crate owns normalization so this guard cannot drift from it.
+fn scope_entry_matches_path(entry: &str, host: &str, path: &str, mode: PathMatchMode) -> bool {
     let Some((host_entry, path_entry)) = entry.split_once('/') else {
         return false;
     };
@@ -924,8 +866,8 @@ fn scope_entry_matches_path(entry: &str, host: &str, path: &str) -> bool {
     if !scope_entry_matches(host_entry, host) {
         return false;
     }
-    let pattern = normalize_scope_path(path_entry);
-    let path = normalize_scope_path(path);
+    let pattern = ScopeConfig::normalize_path_for_match(path_entry, mode);
+    let path = ScopeConfig::normalize_path_for_match(path, mode);
     match pattern.strip_suffix('*') {
         Some(prefix) => path.starts_with(prefix),
         None => path == pattern || path.starts_with(&format!("{pattern}/")),
@@ -946,7 +888,7 @@ pub fn scope_target_allowed(target: &str, in_scope: &[String], out_of_scope: &[S
         .iter()
         .filter(|entry| {
             if has_host_oriented_path(entry) {
-                scope_entry_matches_path(entry, &host, &path)
+                scope_entry_matches_path(entry, &host, &path, PathMatchMode::Conservative)
             } else {
                 scope_entry_matches(entry, &host)
             }
@@ -956,7 +898,7 @@ pub fn scope_target_allowed(target: &str, in_scope: &[String], out_of_scope: &[S
         .iter()
         .filter(|entry| {
             if has_host_oriented_path(entry) {
-                scope_entry_matches_path(entry, &host, &path)
+                scope_entry_matches_path(entry, &host, &path, PathMatchMode::Aggressive)
             } else {
                 scope_entry_matches(entry, &host)
             }
@@ -7981,6 +7923,17 @@ mod tests {
         let cidr = vec!["10.1.2.0/24".to_string()];
         assert!(scope_target_allowed("10.1.2.3", &cidr, &empty));
         assert!(!scope_target_allowed("11.0.0.1", &cidr, &empty));
+    }
+
+    #[test]
+    fn encoded_separator_cannot_bypass_scope_exclusion() {
+        let in_scope = vec!["example.com".to_string()];
+        let out = vec!["example.com/admin/*".to_string()];
+        assert!(!scope_target_allowed(
+            "https://example.com/admin%2Fsecret",
+            &in_scope,
+            &out
+        ));
     }
 
     #[test]

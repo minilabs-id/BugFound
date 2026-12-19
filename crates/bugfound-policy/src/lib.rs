@@ -15,6 +15,16 @@ pub enum Mode {
     FullAuto,
 }
 
+/// How a path is normalized before a scope rule is matched. Inclusion uses
+/// [`PathMatchMode::Conservative`] so ambiguous encoding never widens an
+/// authorized path; exclusion uses [`PathMatchMode::Aggressive`] so an origin
+/// that decodes separators cannot dodge an out-of-scope rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathMatchMode {
+    Conservative,
+    Aggressive,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
@@ -137,56 +147,82 @@ impl ScopeConfig {
         target_host == pattern
     }
 
-    /// T11 helper: decode `%XX` only for RFC 3986 unreserved bytes, so an
-    /// encoded path cannot dodge a path-scoped rule while `%2F` never
-    /// becomes a separator.
-    fn decode_unreserved(input: &str) -> String {
+    /// Decode `%XX` escapes into bytes. Conservative mode only decodes RFC 3986
+    /// unreserved bytes; aggressive mode decodes everything so an origin that
+    /// normalizes encoded separators cannot be used to dodge an exclusion.
+    fn decode_percent(input: &str, aggressive: bool) -> String {
         let bytes = input.as_bytes();
-        let mut out = String::with_capacity(input.len());
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
-            let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
-                match (
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (
                     (bytes[i + 1] as char).to_digit(16),
                     (bytes[i + 2] as char).to_digit(16),
                 ) {
-                    (Some(hi), Some(lo)) => Some(((hi << 4) | lo) as u8),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            match hex {
-                Some(byte) => {
+                    let byte = ((hi << 4) | lo) as u8;
                     let ch = byte as char;
-                    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | '~') {
-                        out.push(ch);
+                    if aggressive
+                        || ch.is_ascii_alphanumeric()
+                        || matches!(ch, '-' | '.' | '_' | '~')
+                    {
+                        out.push(byte);
                     } else {
-                        out.push_str(&input[i..i + 3]);
+                        out.extend_from_slice(&bytes[i..i + 3]);
                     }
                     i += 3;
-                }
-                None => {
-                    out.push(bytes[i] as char);
-                    i += 1;
+                    continue;
                 }
             }
+            out.push(bytes[i]);
+            i += 1;
         }
-        out
+        String::from_utf8_lossy(&out).into_owned()
     }
 
-    /// Normalize a path: lowercase, always leading `/`, strip query/fragment,
-    /// drop `.` and duplicate separators, and resolve `..` segments. Applied to
-    /// both the rule and the target so case or dot segments cannot change a
-    /// decision. T11: percent-encoded unreserved bytes (`%61` → `a`) are also
-    /// decoded, so an encoded path cannot slip past a path-scoped rule; reserved
-    /// escapes (`%2F`) are left intact and never become separators.
-    fn norm_path(path: &str) -> String {
-        let mut raw = path.trim().to_ascii_lowercase();
+    fn decode_path_layers(input: &str, mode: PathMatchMode) -> String {
+        match mode {
+            PathMatchMode::Conservative => Self::decode_percent(input, false),
+            PathMatchMode::Aggressive => {
+                // Origins and intermediaries sometimes decode more than once.
+                // Keep decoding for the exclusion check until stable (bounded).
+                let mut current = input.to_string();
+                for _ in 0..4 {
+                    let next = Self::decode_percent(&current, true);
+                    if next == current {
+                        break;
+                    }
+                    current = next;
+                }
+                current
+            }
+        }
+    }
+
+    /// Normalize a path: strip query/fragment, percent-decode according to
+    /// `mode`, lowercase, always lead with `/`, drop `.` and duplicate
+    /// separators, and resolve `..`. Aggressive mode additionally treats
+    /// backslashes and control bytes as separators, matching origins that
+    /// normalize those before routing.
+    pub fn normalize_path_for_match(path: &str, mode: PathMatchMode) -> String {
+        let mut raw = path.trim().to_string();
         if let Some(end) = raw.find(['?', '#']) {
             raw.truncate(end);
         }
-        raw = Self::decode_unreserved(&raw);
+        raw = Self::decode_path_layers(&raw, mode);
+        raw = raw.to_ascii_lowercase();
+        if mode == PathMatchMode::Aggressive {
+            raw = raw
+                .chars()
+                .map(|ch| {
+                    if ch == '\\' || ch.is_control() {
+                        '/'
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+        }
         let mut segments: Vec<&str> = Vec::new();
         for segment in raw.split('/') {
             match segment {
@@ -215,8 +251,8 @@ impl ScopeConfig {
     }
 
     /// Normalized path component of a target (`/` when none is present).
-    fn target_path(target: &str) -> String {
-        Self::norm_path(Self::raw_target_path(target))
+    fn target_path(target: &str, mode: PathMatchMode) -> String {
+        Self::normalize_path_for_match(Self::raw_target_path(target), mode)
     }
 
     /// Prefix match with a trailing `*`; otherwise match the exact pattern or a
@@ -229,10 +265,10 @@ impl ScopeConfig {
     }
 
     /// A host-oriented rule with a path is checked against both host and path.
-    /// A host-only target never matches it. This is used symmetrically for
-    /// in-scope and out-of-scope rules: widening an in-scope path rule to the
-    /// whole host would authorize paths the brief never listed.
-    fn path_scoped_rule_matches(rule: &str, target: &str) -> bool {
+    /// A host-only target never matches it. Exclusion and inclusion use
+    /// different normalization modes, so ambiguity never widens an in-scope
+    /// path and never hides an out-of-scope one.
+    fn path_scoped_rule_matches(rule: &str, target: &str, mode: PathMatchMode) -> bool {
         let Some((host_rule, path_rule)) = rule.split_once('/') else {
             return false;
         };
@@ -243,14 +279,14 @@ impl ScopeConfig {
         if !Self::host_matches(host_rule, &Self::norm_host(target)) {
             return false;
         }
-        let pattern = Self::norm_path(path_rule);
+        let pattern = Self::normalize_path_for_match(path_rule, mode);
         if pattern == "/" {
             return false;
         }
-        Self::path_matches(&pattern, &Self::target_path(target))
+        Self::path_matches(&pattern, &Self::target_path(target, mode))
     }
 
-    fn matches(pattern: &str, target: &str) -> bool {
+    fn matches(pattern: &str, target: &str, mode: PathMatchMode) -> bool {
         let p = pattern.trim().to_ascii_lowercase();
         if p.is_empty() {
             return false;
@@ -263,7 +299,7 @@ impl ScopeConfig {
             if network.parse::<IpAddr>().is_ok() {
                 return Self::cidr_matches(&p, target);
             }
-            return Self::path_scoped_rule_matches(&p, target);
+            return Self::path_scoped_rule_matches(&p, target, mode);
         }
         let t_host = Self::norm_host(target);
         let t_raw = target.trim().to_ascii_lowercase();
@@ -276,12 +312,13 @@ impl ScopeConfig {
         if target.trim().is_empty() {
             return (false, "empty target".to_string());
         }
-        // The same matcher is used for both lists: a path-scoped rule never
-        // widens to the whole host on either side of the decision.
+        // Exclusions are matched aggressively (an origin may decode separators),
+        // while inclusions stay conservative (ambiguous encoding must not widen
+        // an authorized path). A path-scoped rule never widens to the host.
         let out_matches: Vec<&String> = self
             .out_of_scope
             .iter()
-            .filter(|rule| Self::matches(rule, target))
+            .filter(|rule| Self::matches(rule, target, PathMatchMode::Aggressive))
             .collect();
         if self.in_scope.is_empty() {
             if let Some(rule) = out_matches.first() {
@@ -295,7 +332,7 @@ impl ScopeConfig {
         let in_matches: Vec<&String> = self
             .in_scope
             .iter()
-            .filter(|rule| Self::matches(rule, target))
+            .filter(|rule| Self::matches(rule, target, PathMatchMode::Conservative))
             .collect();
         // Exclusive entries always win: there is no specificity escape hatch.
         // A matching out-of-scope wildcard (e.g. `*.example.com` against a
@@ -537,7 +574,7 @@ impl PolicyEngine {
                 .cfg
                 .denied_targets
                 .iter()
-                .any(|d| ScopeConfig::matches(d, t))
+                .any(|d| ScopeConfig::matches(d, t, PathMatchMode::Aggressive))
             {
                 return (Decision::Deny, "target denied by policy".to_string());
             }
@@ -546,7 +583,7 @@ impl PolicyEngine {
                     .cfg
                     .allowed_targets
                     .iter()
-                    .any(|a| ScopeConfig::matches(a, t))
+                    .any(|a| ScopeConfig::matches(a, t, PathMatchMode::Conservative))
             {
                 return (Decision::Deny, "target not in allowlist".to_string());
             }
@@ -911,28 +948,41 @@ mod provenance_tests {
         // at least one extra label, so the apex is not covered.
         assert!(ScopeConfig::matches(
             "*.api.clockify.me/api/",
-            "https://sub.api.clockify.me/api/v1"
+            "https://sub.api.clockify.me/api/v1",
+            PathMatchMode::Conservative
         ));
         assert!(!ScopeConfig::matches(
             "*.api.clockify.me/api/",
-            "https://api.clockify.me/api/v1"
+            "https://api.clockify.me/api/v1",
+            PathMatchMode::Conservative
         ));
         assert!(!ScopeConfig::matches(
             "*.api.clockify.me/api/",
-            "https://sub.api.clockify.me/login"
+            "https://sub.api.clockify.me/login",
+            PathMatchMode::Conservative
         ));
         // Exact host pattern with a path matches only that path prefix.
         assert!(ScopeConfig::matches(
             "account.cake.com/api/",
-            "https://account.cake.com/api/v1"
+            "https://account.cake.com/api/v1",
+            PathMatchMode::Conservative
         ));
         assert!(!ScopeConfig::matches(
             "account.cake.com/api/",
-            "https://account.cake.com/login"
+            "https://account.cake.com/login",
+            PathMatchMode::Conservative
         ));
         // A real CIDR still behaves as a CIDR.
-        assert!(ScopeConfig::matches("10.1.2.0/24", "10.1.2.3"));
-        assert!(!ScopeConfig::matches("10.1.2.0/24", "11.0.0.1"));
+        assert!(ScopeConfig::matches(
+            "10.1.2.0/24",
+            "10.1.2.3",
+            PathMatchMode::Conservative
+        ));
+        assert!(!ScopeConfig::matches(
+            "10.1.2.0/24",
+            "11.0.0.1",
+            PathMatchMode::Conservative
+        ));
     }
 
     #[test]
@@ -966,6 +1016,27 @@ mod provenance_tests {
     }
 
     #[test]
+    fn encoded_separator_cannot_bypass_path_exclusion_or_widen_inclusion() {
+        let scope = ScopeConfig {
+            in_scope: vec!["example.com".into()],
+            out_of_scope: vec!["example.com/admin/*".into()],
+            ..Default::default()
+        };
+        let (ok, reason) = scope.check_target("https://example.com/admin%2Fsecret");
+        assert!(!ok, "encoded slash bypassed the exclusion: {reason}");
+
+        // Ambiguous encoding must never widen a path-scoped inclusion either.
+        let narrow = ScopeConfig {
+            in_scope: vec!["example.com/admin/*".into()],
+            ..Default::default()
+        };
+        assert!(
+            !narrow.check_target("https://example.com/admin%2Fsecret").0,
+            "encoded slash widened an in-scope path rule"
+        );
+    }
+
+    #[test]
     fn path_scoped_exclusion_blocks_only_the_excluded_path() {
         let scope = ScopeConfig {
             in_scope: vec!["clockify.me".to_string()],
@@ -985,16 +1056,30 @@ mod provenance_tests {
     fn bare_scope_entry_matches_exactly_only() {
         assert!(ScopeConfig::matches(
             "example.com",
-            "https://example.com/path"
+            "https://example.com/path",
+            PathMatchMode::Conservative
         ));
-        assert!(!ScopeConfig::matches("example.com", "api.example.com"));
         assert!(!ScopeConfig::matches(
             "example.com",
-            "https://api.example.com/path"
+            "api.example.com",
+            PathMatchMode::Conservative
+        ));
+        assert!(!ScopeConfig::matches(
+            "example.com",
+            "https://api.example.com/path",
+            PathMatchMode::Conservative
         ));
         // Explicit wildcards still cover subdomains (not the apex).
-        assert!(ScopeConfig::matches("*.example.com", "api.example.com"));
-        assert!(ScopeConfig::matches(".example.com", "api.example.com"));
+        assert!(ScopeConfig::matches(
+            "*.example.com",
+            "api.example.com",
+            PathMatchMode::Conservative
+        ));
+        assert!(ScopeConfig::matches(
+            ".example.com",
+            "api.example.com",
+            PathMatchMode::Conservative
+        ));
         let scope = ScopeConfig {
             in_scope: vec!["example.com".into()],
             ..Default::default()
@@ -1043,12 +1128,21 @@ mod provenance_tests {
 
     #[test]
     fn wildcard_requires_at_least_one_label() {
-        assert!(!ScopeConfig::matches("*.example.com", "example.com"));
         assert!(!ScopeConfig::matches(
             "*.example.com",
-            "https://example.com/x"
+            "example.com",
+            PathMatchMode::Conservative
         ));
-        assert!(ScopeConfig::matches("*.example.com", "api.example.com"));
+        assert!(!ScopeConfig::matches(
+            "*.example.com",
+            "https://example.com/x",
+            PathMatchMode::Conservative
+        ));
+        assert!(ScopeConfig::matches(
+            "*.example.com",
+            "api.example.com",
+            PathMatchMode::Conservative
+        ));
         let scope = ScopeConfig {
             in_scope: vec!["*.example.com".into()],
             ..Default::default()

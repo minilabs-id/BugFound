@@ -41,6 +41,7 @@ fn default_timeout() -> u64 {
 /// bound, regardless of what the peer sends.
 const MAX_SSE_BUFFER: usize = 2 * 1024 * 1024;
 const MAX_CONTENT_BYTES: usize = 1024 * 1024;
+const MAX_TOOL_NAME: usize = 256;
 const MAX_TOOL_ARGS: usize = 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 128;
 
@@ -150,6 +151,39 @@ fn sanitize_error_text(raw_url: &str, text: &str) -> String {
 
 /// Read at most `cap` bytes from a response body. Used where the body is only
 /// needed to make sure the connection is drained; never buffer unbounded text.
+/// Merge one streamed tool-name fragment without duplicating cumulative or
+/// repeated names. OpenAI-compatible providers differ: some send incremental
+/// fragments (`program_` + `brief`), others resend the full name or a growing
+/// prefix in every delta. Blind `push_str` produced names such as
+/// `program_briefprogram_brief…`, which the registry rejects as `unknown_tool`.
+fn merge_streamed_tool_name(current: &mut String, fragment: &str) -> Result<()> {
+    if fragment.is_empty() || current == fragment {
+        return Ok(());
+    }
+    let repeated = !current.is_empty()
+        && fragment.len().is_multiple_of(current.len())
+        && fragment
+            .as_bytes()
+            .chunks(current.len())
+            .all(|chunk| chunk == current.as_bytes());
+    if repeated {
+        return Ok(());
+    }
+    if fragment.starts_with(current.as_str()) {
+        // Cumulative delta: the provider resent the whole name so far.
+        *current = fragment.to_string();
+    } else if current.ends_with(fragment) || current.starts_with(fragment) {
+        // Repeated suffix/prefix of an already assembled name.
+        return Ok(());
+    } else {
+        current.push_str(fragment);
+    }
+    if current.len() > MAX_TOOL_NAME {
+        anyhow::bail!("streamed tool name exceeded {MAX_TOOL_NAME} bytes");
+    }
+    Ok(())
+}
+
 async fn read_bounded_body(mut response: reqwest::Response, cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
     while out.len() < cap {
@@ -593,7 +627,7 @@ impl LlmClient {
                             }
                             if let Some(function) = call.get("function") {
                                 if let Some(name) = function.get("name").and_then(|n| n.as_str()) {
-                                    entry.1.push_str(name);
+                                    merge_streamed_tool_name(&mut entry.1, name)?;
                                 }
                                 if let Some(arguments) =
                                     function.get("arguments").and_then(|a| a.as_str())
@@ -1632,6 +1666,39 @@ mod tests {
         let result = client.chat_stream_full("m", &[], &[], None).await;
         server.join().unwrap();
         result
+    }
+
+    #[tokio::test]
+    async fn streamed_tool_name_fragments_are_merged_without_duplication() {
+        let body = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"program_","arguments":"{\"url\":"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"brief","arguments":"\"https://example.com\""}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"program_brief","arguments":"}"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"program_brief","arguments":""}}]}}]}"#,
+            "\n\ndata: [DONE]\n\n"
+        );
+        let response = stream_from(body.to_string()).await.unwrap();
+        assert_eq!(response.response.tool_calls.len(), 1);
+        assert_eq!(response.response.tool_calls[0].name, "program_brief");
+        assert_eq!(
+            response.response.tool_calls[0].arguments["url"],
+            "https://example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn cumulative_streamed_tool_name_replaces_prefix() {
+        let body = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"program","arguments":"{\"url\":\"https://example.com\"}"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"program_brief","arguments":""}}]}}]}"#,
+            "\n\ndata: [DONE]\n\n"
+        );
+        let response = stream_from(body.to_string()).await.unwrap();
+        assert_eq!(response.response.tool_calls[0].name, "program_brief");
     }
 
     #[tokio::test]

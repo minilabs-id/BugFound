@@ -12,7 +12,9 @@ toml.workspace = true
 bugfound-policy = { path = "../bugfound-policy" }
 bugfound-store = { path = "../bugfound-store" }
 bugfound-core = { path = "../bugfound-core" }
+bugfound-kernel-traits = { path = "../bugfound-kernel-traits" }
 bugfound-llm = { path = "../bugfound-llm" }
 bugfound-tools = { path = "../bugfound-tools" }
 bugfound-engagement = { path = "../bugfound-engagement" }
+async-trait.workspace = true
 tokio.workspace = true

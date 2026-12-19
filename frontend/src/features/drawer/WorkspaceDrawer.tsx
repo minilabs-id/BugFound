@@ -508,6 +508,11 @@ export function WorkspaceDrawer({
                     {isLocked ? "Locked · Harness ready" : "Unlocked · Discussion"}
                   </span>
                 </div>
+                <span className="form-status">
+                  {isLocked
+                    ? "Locked scope, allowed methods, max RPS, and write opt-in apply to chat tool calls and HTTP replay."
+                    : "Unlocked: chat network tools stay fail-closed until this Scope & ROE is saved and locked."}
+                </span>
 
                 <div className="settings-grid-2">
                   <label className="field">

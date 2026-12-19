@@ -383,8 +383,10 @@ name = "bugfound-desktop-core"
 version = "0.2.5"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bugfound-core",
  "bugfound-engagement",
+ "bugfound-kernel-traits",
  "bugfound-llm",
  "bugfound-policy",
  "bugfound-store",

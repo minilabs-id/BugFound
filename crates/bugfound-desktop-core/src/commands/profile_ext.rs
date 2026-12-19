@@ -232,16 +232,40 @@ pub(crate) fn scope_config_from_profile(
     }
 }
 
+/// The authorization scope a session actually runs under: a locked per-session
+/// profile wins; an unlocked discussion profile keeps the legacy global scope
+/// so the goal lock and the chat runner always agree.
+pub(crate) fn effective_scope_for_profile(
+    config_scope: &bugfound_policy::ScopeConfig,
+    profile: &bugfound_store::SessionProfile,
+) -> bugfound_policy::ScopeConfig {
+    if profile.is_locked() {
+        scope_config_from_profile(profile)
+    } else {
+        config_scope.clone()
+    }
+}
+
 pub(crate) fn sync_goal_lock_for_profile(
-    store: &bugfound_store::Store,
+    state: &AppState,
     session_id: &str,
     profile: &bugfound_store::SessionProfile,
     reason: &str,
 ) {
-    let has_lock = store.get_goal_lock(session_id).ok().flatten().is_some();
+    let has_lock = state
+        .store
+        .get_goal_lock(session_id)
+        .ok()
+        .flatten()
+        .is_some();
     if profile.is_locked() || has_lock {
-        let scope = scope_config_from_profile(profile);
-        let _ = bugfound_core::sync_session_goal_lock(store, session_id, &scope, reason);
+        let config_scope = state
+            .config
+            .lock()
+            .map(|config| config.scope.clone())
+            .unwrap_or_default();
+        let scope = effective_scope_for_profile(&config_scope, profile);
+        let _ = bugfound_core::sync_session_goal_lock(&state.store, session_id, &scope, reason);
     }
 }
 
@@ -310,7 +334,7 @@ pub fn session_profile_save(
     }
     let saved = super::storage(state.store.save_session_profile(&profile))?;
     sync_goal_lock_for_profile(
-        &state.store,
+        state,
         session_id,
         &saved,
         "goal lock synced after Scope & ROE profile save",
@@ -362,7 +386,7 @@ pub fn session_scope_lock(
     }
     let saved = super::storage(state.store.save_session_profile(&profile))?;
     sync_goal_lock_for_profile(
-        &state.store,
+        state,
         session_id,
         &saved,
         if locked {
@@ -580,7 +604,7 @@ pub async fn session_import_brief(
     // The imported brief is now the session's Scope & ROE: keep the canonical
     // goal lock in step so later turns cannot run under a stale authorization.
     sync_goal_lock_for_profile(
-        &state.store,
+        state,
         session_id,
         &saved,
         "goal lock synced after program brief import",

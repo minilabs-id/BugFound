@@ -183,7 +183,7 @@ impl RuntimeHandle {
                         // the session after the turn therefore happens after the
                         // join, never inside the blocking section.
                         let outcome = runtime.block_on(async {
-                            let runner = build_runner(&store, &config)?;
+                            let runner = build_runner(&store, &config, None)?;
                             let text = runner
                                 .run_goal_stream_reported(&text, Some(delta_tx), Some(session_tx))
                                 .await?;
@@ -216,7 +216,7 @@ impl RuntimeHandle {
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
                         let forwarder = forward_deltas(delta_rx, &events, session.clone());
                         let outcome = runtime.block_on(async {
-                            let runner = build_runner(&store, &config)?;
+                            let runner = build_runner(&store, &config, Some(&session))?;
                             let text = runner.chat_turn(&session, &text, Some(delta_tx)).await?;
                             Ok((session.clone(), text))
                         });
@@ -246,7 +246,7 @@ impl RuntimeHandle {
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
                         let forwarder = forward_deltas(delta_rx, &events, session.clone());
                         let outcome = runtime.block_on(async {
-                            let runner = build_runner(&store, &config)?;
+                            let runner = build_runner(&store, &config, Some(&session))?;
                             let text = runner
                                 .resume_session_for_approval(
                                     &session,
@@ -755,8 +755,60 @@ fn forward_deltas(
     })
 }
 
-fn build_runner(store: &Store, config: &AppConfig) -> anyhow::Result<Runner> {
+/// Effective authorization and ROE bounds for one chat runner.
+///
+/// A locked per-session Scope & ROE profile is authoritative; an unlocked
+/// profile (intake/discussion) falls back to the legacy global config scope.
+/// The chat runner used to ignore the locked profile entirely, so filling
+/// Scope & ROE in the drawer still produced `scope_in empty` denials.
+#[derive(Debug, Clone)]
+struct EffectiveSessionPolicy {
+    scope: bugfound_policy::ScopeConfig,
+    allowed_methods: Option<Vec<String>>,
+    max_rps: Option<u64>,
+    allow_network_write: bool,
+    locked: bool,
+}
+
+impl EffectiveSessionPolicy {
+    fn resolve(
+        store: &Store,
+        config: &AppConfig,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        if let Some(session_id) = session_id {
+            let profile = store.get_session_profile(session_id)?;
+            if profile.is_locked() {
+                return Ok(Self {
+                    scope: crate::commands::scope_config_from_profile(&profile),
+                    allowed_methods: if profile.allowed_methods.is_empty() {
+                        None
+                    } else {
+                        Some(profile.allowed_methods.clone())
+                    },
+                    max_rps: Some(profile.max_rps.clamp(1, 30)),
+                    allow_network_write: profile.allow_network_write,
+                    locked: true,
+                });
+            }
+        }
+        Ok(Self {
+            scope: config.scope.clone(),
+            allowed_methods: None,
+            max_rps: None,
+            allow_network_write: config.network.allow_network_write,
+            locked: false,
+        })
+    }
+}
+
+fn build_runner(
+    store: &Store,
+    config: &AppConfig,
+    session_id: Option<&str>,
+) -> anyhow::Result<Runner> {
     let budgets = config.effective_budgets();
+    let effective = EffectiveSessionPolicy::resolve(store, config, session_id)?;
     let api_key = resolve_api_key(&config.llm.api_key)?;
     let llm_config = LlmConfig {
         base_url: config.llm.base_url.clone(),
@@ -775,7 +827,7 @@ fn build_runner(store: &Store, config: &AppConfig) -> anyhow::Result<Runner> {
     let max_estimated_tokens = budgets.max_tokens;
     let policy = PolicyConfig {
         mode,
-        scope: config.scope.clone(),
+        scope: effective.scope.clone(),
         budgets: budgets.clone(),
         budget: budgets.clone(),
         rate_limits: budgets.clone(),
@@ -801,11 +853,19 @@ fn build_runner(store: &Store, config: &AppConfig) -> anyhow::Result<Runner> {
     // E19: tools run inside the operator's configured workspace, never inside
     // a path supplied by the webview.
     let cwd = canonical_or_normalized(&workspace_root(config));
-    let tools = bugfound_tools::try_default_registry_with_options(
+    let prompt_methods = effective
+        .allowed_methods
+        .clone()
+        .unwrap_or_else(|| vec!["GET".into(), "HEAD".into(), "OPTIONS".into()]);
+    let prompt_max_rps = effective.max_rps.unwrap_or(5);
+    let mut tools = bugfound_tools::try_default_registry_with_options(
         &cwd,
         bugfound_tools::ToolOptions {
-            scope_in: config.scope.in_scope.clone(),
-            scope_out: config.scope.out_of_scope.clone(),
+            scope_in: effective.scope.in_scope.clone(),
+            scope_out: effective.scope.out_of_scope.clone(),
+            allowed_methods: effective.allowed_methods,
+            max_rps: effective.max_rps,
+            allow_network_write: effective.allow_network_write,
             trusted_local_targets: config.network.trusted_local_targets.clone(),
             allow_proxy: config.network.allow_proxy,
             proxy_url: config.network.proxy_url.clone(),
@@ -813,13 +873,25 @@ fn build_runner(store: &Store, config: &AppConfig) -> anyhow::Result<Runner> {
             ..Default::default()
         },
     )?;
+    // Chat-native bug bounty controls: policy reading before scope and an
+    // operator-approval-gated Scope & ROE lock from inside chat.
+    tools.register_with_host_risk(Arc::new(crate::chat_agent::ChatScopeTool), "exec");
+    tools.register_with_host_risk(Arc::new(crate::chat_agent::ProgramBriefTool), "network");
+    let domain = Arc::new(crate::chat_agent::ChatBountyDomain::new(
+        effective.locked,
+        &effective.scope,
+        &prompt_methods,
+        prompt_max_rps,
+        effective.allow_network_write,
+    ));
     Ok(Runner::new(
         store.clone(),
         llm,
         tools,
         build_policy_config(policy),
         agent,
-    ))
+    )
+    .with_domain(domain))
 }
 
 pub(crate) fn strip_http_response_headers(raw: &str) -> &str {
@@ -1114,6 +1186,252 @@ mod tests {
         assert!(
             !handle.status().busy,
             "busy must clear after the terminal event"
+        );
+    }
+
+    fn runner_test_config() -> AppConfig {
+        let mut config = AppConfig::default();
+        config.llm.api_key = "test-key".into();
+        config.llm.base_url = "https://api.openai.com".into();
+        config.workspace = std::env::temp_dir().to_string_lossy().into_owned();
+        config.agent.workspace = config.workspace.clone();
+        config
+    }
+
+    #[test]
+    fn locked_session_profile_drives_chat_runner_scope_and_roe() {
+        let store = bugfound_store::Store::open(":memory:").expect("store");
+        let session = store.create_session("locked profile").expect("session");
+        let mut profile = store.get_session_profile(&session.id).expect("profile");
+        profile.scope_status = "locked".into();
+        profile.program_name = "CAKE".into();
+        profile.in_scope = vec!["security.cake.com".into()];
+        profile.out_of_scope = vec!["out.security.cake.com".into()];
+        profile.allowed_methods = vec!["GET".into()];
+        profile.max_rps = 3;
+        profile.allow_network_write = false;
+        profile.roe_notes = "read-only triage".into();
+        store.save_session_profile(&profile).expect("save profile");
+
+        let config = runner_test_config();
+        let runner = build_runner(&store, &config, Some(&session.id)).expect("runner");
+        let scope = &runner.policy.config().scope;
+        assert_eq!(scope.in_scope, vec!["security.cake.com".to_string()]);
+        assert_eq!(
+            scope.out_of_scope,
+            vec!["out.security.cake.com".to_string()]
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        runtime.block_on(async {
+            let dns = runner.tools.get("dns_lookup").expect("dns_lookup tool");
+            let denied = dns
+                .run(serde_json::json!({"host": "evil.example"}))
+                .await
+                .expect("denial result");
+            assert!(!denied.ok, "out-of-scope DNS lookup must be denied");
+            assert!(
+                denied.output.contains("target_not_in_scope"),
+                "{}",
+                denied.output
+            );
+
+            let http = runner.tools.get("http_request").expect("http_request tool");
+            let blocked = http
+                .run(serde_json::json!({
+                    "url": "https://security.cake.com/",
+                    "method": "POST"
+                }))
+                .await
+                .expect("method gate result");
+            assert!(
+                !blocked.ok,
+                "POST must be blocked by profile allowed_methods"
+            );
+            assert!(
+                blocked.output.contains("method_not_allowed"),
+                "{}",
+                blocked.output
+            );
+        });
+    }
+
+    #[test]
+    fn unlocked_session_profile_keeps_global_scope_fallback() {
+        let store = bugfound_store::Store::open(":memory:").expect("store");
+        let session = store.create_session("draft profile").expect("session");
+        let mut profile = store.get_session_profile(&session.id).expect("profile");
+        profile.in_scope = vec!["draft.example".into()];
+        store.save_session_profile(&profile).expect("save profile");
+
+        let mut config = runner_test_config();
+        config.scope.in_scope = vec!["global.example".into()];
+        let effective = EffectiveSessionPolicy::resolve(&store, &config, Some(&session.id))
+            .expect("effective policy");
+        assert_eq!(
+            effective.scope.in_scope,
+            vec!["global.example".to_string()],
+            "an unlocked draft must not widen or replace the active scope"
+        );
+
+        let locked = {
+            let mut profile = store.get_session_profile(&session.id).expect("profile");
+            profile.scope_status = "locked".into();
+            store
+                .save_session_profile(&profile)
+                .expect("save locked profile");
+            EffectiveSessionPolicy::resolve(&store, &config, Some(&session.id))
+                .expect("effective policy")
+        };
+        assert_eq!(
+            locked.scope.in_scope,
+            vec!["draft.example".to_string()],
+            "a locked profile overrides the global fallback"
+        );
+    }
+
+    #[test]
+    fn chat_runner_exposes_chat_tools_and_bounty_prompt() {
+        let store = bugfound_store::Store::open(":memory:").expect("store");
+        let session = store.create_session("chat tools").expect("session");
+        let mut profile = store.get_session_profile(&session.id).expect("profile");
+        profile.scope_status = "locked".into();
+        profile.program_name = "CAKE".into();
+        profile.in_scope = vec!["security.cake.com".into()];
+        profile.allow_network_write = false;
+        store.save_session_profile(&profile).expect("save profile");
+
+        let config = runner_test_config();
+        let runner = build_runner(&store, &config, Some(&session.id)).expect("runner");
+        assert!(runner.tools.get("session_scope").is_some());
+        assert!(runner.tools.get("program_brief").is_some());
+        let prompt = runner
+            .domain
+            .additional_system_prompt()
+            .expect("bounty prompt");
+        assert!(prompt.contains("Chat bug bounty agent mode"), "{prompt}");
+        assert!(prompt.contains("Status: LOCKED"), "{prompt}");
+        assert!(prompt.contains("security.cake.com"), "{prompt}");
+        assert!(prompt.contains("program_brief"), "{prompt}");
+        assert!(prompt.contains("session_scope"), "{prompt}");
+    }
+
+    #[test]
+    fn program_brief_tool_parses_pasted_policy_before_scope_lock() {
+        use bugfound_tools::Tool;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        let result = runtime
+            .block_on(crate::chat_agent::ProgramBriefTool.run(serde_json::json!({
+                "raw_text": "Program: CAKE\nIn scope:\n- security.cake.com\nOut of scope:\n- blog.cake.com\nRules of engagement:\nMaximum 3 requests per second.\n"
+            })))
+            .expect("brief tool");
+        assert!(result.ok, "{}", result.output);
+        let structured = result.structured.expect("structured brief");
+        let in_scope: Vec<&str> = structured["in_scope"]
+            .as_array()
+            .expect("in_scope array")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(
+            in_scope.contains(&"security.cake.com"),
+            "in_scope={in_scope:?}, output={}",
+            result.output
+        );
+        let out_of_scope: Vec<&str> = structured["out_of_scope"]
+            .as_array()
+            .expect("out_of_scope array")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(
+            out_of_scope.contains(&"blog.cake.com"),
+            "out_of_scope={out_of_scope:?}, output={}",
+            result.output
+        );
+        assert_eq!(structured["max_rps"], serde_json::json!(3));
+    }
+
+    #[test]
+    fn approved_chat_scope_tool_persists_locked_profile_and_goal_lock() {
+        use bugfound_kernel_traits::ToolResultSink;
+        use bugfound_tools::Tool;
+
+        let store = bugfound_store::Store::open(":memory:").expect("store");
+        let session = store.create_session("chat scope lock").expect("session");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        let result = runtime
+            .block_on(crate::chat_agent::ChatScopeTool.run(serde_json::json!({
+                "program_name": "CAKE",
+                "program_url": "https://security.cake.com/",
+                "in_scope": ["security.cake.com"],
+                "out_of_scope": ["blog.cake.com"],
+                "allowed_methods": ["GET"],
+                "max_rps": 3,
+                "allow_network_write": false,
+                "roe_notes": "read-only triage"
+            })))
+            .expect("scope tool");
+        assert!(result.ok, "{}", result.output);
+
+        let domain = crate::chat_agent::ChatBountyDomain::new(
+            false,
+            &bugfound_policy::ScopeConfig::default(),
+            &[],
+            5,
+            false,
+        );
+        domain.on_tool_result(
+            &store,
+            &session.id,
+            bugfound_tools::SESSION_SCOPE_TOOL,
+            &serde_json::json!({}),
+            &result,
+        );
+
+        let profile = store.get_session_profile(&session.id).expect("profile");
+        assert!(
+            profile.is_locked(),
+            "approved chat scope must lock the profile"
+        );
+        assert_eq!(profile.in_scope, vec!["security.cake.com".to_string()]);
+        assert_eq!(profile.out_of_scope, vec!["blog.cake.com".to_string()]);
+        assert_eq!(profile.allowed_methods, vec!["GET".to_string()]);
+        assert_eq!(profile.max_rps, 3);
+        assert!(!profile.allow_network_write);
+        let stored_lock = store
+            .get_goal_lock(&session.id)
+            .expect("read goal lock")
+            .expect("goal lock must be bound");
+
+        let config = runner_test_config();
+        let effective = EffectiveSessionPolicy::resolve(&store, &config, Some(&session.id))
+            .expect("effective policy");
+        assert!(effective.locked);
+        assert_eq!(
+            effective.scope.in_scope,
+            vec!["security.cake.com".to_string()]
+        );
+        assert_eq!(effective.max_rps, Some(3));
+        bugfound_core::sync_session_goal_lock(&store, &session.id, &effective.scope, "verify")
+            .expect("sync lock");
+        assert_eq!(
+            store
+                .get_goal_lock(&session.id)
+                .expect("read")
+                .expect("lock"),
+            stored_lock,
+            "goal lock must match the scope resolved for the next chat turn"
         );
     }
 }

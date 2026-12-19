@@ -3,6 +3,7 @@
 //! The Tauri shell owns one `AppState` for the whole process. The webview never
 //! opens SQLite itself and never receives an API key.
 
+pub mod chat_agent;
 pub mod commands;
 pub mod config;
 pub mod dto;

@@ -4719,6 +4719,10 @@ pub fn validate_tool_args(spec: &ToolSpec, args: &Value) -> Result<(), String> {
 }
 
 pub const SESSION_FINISH_TOOL: &str = "session_finish";
+/// Chat agent tool that requests an operator-approved Scope & ROE lock.
+pub const SESSION_SCOPE_TOOL: &str = "session_scope";
+/// Chat agent tool that reads a public program brief/policy before scope lock.
+pub const PROGRAM_BRIEF_TOOL: &str = "program_brief";
 
 /// Explicit terminal tool. The kernel intercepts it; `run` is never called on
 /// the production path, but returning a harmless result keeps the type usable

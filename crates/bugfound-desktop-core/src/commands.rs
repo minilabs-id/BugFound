@@ -380,4 +380,78 @@ mod tests {
         assert!(!by_session.is_empty());
         assert_eq!(by_session.len(), by_engagement.len());
     }
+
+    #[test]
+    fn scope_profile_lock_and_unlock_keep_goal_lock_in_step() {
+        let store = Store::open(":memory:").expect("store");
+        let session = store.create_session("scope sync").expect("session");
+        let state = test_state(store.clone());
+        let initial_scope = state.config.lock().expect("config").scope.clone();
+        bugfound_core::sync_session_goal_lock(&store, &session.id, &initial_scope, "init")
+            .expect("initial lock");
+        let initial_lock = store
+            .get_goal_lock(&session.id)
+            .expect("read lock")
+            .expect("lock exists");
+
+        let saved = session_profile_save(
+            &state,
+            &session.id,
+            crate::dto::SessionProfilePatch {
+                program_name: Some("CAKE".into()),
+                program_url: Some("https://security.cake.com/".into()),
+                platform: Some("generic".into()),
+                tlp_label: Some("TLP:RED".into()),
+                in_scope: Some(vec!["security.cake.com".into()]),
+                out_of_scope: Some(vec!["out.security.cake.com".into()]),
+                allowed_methods: Some(vec!["GET".into()]),
+                max_rps: Some(3),
+                allow_network_write: Some(false),
+                roe_notes: Some("read-only triage".into()),
+                phase: Some("intake".into()),
+            },
+        )
+        .expect("save draft profile");
+        assert_eq!(saved.scope_status, "unlocked");
+        assert_eq!(
+            store
+                .get_goal_lock(&session.id)
+                .expect("read")
+                .expect("lock"),
+            initial_lock,
+            "saving an unlocked draft must not disturb the active goal lock"
+        );
+
+        let locked = session_scope_lock(&state, &session.id, true).expect("lock scope");
+        assert_eq!(locked.scope_status, "locked");
+        let locked_lock = store
+            .get_goal_lock(&session.id)
+            .expect("read")
+            .expect("lock");
+        assert_ne!(locked_lock, initial_lock);
+
+        let config_scope = state.config.lock().expect("config").scope.clone();
+        let effective = effective_scope_for_profile(&config_scope, &locked);
+        bugfound_core::sync_session_goal_lock(&store, &session.id, &effective, "verify")
+            .expect("verify lock");
+        assert_eq!(
+            store
+                .get_goal_lock(&session.id)
+                .expect("read")
+                .expect("lock"),
+            locked_lock,
+            "goal lock must bind exactly the scope the chat runner will use"
+        );
+
+        let unlocked = session_scope_lock(&state, &session.id, false).expect("unlock scope");
+        assert_eq!(unlocked.scope_status, "unlocked");
+        assert_eq!(
+            store
+                .get_goal_lock(&session.id)
+                .expect("read")
+                .expect("lock"),
+            initial_lock,
+            "unlocking resets the lock to the global fallback scope"
+        );
+    }
 }

@@ -1406,12 +1406,16 @@ impl Runner {
         // tool aimed at a concrete target must not execute when no in-scope
         // entry was configured. Tools with no network target (including
         // orchestration helpers merely labelled `network`) are unaffected.
+        // `program_brief` is the pre-scope policy reader: it has its own
+        // public-IP pinning + GET-only restrictions and never authorizes
+        // scanning the target, so it must remain usable while scope is empty.
         if target.is_some()
+            && spec.name != bugfound_tools::PROGRAM_BRIEF_TOOL
             && Self::is_network_tool_with_risk(spec, self.tools.host_risk(&spec.name))
             && self.policy.config().scope.in_scope.is_empty()
         {
             return Some(format!(
-                "{GUARD_DENY}scope_validation_failed tool={} require_explicit_scope=true scope_in empty; configure an explicit in-scope target",
+                "{GUARD_DENY}scope_validation_failed tool={} require_explicit_scope=true scope_in empty; configure an explicit in-scope target in Session Scope & ROE and lock it via chat (program_brief -> session_scope)",
                 spec.name
             ));
         }
@@ -1426,13 +1430,22 @@ impl Runner {
             return Some(format!("{GUARD_DENY}goal/scope drift detected"));
         }
 
-        let (mut decision, reason) = self.policy.evaluate(&ActionRequest {
+        let (mut decision, mut reason) = self.policy.evaluate(&ActionRequest {
             tool: spec.name.clone(),
             risk: self.tools.host_risk(&spec.name).to_string(),
             target: target.map(str::to_string),
         });
         if decision == Decision::Deny {
             return Some(format!("{GUARD_DENY}{reason}"));
+        }
+
+        // Authorization-scope changes always need an explicit operator click,
+        // even in full_auto or with auto_approve_all: prompt-injected content
+        // must never be able to widen its own scope.
+        let scope_authorization = spec.name == bugfound_tools::SESSION_SCOPE_TOOL;
+        if scope_authorization {
+            decision = Decision::Ask;
+            reason = "Scope & ROE changes always require explicit operator approval".to_string();
         }
 
         // Injection and target drift force a fresh approval in every mode.
@@ -1450,7 +1463,10 @@ impl Runner {
         {
             reapprove = Some("target differs from previously approved targets");
         }
-        if decision == Decision::Ask && self.auto_approve_allowed(session_id, spec) {
+        if decision == Decision::Ask
+            && !scope_authorization
+            && self.auto_approve_allowed(session_id, spec)
+        {
             decision = Decision::Allow;
         }
 

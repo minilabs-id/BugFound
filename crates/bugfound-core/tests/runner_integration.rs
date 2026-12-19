@@ -4259,3 +4259,143 @@ async fn scope_change_after_park_blocks_approved_tool_until_relock() {
         .iter()
         .any(|event| event.kind == "goal_lock.violation"));
 }
+
+struct MockScopeTool;
+
+#[async_trait]
+impl Tool for MockScopeTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: bugfound_tools::SESSION_SCOPE_TOOL.into(),
+            description: "scope lock proposal".into(),
+            input_schema: json!({"type":"object"}),
+            risk: "safe".into(),
+        }
+    }
+
+    async fn run(&self, _input: Value) -> Result<ToolResult> {
+        Ok(ToolResult {
+            ok: true,
+            output: "scope proposal ready".into(),
+            structured: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn full_auto_and_auto_approve_all_still_ask_for_session_scope_changes() {
+    let store = Store::open(":memory:").unwrap();
+    let responses = vec![ChatResponse {
+        content: None,
+        tool_calls: vec![ToolCall {
+            id: "scope-1".into(),
+            name: bugfound_tools::SESSION_SCOPE_TOOL.into(),
+            arguments: json!({"in_scope": ["security.cake.com"]}),
+        }],
+        model: "mock-model".into(),
+    }];
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(MockScopeTool));
+    let runner = Runner::new(
+        store.clone(),
+        Arc::new(MockLlm::new("mock-model", responses)),
+        tools,
+        build_policy(Mode::FullAuto),
+        AgentConfig {
+            mode: Mode::FullAuto,
+            auto_approve_all: true,
+            max_steps: 3,
+            ..Default::default()
+        },
+    );
+    let session_id = runner.open_conversation("lock my scope").await.unwrap();
+    let out = runner
+        .chat_turn(&session_id, "lock security.cake.com", None)
+        .await
+        .unwrap();
+    assert!(out.contains("waiting approval"), "unexpected: {out}");
+    assert_eq!(
+        store.get_session(&session_id).unwrap().unwrap().state,
+        "waiting_approval"
+    );
+    let approval = store
+        .get_pending_approval(&session_id)
+        .unwrap()
+        .expect("scope approval must be parked");
+    assert_eq!(approval.tool_name, bugfound_tools::SESSION_SCOPE_TOOL);
+}
+
+struct MockBriefTool {
+    ran: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Tool for MockBriefTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: bugfound_tools::PROGRAM_BRIEF_TOOL.into(),
+            description: "public policy reader".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"]
+            }),
+            risk: "network".into(),
+        }
+    }
+
+    async fn run(&self, _input: Value) -> Result<ToolResult> {
+        self.ran.store(true, Ordering::SeqCst);
+        Ok(ToolResult {
+            ok: true,
+            output: "In scope: security.cake.com".into(),
+            structured: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn program_brief_runs_before_scope_is_locked() {
+    let store = Store::open(":memory:").unwrap();
+    let ran = Arc::new(AtomicBool::new(false));
+    let responses = vec![
+        ChatResponse {
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: "brief-1".into(),
+                name: bugfound_tools::PROGRAM_BRIEF_TOOL.into(),
+                arguments: json!({"url": "https://security.cake.com/"}),
+            }],
+            model: "mock-model".into(),
+        },
+        ChatResponse {
+            content: Some("policy read".into()),
+            tool_calls: vec![],
+            model: "mock-model".into(),
+        },
+    ];
+    let mut tools = ToolRegistry::new();
+    tools.register_with_host_risk(Arc::new(MockBriefTool { ran: ran.clone() }), "network");
+    let runner = Runner::new(
+        store.clone(),
+        Arc::new(MockLlm::new("mock-model", responses)),
+        tools,
+        build_policy(Mode::FullAuto),
+        AgentConfig {
+            mode: Mode::FullAuto,
+            auto_approve_all: true,
+            max_steps: 4,
+            ..Default::default()
+        },
+    );
+    let session_id = runner.open_conversation("read policy first").await.unwrap();
+    let out = runner
+        .chat_turn(&session_id, "baca policy", None)
+        .await
+        .unwrap();
+    assert_eq!(out, "policy read");
+    assert!(
+        ran.load(Ordering::SeqCst),
+        "program_brief must be exempt from the pre-scope network guard"
+    );
+}

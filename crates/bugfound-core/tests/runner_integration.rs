@@ -2961,6 +2961,113 @@ async fn conversation_turns_reuse_one_session_with_growing_history() {
 }
 
 #[tokio::test]
+async fn chat_turn_reclaims_a_terminal_session_and_respects_a_live_lease() {
+    let store = Store::open(":memory:").unwrap();
+    let llm = Arc::new(RecordingLlm {
+        responses: Mutex::new(VecDeque::from(vec![
+            ChatResponse {
+                content: Some("answer one".into()),
+                tool_calls: vec![],
+                model: "mock-model".into(),
+            },
+            ChatResponse {
+                content: Some("answer two".into()),
+                tool_calls: vec![],
+                model: "mock-model".into(),
+            },
+        ])),
+        seen_lengths: Mutex::new(Vec::new()),
+        model: "mock-model".into(),
+    });
+    let runner = Runner::new(
+        store.clone(),
+        llm,
+        ToolRegistry::new(),
+        build_policy(Mode::FullAuto),
+        AgentConfig {
+            mode: Mode::FullAuto,
+            max_steps: 3,
+            ..Default::default()
+        },
+    );
+
+    let session_id = runner
+        .open_conversation("start conversation")
+        .await
+        .unwrap();
+    assert_eq!(
+        runner.chat_turn(&session_id, "first", None).await.unwrap(),
+        "answer one"
+    );
+    assert_eq!(
+        store.get_session(&session_id).unwrap().unwrap().state,
+        "completed"
+    );
+
+    // Another live owner must win over a chat message: no message is appended
+    // and no provider call is made while that lease is valid.
+    store.claim_session(&session_id, "other-owner", 60).unwrap();
+    let before = store.list_messages(&session_id).unwrap().len();
+    assert!(runner.chat_turn(&session_id, "stolen", None).await.is_err());
+    assert_eq!(store.list_messages(&session_id).unwrap().len(), before);
+
+    store.release_claim(&session_id, "other-owner").unwrap();
+    assert_eq!(
+        runner.chat_turn(&session_id, "second", None).await.unwrap(),
+        "answer two"
+    );
+    assert_eq!(
+        store.get_session(&session_id).unwrap().unwrap().state,
+        "completed"
+    );
+}
+
+#[tokio::test]
+async fn chat_turn_error_on_terminal_session_ends_failed() {
+    struct FailingLlm;
+    #[async_trait]
+    impl Llm for FailingLlm {
+        async fn resolve_model(&self) -> Result<String> {
+            Ok("mock-model".into())
+        }
+        async fn chat(
+            &self,
+            _model: &str,
+            _messages: &[ChatMessage],
+            _tools: &[ToolSpec],
+        ) -> Result<ChatResponse> {
+            Err(anyhow::anyhow!("simulated llm outage"))
+        }
+    }
+
+    let store = Store::open(":memory:").unwrap();
+    let session = store.create_session("terminal conversation").unwrap();
+    store.set_session_state(&session.id, "completed").unwrap();
+    let runner = Runner::new(
+        store.clone(),
+        Arc::new(FailingLlm),
+        ToolRegistry::new(),
+        build_policy(Mode::FullAuto),
+        AgentConfig {
+            mode: Mode::FullAuto,
+            max_steps: 3,
+            ..Default::default()
+        },
+    );
+
+    let err = runner
+        .chat_turn(&session.id, "continue", None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("simulated llm outage"));
+    assert_eq!(
+        store.get_session(&session.id).unwrap().unwrap().state,
+        "failed",
+        "a failed turn must not leave the terminal session looking completed"
+    );
+}
+
+#[tokio::test]
 async fn steer_enqueues_an_item_for_a_conversation_session() {
     let store = Store::open(":memory:").unwrap();
     let llm = Arc::new(MockLlm::new(

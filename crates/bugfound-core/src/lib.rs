@@ -1685,6 +1685,25 @@ impl Runner {
 
     /// Guarded state transition used by the recovery-aware runner.
     fn transition(&self, session_id: &str, state: &str, level: &str, kind: &str, message: &str) {
+        let from: &[&str] = match state {
+            "running" => &["idle", "waiting_approval", "interrupted"],
+            "waiting_approval" => &["running"],
+            _ => &["running", "waiting_approval"],
+        };
+        let _ = self.transition_from(session_id, from, state, level, kind, message);
+    }
+
+    /// Like [`Self::transition`], but the caller decides which prior states are
+    /// legal. Returns whether the durable transition actually won the guard.
+    fn transition_from(
+        &self,
+        session_id: &str,
+        from: &[&str],
+        state: &str,
+        level: &str,
+        kind: &str,
+        message: &str,
+    ) -> bool {
         let coordinator = execution::ExecutionCoordinator::global();
         if state == "running" {
             // Marks the session active for external interrupts and clears any
@@ -1693,28 +1712,27 @@ impl Runner {
         } else if matches!(state, "failed" | "blocked" | "completed") {
             coordinator.finish(session_id, execution::ExecutionState::Idle);
         }
-        let from: &[&str] = match state {
-            "running" => &["idle", "waiting_approval", "interrupted"],
-            "waiting_approval" => &["running"],
-            _ => &["running", "waiting_approval"],
-        };
-        match self
-            .store
-            .transition_state_owned(session_id, &self.owner_id, from, state)
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                warn!(session=%session_id, state=%state, "state transition refused by guard")
-            }
-            Err(e) => {
-                // Claim failure happens before ownership is acquired.
-                if let Err(fallback) = self.store.set_session_state(session_id, state) {
-                    warn!(error=%fallback, session=%session_id, "failed to set session state");
+        let transitioned =
+            match self
+                .store
+                .transition_state_owned(session_id, &self.owner_id, from, state)
+            {
+                Ok(true) => true,
+                Ok(false) => {
+                    warn!(session=%session_id, state=%state, "state transition refused by guard");
+                    false
                 }
-                warn!(error=%e, session=%session_id, "guarded transition failed");
-            }
-        }
+                Err(e) => {
+                    // Claim failure happens before ownership is acquired.
+                    if let Err(fallback) = self.store.set_session_state(session_id, state) {
+                        warn!(error=%fallback, session=%session_id, "failed to set session state");
+                    }
+                    warn!(error=%e, session=%session_id, "guarded transition failed");
+                    false
+                }
+            };
         self.log_event(session_id, level, kind, message);
+        transitioned
     }
 
     /// Always settle in-process waiters. A stale runner whose claim was lost
@@ -1928,18 +1946,45 @@ impl Runner {
         if session.state == "waiting_approval" {
             return Err(anyhow!("session is waiting for approval"));
         }
+        // A conversation outlives a single turn: after a completed/failed turn
+        // the next message must reclaim the lease and reopen the session. Doing
+        // this before touching history also means a stale chat command cannot
+        // consume another runner's stop flag.
+        self.acquire_claim(session_id)?;
+        if session.state != "running" {
+            let reopened = self.transition_from(
+                session_id,
+                &["idle", "interrupted", "completed", "failed", "blocked"],
+                "running",
+                "info",
+                "session.running",
+                "chat turn started",
+            );
+            if !reopened {
+                self.settle_coordinator_state(session_id, "failed");
+                self.release_claim(session_id);
+                return Err(anyhow!("session state changed; retry the message"));
+            }
+        } else {
+            // We own the lease now, so any cancellation left by the previous
+            // owner is stale and must not interrupt this turn.
+            execution::ExecutionCoordinator::global().resume(session_id);
+        }
         let _ = self
             .store
             .clear_session_flag(session_id, STOP_REQUESTED_FLAG);
-        self.store.add_message(session_id, "user", text)?;
-        let model = match session.model.filter(|model| !model.trim().is_empty()) {
-            Some(model) => model,
-            None => {
-                self.with_lease_heartbeat(session_id, self.llm.resolve_model())
-                    .await??
-            }
-        };
-        let outcome = self.run_loop(session_id, &model, delta_tx).await;
+        let outcome: Result<String> = async {
+            self.store.add_message(session_id, "user", text)?;
+            let model = match session.model.filter(|model| !model.trim().is_empty()) {
+                Some(model) => model,
+                None => {
+                    self.with_lease_heartbeat(session_id, self.llm.resolve_model())
+                        .await??
+                }
+            };
+            self.run_loop(session_id, &model, delta_tx).await
+        }
+        .await;
         self.finish_conversation_on_error(session_id, outcome)
     }
 
@@ -2187,6 +2232,34 @@ impl Runner {
         }
     }
 
+    /// Repair a tool name corrupted by an older streaming accumulator, which
+    /// appended a provider's full name on every delta (e.g.
+    /// `program_briefprogram_brief…`). Providers reject names over 64 chars, so
+    /// one bad historical row used to make the whole session unusable. The
+    /// smallest exact repeating unit is used, then the provider limit applies.
+    fn repair_tool_name(raw: &str) -> String {
+        const MAX_TOOL_NAME: usize = 64;
+        let bytes = raw.as_bytes();
+        let mut shortest = raw;
+        for period in 1..=bytes.len() / 2 {
+            if bytes.len().is_multiple_of(period)
+                && bytes.chunks(period).all(|chunk| chunk == &bytes[..period])
+            {
+                // A one/two-byte unit is more likely a degenerate name than a
+                // duplicated tool name; only collapse plausible units.
+                if period >= 3 {
+                    shortest = std::str::from_utf8(&bytes[..period]).unwrap_or(raw);
+                }
+                break;
+            }
+        }
+        let mut repaired: String = shortest.chars().take(MAX_TOOL_NAME).collect();
+        if repaired.is_empty() {
+            repaired.push_str("unknown_tool");
+        }
+        repaired
+    }
+
     /// Bound prompt growth for long engagements. Kept as a thin wrapper so
     /// existing callers keep working; all compaction logic lives in
     /// [`compaction::CompactionV2`].
@@ -2205,11 +2278,17 @@ impl Runner {
                 role: m.role,
                 content: m.content,
                 tool_call_id: m.tool_call_id,
-                name: m.name,
+                name: m.name.as_deref().map(Self::repair_tool_name),
                 tool_calls: m
                     .tool_calls_json
                     .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok()),
+                    .and_then(|s| serde_json::from_str::<Vec<bugfound_llm::ToolCall>>(s).ok())
+                    .map(|mut calls| {
+                        for call in &mut calls {
+                            call.name = Self::repair_tool_name(&call.name);
+                        }
+                        calls
+                    }),
             })
             .collect();
         compaction::CompactionV2::compact_messages(&messages)
@@ -3461,6 +3540,34 @@ mod tests {
             message("assistant", "hi", None),
         ];
         assert_eq!(Runner::build_llm_messages(history).len(), 2);
+    }
+
+    #[test]
+    fn legacy_repeated_tool_names_are_repaired_for_the_provider() {
+        assert_eq!(
+            Runner::repair_tool_name("program_briefprogram_briefprogram_brief"),
+            "program_brief"
+        );
+        assert_eq!(Runner::repair_tool_name("program_"), "program_");
+        assert_eq!(
+            Runner::repair_tool_name(&"x".repeat(80)),
+            "x".repeat(64),
+            "provider limit applies even when no repeat is found"
+        );
+
+        let mut assistant = message("assistant", "", None);
+        assistant.tool_calls_json = Some(
+            r#"[{"id":"c1","name":"program_briefprogram_brief","arguments":{"url":"https://example.com"}}]"#
+                .into(),
+        );
+        let mut result = message("tool", "ok=true", Some("c1"));
+        result.name = Some("program_briefprogram_brief".into());
+        let repaired = Runner::build_llm_messages(vec![assistant, result]);
+        assert_eq!(
+            repaired[0].tool_calls.as_ref().unwrap()[0].name,
+            "program_brief"
+        );
+        assert_eq!(repaired[1].name.as_deref(), Some("program_brief"));
     }
 
     #[test]

@@ -23,7 +23,7 @@ import { errorMessage } from "../../lib/runtimeEvents";
 import type { ExternalToolsSettings, ProviderView, SettingsSnapshot } from "../../lib/types";
 import { useAppStore } from "../../state/appStore";
 
-export type SettingsTab = "general" | "provider" | "policy" | "network" | "shortcuts";
+export type SettingsTab = "general" | "provider" | "model" | "network" | "shortcuts";
 
 interface Props {
   settings: SettingsSnapshot;
@@ -35,9 +35,9 @@ interface Props {
 type SaveState = "idle" | "saving" | "saved" | "error";
 
 const NAV_ITEMS: { id: SettingsTab; icon: IconName; label: string; subtitle: string }[] = [
-  { id: "general", icon: "sliders", label: "General", subtitle: "Workspace path and local storage." },
-  { id: "provider", icon: "key", label: "Provider & Model", subtitle: "LLM provider, API key, endpoint, and pinned model." },
-  { id: "policy", icon: "shield", label: "Policy & Budgets", subtitle: "Approval guardrails, planning mode, and session limits." },
+  { id: "general", icon: "sliders", label: "General", subtitle: "Workspace, agent behavior, and local storage." },
+  { id: "provider", icon: "key", label: "Provider", subtitle: "LLM providers and API keys." },
+  { id: "model", icon: "model", label: "Model", subtitle: "Pinned model and request timeout." },
   { id: "network", icon: "globe", label: "Network & Tools", subtitle: "Proxy, network guardrails, and external adapters." },
   { id: "shortcuts", icon: "keyboard", label: "Shortcuts", subtitle: "Keyboard navigation across sessions and dialogs." },
 ];
@@ -58,10 +58,6 @@ const SHORTCUTS: [string, string][] = [
   ["Shift + Enter", "Insert newline"],
   ["Esc", "Stop active turn or close dialog"],
 ];
-
-function numOrZero(raw: string): number {
-  return parseBudgetInput(raw);
-}
 
 /** Trim provider/backend jargon before it reaches the Model picker. */
 function friendlyModelsError(message: string): string {
@@ -90,14 +86,9 @@ export function SettingsDialog({
   const [model, setModel] = useState(settings.defaultModel ?? "");
   const [timeoutMs, setTimeoutMs] = useState(String(settings.timeoutMs ?? 60000));
 
-  // Policy & Budgets
+  // Agent behavior (approval policy and planning)
   const [mode, setMode] = useState(settings.mode || "ask");
   const [llmPlanning, setLlmPlanning] = useState(Boolean(settings.llmPlanning));
-  const [maxSteps, setMaxSteps] = useState(String(settings.budgets.maxSteps));
-  const [maxToolCalls, setMaxToolCalls] = useState(String(settings.budgets.maxToolCalls));
-  const [maxNetworkCalls, setMaxNetworkCalls] = useState(String(settings.budgets.maxNetworkCalls));
-  const [rpm, setRpm] = useState(String(settings.budgets.requestsPerMinute));
-  const [maxTokens, setMaxTokens] = useState(String(settings.budgets.maxTokens));
 
   // Network & Proxy (Scope & ROE are configured per-session in Workspace Drawer)
   const [allowProxy, setAllowProxy] = useState(Boolean(settings.network?.allowProxy));
@@ -373,14 +364,8 @@ export function SettingsDialog({
         timeoutMs: Math.max(1000, parseBudgetInput(timeoutMs)),
         mode,
         llmPlanning,
-        budgets: {
-          // `agent.max_steps` is validated at 200 on the Rust side.
-          maxSteps: parseBudgetInput(maxSteps, 200),
-          maxToolCalls: numOrZero(maxToolCalls),
-          maxNetworkCalls: numOrZero(maxNetworkCalls),
-          requestsPerMinute: numOrZero(rpm),
-          maxTokens: numOrZero(maxTokens),
-        },
+        // Budgets are no longer edited here; keep the persisted values.
+        budgets: settings.budgets,
         network: {
           allowProxy,
           proxyUrl,
@@ -415,61 +400,52 @@ export function SettingsDialog({
     setTab(NAV_ITEMS[next].id);
     navTabRefs.current[next]?.focus();
   };
-  const unboundedBudgets = useMemo(() => {
-    const entries: [string, string][] = [
-      [maxSteps, "max steps"],
-      [maxToolCalls, "max tool calls"],
-      [maxNetworkCalls, "max network calls"],
-      [rpm, "requests per minute"],
-      [maxTokens, "max estimated tokens"],
-    ];
-    return entries
-      .filter(([raw]) => parseBudgetInput(raw) === 0)
-      .map(([, label]) => label);
-  }, [maxSteps, maxToolCalls, maxNetworkCalls, rpm, maxTokens]);
-
+  const activeNav = NAV_ITEMS.find((item) => item.id === tab) ?? NAV_ITEMS[0];
   return (
     <Dialog title="Settings" onClose={onClose} className="settings-modal">
-      <div className="settings-simple">
-        <header className="settings-simple-head">
-          <div className="settings-simple-title">
-            <Icon name="settings" size={15} />
-            <h2>Settings</h2>
-          </div>
-          <button type="button" className="icon-button ghost" aria-label="Close settings" onClick={onClose}>
-            <Icon name="close" size={16} />
-          </button>
-        </header>
-
-        <div className="settings-simple-tabs" role="tablist" aria-label="Settings categories">
-          {NAV_ITEMS.map((item, index) => (
-            <button
-              key={item.id}
-              ref={(node) => { navTabRefs.current[index] = node; }}
-              id={`settings-tab-${item.id}`}
-              type="button"
-              role="tab"
-              aria-selected={tab === item.id}
-              aria-controls="settings-panel"
-              tabIndex={tab === item.id ? 0 : -1}
-              title={item.subtitle}
-              className={`settings-simple-tab${tab === item.id ? " is-active" : ""}`}
-              onClick={() => setTab(item.id)}
-              onKeyDown={(event) => handleNavKey(event, index)}
-            >
-              <Icon name={item.icon} size={14} />
-              <span>{item.label}</span>
+      <div className="settings-shell">
+        <nav className="settings-menu" aria-label="Settings categories">
+          <div className="settings-menu-head">
+            <span>Settings</span>
+            <button type="button" className="icon-button ghost" aria-label="Close settings" onClick={onClose}>
+              <Icon name="close" size={16} />
             </button>
-          ))}
-        </div>
+          </div>
+          <div className="settings-menu-list" role="tablist" aria-orientation="vertical">
+            {NAV_ITEMS.map((item, index) => (
+              <button
+                key={item.id}
+                ref={(node) => { navTabRefs.current[index] = node; }}
+                id={`settings-tab-${item.id}`}
+                type="button"
+                role="tab"
+                aria-selected={tab === item.id}
+                aria-controls="settings-panel"
+                tabIndex={tab === item.id ? 0 : -1}
+                title={item.subtitle}
+                className={`settings-menu-item${tab === item.id ? " is-active" : ""}`}
+                onClick={() => setTab(item.id)}
+                onKeyDown={(event) => handleNavKey(event, index)}
+              >
+                <Icon name={item.icon} size={14} />
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </div>
+        </nav>
 
-        <div
-          className="settings-simple-body"
-          id="settings-panel"
-          role="tabpanel"
-          aria-labelledby={`settings-tab-${tab}`}
-          tabIndex={0}
-        >
+        <div className="settings-pane">
+          <header className="settings-pane-head">
+            <h2>{activeNav.label}</h2>
+          </header>
+
+          <div
+            className="settings-pane-body"
+            id="settings-panel"
+            role="tabpanel"
+            aria-labelledby={`settings-tab-${tab}`}
+            tabIndex={0}
+          >
             {tab === "general" && (
               <div className="settings-form">
                 <label className="field">
@@ -502,6 +478,39 @@ export function SettingsDialog({
                     </div>
                   </div>
                 </div>
+
+                <div className="field">
+                  <span className="field-label">Approval policy</span>
+                  <div className="segmented" role="group" aria-label="Approval policy">
+                    <button
+                      type="button"
+                      className={mode === "ask" ? "is-active" : ""}
+                      onClick={() => handleModeSelect("ask")}
+                    >
+                      <Icon name="shield" size={13} />
+                      <span>Ask</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={mode === "full_auto" ? "is-active" : ""}
+                      onClick={() => handleModeSelect("full_auto")}
+                    >
+                      <span>Full auto</span>
+                    </button>
+                  </div>
+                  <span className="form-status">
+                    {mode === "ask"
+                      ? "Confirm before risky tool calls."
+                      : "Run within policy without per-call prompts."}
+                  </span>
+                </div>
+
+                <SwitchRow
+                  label="LLM-assisted planning"
+                  desc="Propose next catalog steps under deterministic harness checks."
+                  checked={llmPlanning}
+                  onChange={(value) => { setLlmPlanning(value); markDirty(); }}
+                />
               </div>
             )}
 
@@ -685,17 +694,17 @@ export function SettingsDialog({
                           : "Save provider"}
                     </span>
                   </button>
-                  <span className="form-status">
-                    Saving here stores the provider only. The dialog footer also saves this
-                    provider form together with the remaining settings.
-                  </span>
                   {providersError && providersState !== "error" && (
                     <span className="form-status err">{providersError}</span>
                   )}
                     </>
                   )}
                 </div>
+              </div>
+            )}
 
+            {tab === "model" && (
+              <div className="settings-form">
                 <label className="field">
                   <span className="field-label">Request timeout (ms)</span>
                   <input
@@ -709,8 +718,8 @@ export function SettingsDialog({
                 </label>
 
                 <div className="settings-group-head">
-                  <span className="field-label">Model</span>
-                  <span className="form-status">Pinned model applies to new chat turns.</span>
+                  <span className="field-label">Pinned model</span>
+                  <span className="form-status">Applies to new turns.</span>
                 </div>
 
                 <div className="model-page">
@@ -748,7 +757,7 @@ export function SettingsDialog({
                     <span className="form-status">Loading providers…</span>
                   ) : (
                     <span className="form-status warn">
-                      No active provider yet. Add one in Provider and save it.
+                      No active provider. Add one in Provider.
                     </span>
                   )}
                 </div>
@@ -817,128 +826,19 @@ export function SettingsDialog({
               </div>
             )}
 
-            {tab === "policy" && (
-              <div className="settings-form">
-                {mode === "full_auto" && unboundedBudgets.length > 0 && (
-                  <div className="notice notice-warning" role="alert">
-                    <Icon name="alert" size={14} />
-                    <span>
-                      Full auto is selected with no limit for {unboundedBudgets.join(", ")}.
-                      Set explicit ceilings (0 = unlimited) before starting an unattended
-                      engagement.
-                    </span>
-                  </div>
-                )}
-                <div className="field">
-                  <span className="field-label">Approval policy</span>
-                  <div className="segmented" role="group" aria-label="Approval policy">
-                    <button
-                      type="button"
-                      className={mode === "ask" ? "is-active" : ""}
-                      onClick={() => handleModeSelect("ask")}
-                    >
-                      <Icon name="shield" size={13} />
-                      <span>Ask</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={mode === "full_auto" ? "is-active" : ""}
-                      onClick={() => handleModeSelect("full_auto")}
-                    >
-                      <span>Full auto</span>
-                    </button>
-                  </div>
-                  <span className="form-status">
-                    {mode === "ask"
-                      ? "Confirm before write-adjacent or risky tool calls."
-                      : "Run within the active policy without per-call prompts."}
-                  </span>
-                </div>
-
-                <SwitchRow
-                  label="LLM-assisted planning"
-                  desc="Allow the model to propose next WSTG catalog steps under deterministic harness checks."
-                  checked={llmPlanning}
-                  onChange={(value) => { setLlmPlanning(value); markDirty(); }}
-                />
-
-                <div className="field">
-                  <span className="field-label">Session budgets (0 = unlimited)</span>
-                  <div className="settings-grid-2">
-                    <label className="field">
-                      <span className="field-sublabel">Max steps</span>
-                      <input
-                        type="number"
-                        min={0}
-                        aria-label="Max steps"
-                        value={maxSteps}
-                        onChange={(event) => { setMaxSteps(event.target.value); markDirty(); }}
-                        className="mono"
-                      />
-                    </label>
-                    <label className="field">
-                      <span className="field-sublabel">Max tool calls</span>
-                      <input
-                        type="number"
-                        min={0}
-                        aria-label="Max tool calls"
-                        value={maxToolCalls}
-                        onChange={(event) => { setMaxToolCalls(event.target.value); markDirty(); }}
-                        className="mono"
-                      />
-                    </label>
-                    <label className="field">
-                      <span className="field-sublabel">Max network calls</span>
-                      <input
-                        type="number"
-                        min={0}
-                        aria-label="Max network calls"
-                        value={maxNetworkCalls}
-                        onChange={(event) => { setMaxNetworkCalls(event.target.value); markDirty(); }}
-                        className="mono"
-                      />
-                    </label>
-                    <label className="field">
-                      <span className="field-sublabel">Requests / min (RPM)</span>
-                      <input
-                        type="number"
-                        min={0}
-                        aria-label="Requests per minute"
-                        value={rpm}
-                        onChange={(event) => { setRpm(event.target.value); markDirty(); }}
-                        className="mono"
-                      />
-                    </label>
-                  </div>
-                  <label className="field">
-                    <span className="field-sublabel">Max estimated tokens</span>
-                    <input
-                      type="number"
-                      min={0}
-                      step={1000}
-                      aria-label="Max estimated tokens"
-                      value={maxTokens}
-                      onChange={(event) => { setMaxTokens(event.target.value); markDirty(); }}
-                      className="mono"
-                    />
-                  </label>
-                </div>
-              </div>
-            )}
-
             {tab === "network" && (
               <div className="settings-form">
                 <div className="settings-inline-note">
                   <Icon name="shield" size={14} />
                   <span>
-                    Scope, ROE, and state-changing write opt-in are configured <strong>per session</strong> in the{" "}
-                    <strong>Workspace</strong> panel (<kbd>Ctrl+J</kbd>) so every chat and replay action is scoped.
+                    Scope and ROE are configured <strong>per session</strong> in Workspace
+                    (<kbd>Ctrl+J</kbd>).
                   </span>
                 </div>
 
                 <SwitchRow
                   label="Route traffic through HTTP proxy"
-                  desc="Off by default to preserve DNS pinning. Enable only for a trusted local proxy like Burp."
+                  desc="Only for a trusted local proxy."
                   checked={allowProxy}
                   onChange={(value) => { setAllowProxy(value); markDirty(); }}
                 />
@@ -958,7 +858,7 @@ export function SettingsDialog({
 
                 <SwitchRow
                   label="Allow intrusive checks"
-                  desc="Keep disabled unless explicitly authorized in the engagement brief."
+                  desc="Only with explicit authorization."
                   checked={allowIntrusive}
                   onChange={(value) => { setAllowIntrusive(value); markDirty(); }}
                 />
@@ -970,14 +870,14 @@ export function SettingsDialog({
 
                 <SwitchRow
                   label="Enable external tools"
-                  desc="Allow BugFound to invoke configured browser and security scanner adapters."
+                  desc="Enable browser and scanner adapters."
                   checked={toolsEnabled}
                   onChange={(value) => { setToolsEnabled(value); markDirty(); }}
                 />
 
                 <SwitchRow
                   label="Auto-detect installed adapters"
-                  desc="Discover local Chrome MCP, Playwright, and CLI binaries automatically on startup."
+                  desc="Detect adapters on startup."
                   checked={autoDetect}
                   onChange={(value) => { setAutoDetect(value); markDirty(); }}
                 />
@@ -1013,7 +913,7 @@ export function SettingsDialog({
           </div>
 
           {tab !== "shortcuts" && (
-            <div className="settings-simple-footer">
+            <div className="settings-pane-footer">
               <div className="settings-footer-status">
                 {saveState === "saved" && !dirty && !providerFormHasInput && (
                   <span className="form-status ok">
@@ -1056,6 +956,7 @@ export function SettingsDialog({
               </div>
             </div>
           )}
+        </div>
       </div>
     </Dialog>
   );

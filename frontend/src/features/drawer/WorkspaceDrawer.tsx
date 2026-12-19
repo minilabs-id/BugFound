@@ -12,7 +12,6 @@ import {
 import { errorMessage } from "../../lib/runtimeEvents";
 import type {
   AuditEventView,
-  BudgetStatus,
   EvidenceCapture,
   EvidenceDiff,
   FindingSummary,
@@ -33,22 +32,12 @@ interface Props {
   evidence: EvidenceCapture[];
   diffs: EvidenceDiff[];
   findings: FindingSummary[];
-  budget: BudgetStatus | null;
   onEnsureSession: () => Promise<string>;
   onRefreshSession: (sessionId: string) => Promise<void>;
   onSelectFinding: (finding: FindingSummary) => void;
-  onLockAndStart?: (sessionId: string) => Promise<void>;
 }
 
 const ALL_METHODS = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
-const ALL_PHASES: { value: HarnessPhase; label: string }[] = [
-  { value: "intake", label: "Intake" },
-  { value: "recon", label: "Recon" },
-  { value: "mapping", label: "Mapping" },
-  { value: "hypothesis", label: "Hypothesis" },
-  { value: "verification", label: "Verification" },
-  { value: "reporting", label: "Reporting" },
-];
 
 function parseLines(raw: string): string[] {
   return raw
@@ -94,11 +83,9 @@ export function WorkspaceDrawer({
   evidence,
   diffs,
   findings,
-  budget,
   onEnsureSession,
   onRefreshSession,
   onSelectFinding,
-  onLockAndStart,
 }: Props) {
   // Scope & ROE state
   const [importUrl, setImportUrl] = useState("");
@@ -301,19 +288,12 @@ export function WorkspaceDrawer({
       const willLock = profile?.scopeStatus !== "locked";
       await sessionScopeLock(targetSessionId, willLock);
       await onRefreshSession(targetSessionId);
-      if (willLock && onLockAndStart) {
-        setScopeFeedback({
-          tone: "ok",
-          text: "Scope locked — harness ready.",
-        });
-      } else {
-        setScopeFeedback({
-          tone: "ok",
-          text: willLock
-            ? "Scope locked — autonomous harness active."
-            : "Scope unlocked — returned to Stage 1 open discussion.",
-        });
-      }
+      setScopeFeedback({
+        tone: "ok",
+        text: willLock
+          ? "Scope locked — chat tools and HTTP replay now follow this Scope & ROE."
+          : "Scope unlocked — chat network tools are fail-closed until you lock again.",
+      });
     } catch (err) {
       setScopeFeedback({ tone: "err", text: errorMessage(err) });
     } finally {
@@ -396,11 +376,9 @@ export function WorkspaceDrawer({
       >
         <header className="workspace-drawer-header">
           <div className="workspace-drawer-heading">
-            <h2>Bug Bounty Harness</h2>
+            <h2>Workspace</h2>
             <span className="workspace-drawer-meta mono tabular">
-              {isLocked ? "Scope locked" : "Scope unlocked"} · {profile?.phase ?? "intake"} ·{" "}
-              {profile?.tlpLabel ?? "TLP:RED"}
-              {budget ? ` · ${budget.networkCallsUsed}/${budget.networkCallsMax} req` : ""}
+              {isLocked ? "Scope locked" : "Scope unlocked"} · {profile?.tlpLabel ?? "TLP:RED"}
             </span>
           </div>
           <button
@@ -433,7 +411,7 @@ export function WorkspaceDrawer({
             onClick={() => onTabChange("evidence")}
           >
             <Icon name="diff" size={13} />
-            <span>Evidence & Replay</span>
+            <span>Evidence</span>
             {evidence.length > 0 && (
               <span className="drawer-tab-count mono tabular">{evidence.length}</span>
             )}
@@ -458,7 +436,37 @@ export function WorkspaceDrawer({
             <div className="drawer-section-stack">
               <section className="drawer-section">
                 <div className="drawer-section-head">
-                  <h3>Import Public Program Brief</h3>
+                  <h3>Scope & ROE</h3>
+                  <span className={`scope-state-label${isLocked ? " is-locked" : ""}`}>
+                    {isLocked ? "Locked" : "Unlocked"}
+                  </span>
+                </div>
+                <span className="form-status">
+                  {isLocked
+                    ? "Chat tools and HTTP replay follow this locked scope, method allowlist, rate limit, and write opt-in."
+                    : "Chat network tools stay fail-closed until you lock Scope & ROE here or approve session_scope in chat."}
+                </span>
+
+                <details className="drawer-disclosure">
+                  <summary>Import from public brief or pasted text</summary>
+                  <div className="drawer-import-row">
+                    <input
+                      value={importUrl}
+                      onChange={(event) => setImportUrl(event.target.value)}
+                      placeholder="https://security.cake.com/"
+                      aria-label="Public program URL"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      className="button small"
+                      onClick={() => void handleImportBrief()}
+                      disabled={importing}
+                    >
+                      <Icon name="globe" size={13} />
+                      <span>{importing ? "Importing…" : "Import Brief"}</span>
+                    </button>
+                  </div>
                   <button
                     type="button"
                     className="link-btn"
@@ -466,53 +474,21 @@ export function WorkspaceDrawer({
                   >
                     {showPasteBrief ? "Hide brief text" : "Paste brief text"}
                   </button>
-                </div>
-                <div className="drawer-import-row">
-                  <input
-                    value={importUrl}
-                    onChange={(event) => setImportUrl(event.target.value)}
-                    placeholder="https://security.cake.com/"
-                    aria-label="Public program URL"
-                    spellCheck={false}
-                  />
-                  <button
-                    type="button"
-                    className="button small"
-                    onClick={() => void handleImportBrief()}
-                    disabled={importing}
-                  >
-                    <Icon name="globe" size={13} />
-                    <span>{importing ? "Importing…" : "Import Brief"}</span>
-                  </button>
-                </div>
-                {showPasteBrief && (
-                  <textarea
-                    className="settings-textarea"
-                    rows={4}
-                    value={importText}
-                    onChange={(event) => setImportText(event.target.value)}
-                    placeholder="Paste scope list, exclusions, rate limits, or ROE notes…"
-                  />
-                )}
-                {importStatus && (
-                  <span className={`form-status ${importStatus.tone}`}>
-                    {importStatus.text}
-                  </span>
-                )}
-              </section>
-
-              <section className="drawer-section">
-                <div className="drawer-section-head">
-                  <h3>Session Scope & Guardrails</h3>
-                  <span className={`scope-state-label${isLocked ? " is-locked" : ""}`}>
-                    {isLocked ? "Locked · Harness ready" : "Unlocked · Discussion"}
-                  </span>
-                </div>
-                <span className="form-status">
-                  {isLocked
-                    ? "Locked scope, allowed methods, max RPS, and write opt-in apply to chat tool calls and HTTP replay."
-                    : "Unlocked: chat network tools stay fail-closed until this Scope & ROE is saved and locked."}
-                </span>
+                  {showPasteBrief && (
+                    <textarea
+                      className="settings-textarea"
+                      rows={4}
+                      value={importText}
+                      onChange={(event) => setImportText(event.target.value)}
+                      placeholder="Paste scope list, exclusions, rate limits, or ROE notes…"
+                    />
+                  )}
+                  {importStatus && (
+                    <span className={`form-status ${importStatus.tone}`}>
+                      {importStatus.text}
+                    </span>
+                  )}
+                </details>
 
                 <div className="settings-grid-2">
                   <label className="field">
@@ -581,33 +557,17 @@ export function WorkspaceDrawer({
                   </div>
                 </div>
 
-                <div className="settings-grid-2">
-                  <label className="field">
-                    <span className="field-sublabel">Max RPS (1–30)</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={30}
-                      value={maxRps}
-                      onChange={(event) => setMaxRps(event.target.value)}
-                      className="mono tabular"
-                    />
-                  </label>
-                  <label className="field">
-                    <span className="field-sublabel">Harness Phase</span>
-                    <select
-                      aria-label="Harness phase"
-                      value={phase}
-                      onChange={(event) => setPhase(event.target.value as HarnessPhase)}
-                    >
-                      {ALL_PHASES.map((item) => (
-                        <option key={item.value} value={item.value}>
-                          {item.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
+                <label className="field">
+                  <span className="field-sublabel">Max RPS (1–30)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={maxRps}
+                    onChange={(event) => setMaxRps(event.target.value)}
+                    className="mono tabular"
+                  />
+                </label>
 
                 <label className="field">
                   <span className="field-sublabel">Rules of Engagement & Reporting Notes</span>
@@ -642,7 +602,7 @@ export function WorkspaceDrawer({
                     onClick={() => void handleSaveScope()}
                     disabled={savingScope || lockingScope}
                   >
-                    <span>{savingScope ? "Saving…" : "Save Draft"}</span>
+                    <span>{savingScope ? "Saving…" : "Save"}</span>
                   </button>
                   <button
                     type="button"
@@ -656,7 +616,7 @@ export function WorkspaceDrawer({
                         ? "Updating…"
                         : isLocked
                           ? "Unlock Scope"
-                          : "Lock Scope & Activate Harness"}
+                          : "Lock Scope"}
                     </span>
                   </button>
                 </div>

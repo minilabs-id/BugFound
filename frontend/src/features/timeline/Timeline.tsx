@@ -6,10 +6,9 @@ import {
   isNearBottom,
   type ActivityGroupBlock,
 } from "../../lib/timelineBlocks";
-import type { ApprovalSummary, SessionProfile, TimelineItem } from "../../lib/types";
+import type { ApprovalSummary, TimelineItem } from "../../lib/types";
 import type { ViewMode } from "../../state/uiStore";
 import { ApprovalCard } from "../approvals/ApprovalCard";
-import { ScopeProposalCard } from "../harness/ScopeProposalCard";
 import { MessageText } from "./MessageText";
 
 interface Props {
@@ -21,34 +20,25 @@ interface Props {
   viewMode: ViewMode;
   approvals: ApprovalSummary[];
   highlightedApprovalId?: string | null;
-  profile?: SessionProfile | null;
-  lockingScope?: boolean;
-  onLockAndStart?: () => void;
-  onReviewScope?: () => void;
   decide: (approval: ApprovalSummary, decision: "approve" | "deny") => void;
   onSelectStarter: (value: string) => void;
 }
 
 const STARTERS = [
   {
-    title: "Discuss CAKE.com Bug Bounty",
-    desc: "Analyze https://security.cake.com/ scope, ROE & recon plan",
-    value: "Kita diskusi dulu dan ikut event bug bounty https://security.cake.com/",
+    title: "Baca policy & kunci scope",
+    desc: "Tempel URL policy atau teks scope; agent membaca ROE dan minta approval untuk mengunci scope.",
+    value: "Saya mau ikut program bug bounty ini. Baca policy di [tempel URL policy] lalu ringkas scope & ROE-nya.",
   },
   {
-    title: "Import & parse program brief",
-    desc: "Extract In-Scope, exclusions, rate limits & TLP rules",
-    value: "Bantu ekstrak In-Scope, Out-of-Scope, dan ROE dari brief bug bounty berikut:",
+    title: "Mulai recon & pengujian",
+    desc: "Setelah scope terkunci, agent memetakan aset dan menguji temuan sesuai ROE.",
+    value: "Setelah scope dikunci, mulai recon awal dan susun rencana pengujian.",
   },
   {
-    title: "Plan OWASP WSTG strategy",
-    desc: "Prioritize authZ, IDOR & API attack-surface checks",
-    value: "Susun strategi recon dan prioritas uji OWASP WSTG untuk target web & API",
-  },
-  {
-    title: "Draft TLP:RED report",
-    desc: "Structure a private report with redacted HTTP captures",
-    value: "Bantu siapkan template laporan bug bounty TLP:RED dengan bukti HTTP ter-redaksi",
+    title: "Validasi temuan & laporan",
+    desc: "Simpan bukti, validasi finding, lalu render laporan Markdown.",
+    value: "Bantu validasi temuan yang ada, simpan bukti, dan siapkan laporan Markdown.",
   },
 ];
 
@@ -110,10 +100,6 @@ export function Timeline({
   viewMode,
   approvals,
   highlightedApprovalId,
-  profile,
-  lockingScope = false,
-  onLockAndStart,
-  onReviewScope,
   decide,
   onSelectStarter,
 }: Props) {
@@ -130,12 +116,7 @@ export function Timeline({
     [messages, viewMode],
   );
 
-  const hasScopeProposal = Boolean(
-    profile && profile.scopeStatus === "unlocked" && profile.inScope.length > 0,
-  );
-
-  const hasContent =
-    blocks.length > 0 || Boolean(stream) || busy || approvals.length > 0 || hasScopeProposal;
+  const hasContent = blocks.length > 0 || Boolean(stream) || busy || approvals.length > 0;
 
   useEffect(() => {
     return () => {
@@ -216,10 +197,10 @@ export function Timeline({
               <span className="empty-icon">
                 <Icon name="brand" size={28} />
               </span>
-              <h1>Agent-first bug bounty workspace</h1>
+              <h1>Bug bounty agent</h1>
               <p>
-                Discuss any public program or paste its brief URL to extract Scope &amp; ROE,
-                then lock scope per session to activate the autonomous harness.
+                Tempel URL policy atau tulis target di chat. Agent membaca Scope &amp; ROE,
+                meminta approval untuk mengunci scope, lalu menjalankan recon sampai laporan.
               </p>
               <div className="welcome-starters">
                 {STARTERS.map((item) => (
@@ -328,15 +309,6 @@ export function Timeline({
                   </div>
                 ))}
 
-              {hasScopeProposal && profile && onLockAndStart && onReviewScope && (
-                <ScopeProposalCard
-                  profile={profile}
-                  locking={lockingScope}
-                  onLockAndStart={onLockAndStart}
-                  onReviewInDrawer={onReviewScope}
-                />
-              )}
-
               {approvals.length > 0 && (
                 <div className="inline-approvals-wrap">
                   <div className="inline-approvals-label">
@@ -349,7 +321,6 @@ export function Timeline({
                         approval={approval}
                         decide={decide}
                         highlighted={highlightedApprovalId === approval.id}
-                        inline
                       />
                     ))}
                   </div>

@@ -1,6 +1,5 @@
 import { useLayoutEffect, useRef, type KeyboardEvent, type RefObject } from "react";
 import { Icon } from "../../components/Icon";
-import { extractTargetUrl } from "../../lib/format";
 
 interface Props {
   busy: boolean;
@@ -9,7 +8,6 @@ interface Props {
   setInput: (value: string) => void;
   inputRef?: RefObject<HTMLTextAreaElement | null>;
   onSubmit: () => void;
-  onStartEngagement: () => void;
   onSteer: () => void;
   onStop: () => void;
 }
@@ -23,7 +21,6 @@ export function Composer({
   setInput,
   inputRef,
   onSubmit,
-  onStartEngagement,
   onSteer,
   onStop,
 }: Props) {
@@ -53,7 +50,6 @@ export function Composer({
   };
 
   const hasText = input.trim().length > 0;
-  const detectedUrl = !busy ? extractTargetUrl(input) : null;
 
   return (
     <footer className="composer-wrap">
@@ -64,7 +60,7 @@ export function Composer({
           value={input}
           onChange={(event) => setInput(event.target.value)}
           onKeyDown={onKeyDown}
-          placeholder="Discuss a bug bounty program, paste a brief URL, or guide the agent…"
+          placeholder="Message BugFound — paste a policy URL or tell the agent what to do…"
           aria-label="Message BugFound"
           rows={1}
         />
@@ -93,29 +89,16 @@ export function Composer({
               </button>
             </>
           ) : (
-            <>
-              {detectedUrl && (
-                <button
-                  className="button small composer-start-btn"
-                  type="button"
-                  title={`Start a brief-intake session directly from ${detectedUrl} (or press Enter to discuss with the agent first)`}
-                  onClick={onStartEngagement}
-                >
-                  <Icon name="globe" size={14} />
-                  <span>Quick brief</span>
-                </button>
-              )}
-              <button
-                className="icon-button primary"
-                type="button"
-                title="Send (Enter)"
-                aria-label="Send message"
-                onClick={onSubmit}
-                disabled={!hasText}
-              >
-                <Icon name="send" size={15} />
-              </button>
-            </>
+            <button
+              className="icon-button primary"
+              type="button"
+              title="Send (Enter)"
+              aria-label="Send message"
+              onClick={onSubmit}
+              disabled={!hasText}
+            >
+              <Icon name="send" size={15} />
+            </button>
           )}
         </div>
       </div>

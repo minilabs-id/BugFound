@@ -16,14 +16,7 @@ import type { ExternalToolsSettings, ProviderView, SettingsSnapshot } from "../.
 import { useAppStore } from "../../state/appStore";
 import type { ViewMode } from "../../state/uiStore";
 
-export type SettingsTab =
-  | "general"
-  | "provider"
-  | "model"
-  | "policy"
-  | "scope"
-  | "tools"
-  | "shortcuts";
+export type SettingsTab = "general" | "provider" | "policy" | "network" | "shortcuts";
 
 interface Props {
   settings: SettingsSnapshot;
@@ -38,11 +31,9 @@ type SaveState = "idle" | "saving" | "saved" | "error";
 
 const NAV_ITEMS: { id: SettingsTab; icon: IconName; label: string; subtitle: string }[] = [
   { id: "general", icon: "sliders", label: "General", subtitle: "Tool activity, workspace path, and local storage." },
-  { id: "provider", icon: "key", label: "Provider", subtitle: "Manage LLM providers: endpoint, credentials, and which one is active." },
-  { id: "model", icon: "model", label: "Model", subtitle: "" },
+  { id: "provider", icon: "key", label: "Provider & Model", subtitle: "LLM provider, API key, endpoint, and pinned model." },
   { id: "policy", icon: "shield", label: "Policy & Budgets", subtitle: "Approval guardrails, planning mode, and session limits." },
-  { id: "scope", icon: "globe", label: "Network & Proxy", subtitle: "Local proxy routing, write guardrails, and network defaults." },
-  { id: "tools", icon: "terminal", label: "Tools & Adapters", subtitle: "External scanners and browser automation adapters." },
+  { id: "network", icon: "globe", label: "Network & Tools", subtitle: "Proxy, network guardrails, and external adapters." },
   { id: "shortcuts", icon: "keyboard", label: "Shortcuts", subtitle: "Keyboard navigation across sessions and dialogs." },
 ];
 
@@ -55,7 +46,7 @@ const BROWSER_ADAPTERS: { value: ExternalToolsSettings["browserAdapter"]; label:
 const SHORTCUTS: [string, string][] = [
   ["Ctrl + N", "New session"],
   ["Ctrl + B", "Toggle sidebar"],
-  ["Ctrl + J", "Toggle Scope & Report drawer"],
+  ["Ctrl + J", "Toggle Workspace panel"],
   ["Ctrl + ,", "Open settings"],
   ["Ctrl + /", "Keyboard shortcuts"],
   ["Enter", "Send message or steer active turn"],
@@ -107,7 +98,7 @@ export function SettingsDialog({
   // Network & Proxy (Scope & ROE are configured per-session in Workspace Drawer)
   const [allowProxy, setAllowProxy] = useState(Boolean(settings.network?.allowProxy));
   const [proxyUrl, setProxyUrl] = useState(settings.network?.proxyUrl ?? "http://127.0.0.1:8080");
-  const [allowNetworkWrite, setAllowNetworkWrite] = useState(Boolean(settings.network?.allowNetworkWrite));
+  const [allowNetworkWrite] = useState(Boolean(settings.network?.allowNetworkWrite));
   const [allowIntrusive, setAllowIntrusive] = useState(Boolean(settings.network?.allowIntrusive));
 
   // External Tools
@@ -705,11 +696,13 @@ export function SettingsDialog({
                     className="mono"
                   />
                 </label>
-              </div>
-            )}
 
-            {tab === "model" && (
-              <div className="model-page">
+                <div className="settings-group-head">
+                  <span className="field-label">Model</span>
+                  <span className="form-status">Pinned model applies to new chat turns.</span>
+                </div>
+
+                <div className="model-page">
                 <div className="model-search-row">
                   <span className="field-input-wrap">
                     <input
@@ -806,6 +799,7 @@ export function SettingsDialog({
                       <span className="model-row-name mono">{id}</span>
                     </button>
                   ))}
+                </div>
                 </div>
               </div>
             )}
@@ -919,13 +913,13 @@ export function SettingsDialog({
               </div>
             )}
 
-            {tab === "scope" && (
+            {tab === "network" && (
               <div className="settings-form">
                 <div className="settings-inline-note">
                   <Icon name="shield" size={14} />
                   <span>
-                    Scope & Rules of Engagement are configured <strong>per session</strong> inside the{" "}
-                    <strong>Scope & Report</strong> drawer (<kbd>Ctrl+J</kbd>) so global defaults never block new discussions.
+                    Scope, ROE, and state-changing write opt-in are configured <strong>per session</strong> in the{" "}
+                    <strong>Workspace</strong> panel (<kbd>Ctrl+J</kbd>) so every chat and replay action is scoped.
                   </span>
                 </div>
 
@@ -950,23 +944,17 @@ export function SettingsDialog({
                 )}
 
                 <SwitchRow
-                  label="Allow network writes"
-                  desc="Permit state-mutating HTTP methods (POST, PUT, PATCH, DELETE) when in scope."
-                  checked={allowNetworkWrite}
-                  onChange={(value) => { setAllowNetworkWrite(value); markDirty(); }}
-                />
-
-                <SwitchRow
                   label="Allow intrusive checks"
                   desc="Keep disabled unless explicitly authorized in the engagement brief."
                   checked={allowIntrusive}
                   onChange={(value) => { setAllowIntrusive(value); markDirty(); }}
                 />
-              </div>
-            )}
 
-            {tab === "tools" && (
-              <div className="settings-form">
+                <div className="settings-group-head">
+                  <span className="field-label">External adapters</span>
+                  <span className="form-status">Gated by active scope, ROE, and network-write policy.</span>
+                </div>
+
                 <SwitchRow
                   label="Enable external tools"
                   desc="Allow BugFound to invoke configured browser and security scanner adapters."
@@ -995,9 +983,6 @@ export function SettingsDialog({
                       </button>
                     ))}
                   </div>
-                  <span className="form-status">
-                    All browser adapters remain gated by active scope, ROE, and network-write policy.
-                  </span>
                 </div>
               </div>
             )}

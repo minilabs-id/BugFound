@@ -4,11 +4,8 @@ import type { ApprovalSummary } from "../../lib/types";
 
 interface Props {
   approval: ApprovalSummary;
-  decide?: (approval: ApprovalSummary, decision: "approve" | "deny") => void;
-  onFocus?: (approvalId: string) => void;
+  decide: (approval: ApprovalSummary, decision: "approve" | "deny") => void;
   highlighted?: boolean;
-  /** Inline cards show interactive payload + Approve/Deny; rail cards stay click-to-focus summaries. */
-  inline?: boolean;
 }
 
 function expiryLabel(value: string | null): string | null {
@@ -18,13 +15,7 @@ function expiryLabel(value: string | null): string | null {
   return `Expires ${date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
 }
 
-export function ApprovalCard({
-  approval,
-  decide,
-  onFocus,
-  highlighted = false,
-  inline = false,
-}: Props) {
+export function ApprovalCard({ approval, decide, highlighted = false }: Props) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const expires = expiryLabel(approval.expiresAt);
@@ -40,35 +31,6 @@ export function ApprovalCard({
       // Ignore clipboard denials in restricted contexts.
     }
   };
-
-  if (!inline) {
-    return (
-      <button
-        type="button"
-        className="rail-approval-item"
-        onClick={() => onFocus?.(approval.id)}
-        aria-label={`Jump to approval for ${approval.tool} in timeline`}
-      >
-        <div className="approval-top">
-          <span className="approval-tool">
-            <Icon name="alert" size={13} />
-            <span className="mono">{approval.tool}</span>
-          </span>
-          <span className="approval-risk">{approval.risk}</span>
-        </div>
-        {approval.reason && <div className="rail-approval-reason">{approval.reason}</div>}
-        <div className="rail-approval-foot">
-          <span className="approval-meta">
-            {expires ?? "Awaiting review"}
-          </span>
-          <span className="rail-approval-cta">
-            <span>Review</span>
-            <Icon name="arrowUpRight" size={12} />
-          </span>
-        </div>
-      </button>
-    );
-  }
 
   return (
     <div
@@ -119,26 +81,24 @@ export function ApprovalCard({
         <div className="approval-meta">
           {expires && <span>{expires}</span>}
         </div>
-        {decide && (
-          <div className="approval-actions">
-            <button
-              type="button"
-              className="button small"
-              onClick={() => decide(approval, "deny")}
-            >
-              <Icon name="close" size={12} />
-              <span>Deny</span>
-            </button>
-            <button
-              type="button"
-              className="button primary small"
-              onClick={() => decide(approval, "approve")}
-            >
-              <Icon name="check" size={12} />
-              <span>Approve</span>
-            </button>
-          </div>
-        )}
+        <div className="approval-actions">
+          <button
+            type="button"
+            className="button small"
+            onClick={() => decide(approval, "deny")}
+          >
+            <Icon name="close" size={12} />
+            <span>Deny</span>
+          </button>
+          <button
+            type="button"
+            className="button primary small"
+            onClick={() => decide(approval, "approve")}
+          >
+            <Icon name="check" size={12} />
+            <span>Approve</span>
+          </button>
+        </div>
       </div>
     </div>
   );

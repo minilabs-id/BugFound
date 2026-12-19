@@ -8,7 +8,7 @@ interface Props {
   onOpenReport: () => void;
 }
 
-/** Focused read-only detail dialog for a finding clicked in the Inspector rail. */
+/** Focused read-only detail dialog for a finding clicked in the Workspace panel. */
 export function FindingDetailDialog({ finding, onClose, onOpenReport }: Props) {
   return (
     <Dialog title={finding.title} onClose={onClose} className="finding-dialog">

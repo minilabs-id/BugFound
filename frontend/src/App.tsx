@@ -3,9 +3,6 @@ import { useAppStore } from "./state/appStore";
 import { useUiStore } from "./state/uiStore";
 import { Icon } from "./components/Icon";
 import {
-  budgetStatus,
-  engagementStart,
-  modeSet,
   evidenceDiffsList,
   evidenceList,
   findingsList,
@@ -18,14 +15,11 @@ import {
   runtimeStop,
   sessionCreate,
   sessionDelete,
-  sessionHarnessControl,
   sessionHistory,
   sessionProfileGet,
-  sessionScopeLock,
 } from "./lib/ipc";
 import type {
   ApprovalSummary,
-  BudgetStatus,
   EvidenceCapture,
   EvidenceDiff,
   FindingSummary,
@@ -33,8 +27,6 @@ import type {
   SessionProfile,
 } from "./lib/types";
 import { applyRuntimeEvent, errorMessage, type RuntimeUiState } from "./lib/runtimeEvents";
-import { extractTargetUrl } from "./lib/format";
-import { Dialog } from "./components/Dialog";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { Timeline } from "./features/timeline/Timeline";
 import { Composer } from "./features/composer/Composer";
@@ -43,11 +35,6 @@ import { SettingsDialog, type SettingsTab } from "./features/settings/SettingsDi
 import { FindingDetailDialog } from "./features/report/FindingDetailDialog";
 import "./styles/tokens.css";
 import "./styles/global.css";
-
-function formatPhaseLabel(phase: string | undefined): string {
-  if (!phase) return "Intake";
-  return phase.charAt(0).toUpperCase() + phase.slice(1);
-}
 
 export default function App() {
   const connection = useAppStore((s) => s.connection);
@@ -81,7 +68,6 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("scope");
-  const [lockingScope, setLockingScope] = useState(false);
   const [selectedFinding, setSelectedFinding] = useState<FindingSummary | null>(null);
   const [messages, setMessages] = useState<
     { id: string; kind: string; role: string; text: string; ts: string | null; meta: string | null }[]
@@ -90,13 +76,7 @@ export default function App() {
   const [creatingSession, setCreatingSession] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stream, setStream] = useState<string | null>(null);
-  const [budget, setBudget] = useState<BudgetStatus | null>(null);
   const [retrying, setRetrying] = useState(false);
-  // Engagement runs unattended role sessions and cannot approve tools mid-run,
-  // so Ask mode is refused by the core too. Surface that before starting.
-  const [pendingEngagement, setPendingEngagement] = useState<string | null>(null);
-  const [switchingMode, setSwitchingMode] = useState(false);
-  const [modeError, setModeError] = useState<string | null>(null);
 
   const openSettings = useCallback((tab: SettingsTab = "general") => {
     setSettingsTab(tab);
@@ -136,7 +116,6 @@ export default function App() {
   );
   const sessionApprovals = approvals.filter((approval) => approval.sessionId === activeSession);
   const isScopeLocked = profile?.scopeStatus === "locked";
-  const isPaused = profile?.runStatus === "paused";
 
   const refreshWorkspaceArtifacts = useCallback(
     async (sessionId: string) => {
@@ -157,13 +136,12 @@ export default function App() {
 
   const refreshSessionWorkspace = useCallback(
     async (sessionId: string) => {
-      const [nextProfile, nextEvidence, nextDiffs, nextFindings, nextBudget, nextHistory] =
+      const [nextProfile, nextEvidence, nextDiffs, nextFindings, nextHistory] =
         await Promise.all([
           sessionProfileGet(sessionId).catch(() => null),
           evidenceList(sessionId, 50).catch(() => []),
           evidenceDiffsList(sessionId, 30).catch(() => []),
           findingsList(sessionId).catch(() => []),
-          budgetStatus(sessionId).catch(() => null),
           sessionHistory(sessionId).catch(() => null),
         ]);
       if (activeSessionRef.current !== sessionId) return;
@@ -171,7 +149,6 @@ export default function App() {
       setEvidence(nextEvidence);
       setDiffs(nextDiffs);
       setFindings(nextFindings);
-      if (nextBudget) setBudget(nextBudget);
       if (nextHistory) setMessages(nextHistory);
       void initialize();
     },
@@ -337,7 +314,7 @@ export default function App() {
     [],
   );
 
-  // Single lightweight poll for runtime status, approvals, and budget.
+  // Single lightweight poll for runtime status and approvals.
   useEffect(() => {
     const poll = () => {
       if (document.hidden) return;
@@ -370,16 +347,9 @@ export default function App() {
       pendingApprovals()
         .then(setApprovals)
         .catch((err: unknown) => reportError(err, { preserveStatus: true }));
-      if (activeSession) {
-        budgetStatus(activeSession)
-          .then(setBudget)
-          .catch((err: unknown) => reportError(err, { preserveStatus: true }));
-        if (runStatus.busy && Date.now() - lastArtifactPollRef.current >= 2000) {
-          lastArtifactPollRef.current = Date.now();
-          void refreshWorkspaceArtifacts(activeSession);
-        }
-      } else {
-        setBudget(null);
+      if (activeSession && runStatus.busy && Date.now() - lastArtifactPollRef.current >= 2000) {
+        lastArtifactPollRef.current = Date.now();
+        void refreshWorkspaceArtifacts(activeSession);
       }
     };
     poll();
@@ -449,7 +419,6 @@ export default function App() {
       setProfile(null);
       setEvidence([]);
       setDiffs([]);
-      setBudget(null);
       setStream(null);
       setDrawerOpen(false);
       requestAnimationFrame(() => composerInputRef.current?.focus());
@@ -463,56 +432,10 @@ export default function App() {
     if (session) {
       setStopping(true);
       runtimeStop(session).catch((err: unknown) => reportError(err, { sessionId: session }));
-      void sessionHarnessControl(session, "stop")
-        .then((p) => {
-          if (activeSessionRef.current === session) setProfile(p);
-        })
-        .catch(() => {});
     } else {
       turnActiveRef.current = false;
       turnSessionRef.current = null;
       setRuntime((current) => ({ ...current, status: { ...current.status, busy: false } }));
-    }
-  };
-
-  const togglePauseResume = async () => {
-    if (!activeSession || !profile) return;
-    try {
-      const action = profile.runStatus === "paused" ? "resume" : "pause";
-      const updated = await sessionHarnessControl(activeSession, action);
-      setProfile(updated);
-      await refreshSessionWorkspace(activeSession);
-    } catch (err) {
-      reportError(err, { sessionId: activeSession, preserveStatus: true });
-    }
-  };
-
-  const lockScopeAndStart = async (targetSessionId?: string) => {
-    const sessionId = targetSessionId ?? activeSession;
-    if (!sessionId || lockingScope) return;
-    setLockingScope(true);
-    try {
-      const lockedProfile = await sessionScopeLock(sessionId, true);
-      setProfile(lockedProfile);
-      await refreshSessionWorkspace(sessionId);
-      if (!runStatus.busy) {
-        const kickOff = `Scope & ROE sudah dikunci untuk ${lockedProfile.programName || lockedProfile.inScope.join(", ")}. Mulai fase recon awal dan kumpulkan baseline HTTP capture dalam batas scope.`;
-        turnActiveRef.current = true;
-        turnSessionRef.current = sessionId;
-        setStopping(false);
-        setStream("");
-        setRuntime((current) => ({
-          ...current,
-          status: { activeSession: sessionId, busy: true },
-        }));
-        runtimeChatSend(sessionId, kickOff, workspace, handleEvent).catch((err: unknown) =>
-          reportError(err, { sessionId }),
-        );
-      }
-    } catch (err) {
-      reportError(err, { sessionId, preserveStatus: true });
-    } finally {
-      setLockingScope(false);
     }
   };
 
@@ -560,43 +483,6 @@ export default function App() {
       void initialize();
     }
     request.catch((err: unknown) => reportError(err, { sessionId: activeSession }));
-  };
-
-  const launchEngagement = (url: string) => {
-    setInput("");
-    turnActiveRef.current = true;
-    setStopping(false);
-    setRuntime((current) => ({ ...current, status: { ...current.status, busy: true } }));
-    setPendingNew(false);
-    engagementStart(url, workspace, handleEvent).catch((err: unknown) => reportError(err));
-  };
-
-  const startBriefIntake = () => {
-    const url = extractTargetUrl(input) ?? input.trim();
-    if (!url || runStatus.busy) return;
-    if (snapshot?.settings.mode !== "full_auto") {
-      setModeError(null);
-      setPendingEngagement(url);
-      return;
-    }
-    launchEngagement(url);
-  };
-
-  const confirmFullAutoEngagement = async () => {
-    if (!pendingEngagement || switchingMode) return;
-    setSwitchingMode(true);
-    setModeError(null);
-    try {
-      await modeSet("full_auto");
-      const url = pendingEngagement;
-      setPendingEngagement(null);
-      void initialize();
-      launchEngagement(url);
-    } catch (err) {
-      setModeError(errorMessage(err));
-    } finally {
-      setSwitchingMode(false);
-    }
   };
 
   const steer = () => {
@@ -743,23 +629,21 @@ export default function App() {
               <span className="session-header-title" title={activeTitle}>
                 {activeTitle}
               </span>
-              <span className="session-header-context" aria-label="Session scope, phase, and model">
+              <span className="session-header-context" aria-label="Session scope and model">
                 <button
                   type="button"
                   className={`header-context-btn${isScopeLocked ? " is-locked" : ""}`}
                   onClick={() => openDrawer("scope")}
                   title="Configure Scope & ROE for this session (Ctrl+J)"
                 >
-                  {isScopeLocked
-                    ? `Scope locked · ${formatPhaseLabel(profile?.phase)}`
-                    : "Scope unlocked · Intake"}
+                  {isScopeLocked ? "Scope locked" : "Scope unlocked"}
                 </button>
                 <span className="header-context-sep" aria-hidden="true">·</span>
                 <button
                   type="button"
                   className="header-context-btn mono"
-                  onClick={() => openSettings("model")}
-                  title="Change model in Settings"
+                  onClick={() => openSettings("provider")}
+                  title="Change provider or model in Settings"
                 >
                   {activeModelLabel}
                 </button>
@@ -768,29 +652,6 @@ export default function App() {
           </div>
 
           <div className="header-right">
-            {isScopeLocked && activeSession && (
-              <button
-                type="button"
-                className="button small header-action-btn"
-                onClick={() => void togglePauseResume()}
-                title={isPaused ? "Resume autonomous harness" : "Pause autonomous harness"}
-              >
-                <Icon name={isPaused ? "play" : "pause"} size={12} />
-                <span>{isPaused ? "Resume" : "Pause"}</span>
-              </button>
-            )}
-            {runStatus.busy && activeSession && (
-              <button
-                type="button"
-                className="button small header-action-btn is-danger"
-                onClick={stopTurn}
-                disabled={stopping}
-                title="Stop active turn (Esc)"
-              >
-                <Icon name="stop" size={12} />
-                <span>{stopping ? "Stopping" : "Stop"}</span>
-              </button>
-            )}
             {connection !== "connected" && <ConnectionStatus connection={connection} />}
             {!sidebarOpen && (
               <button
@@ -806,12 +667,12 @@ export default function App() {
             <button
               type="button"
               className={`button small header-drawer-btn${drawerOpen ? " is-active" : ""}`}
-              title="Open Scope, Evidence & Report drawer (Ctrl+J)"
-              aria-label="Open Scope and Report drawer"
+              title="Open Workspace panel: Scope, Evidence & Report (Ctrl+J)"
+              aria-label="Open Workspace panel"
               onClick={() => setDrawerOpen((v) => !v)}
             >
               <Icon name="layers" size={13} />
-              <span>Scope &amp; Report</span>
+              <span>Workspace</span>
               {drawerBadgeCount > 0 && (
                 <span className="header-drawer-count mono tabular">· {drawerBadgeCount}</span>
               )}
@@ -877,10 +738,6 @@ export default function App() {
             stopping={stopping}
             viewMode={viewMode}
             approvals={sessionApprovals}
-            profile={profile}
-            lockingScope={lockingScope}
-            onLockAndStart={() => void lockScopeAndStart()}
-            onReviewScope={() => openDrawer("scope")}
             decide={decide}
             onSelectStarter={handleSelectStarter}
           />
@@ -893,7 +750,6 @@ export default function App() {
           setInput={setInput}
           inputRef={composerInputRef}
           onSubmit={submit}
-          onStartEngagement={startBriefIntake}
           onSteer={steer}
           onStop={stopTurn}
         />
@@ -909,11 +765,9 @@ export default function App() {
         evidence={evidence}
         diffs={diffs}
         findings={findings}
-        budget={budget}
         onEnsureSession={ensureSession}
         onRefreshSession={refreshSessionWorkspace}
         onSelectFinding={(finding) => setSelectedFinding(finding)}
-        onLockAndStart={lockScopeAndStart}
       />
 
       {selectedFinding && (
@@ -927,77 +781,12 @@ export default function App() {
         />
       )}
 
-      {pendingEngagement && (
-        <Dialog
-          title="Engagement requires Full auto"
-          onClose={() => {
-            if (!switchingMode) setPendingEngagement(null);
-          }}
-          className="finding-dialog"
-        >
-          <div className="dialog-header">
-            <div className="dialog-title">
-              <Icon name="alert" size={16} />
-              <h2>Engagement requires Full auto</h2>
-            </div>
-            <button
-              type="button"
-              className="icon-button ghost"
-              aria-label="Close engagement mode dialog"
-              disabled={switchingMode}
-              onClick={() => setPendingEngagement(null)}
-            >
-              <Icon name="close" size={16} />
-            </button>
-          </div>
-          <div className="dialog-body finding-detail-body">
-            <p className="finding-detail-copy">
-              An engagement runs unattended role sessions and cannot approve tools mid-run, so
-              Ask mode cannot complete it. Switching to Full auto saves the approval policy in
-              Settings; scope and Rules of Engagement gates plus opt-in-only risky tools still
-              apply to every call.
-            </p>
-            <p className="finding-detail-note mono">Target: {pendingEngagement}</p>
-            {modeError && (
-              <div className="notice notice-error" role="alert">
-                <Icon name="alert" size={14} />
-                <span>{modeError}</span>
-              </div>
-            )}
-          </div>
-          <div className="dialog-actions">
-            <button
-              type="button"
-              className="button"
-              disabled={switchingMode}
-              onClick={() => setPendingEngagement(null)}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="button primary"
-              disabled={switchingMode}
-              onClick={() => void confirmFullAutoEngagement()}
-            >
-              <Icon name="play" size={14} />
-              <span>{switchingMode ? "Switching…" : "Switch to Full auto & start"}</span>
-            </button>
-          </div>
-        </Dialog>
-      )}
-
       {settingsOpen && snapshot && (
         <SettingsDialog
           settings={snapshot.settings}
           viewMode={viewMode}
           onViewModeChange={setViewMode}
           initialTab={settingsTab}
-          onSaved={() => {
-            if (activeSession) {
-              void budgetStatus(activeSession).then(setBudget).catch(() => {});
-            }
-          }}
           onClose={() => setSettingsOpen(false)}
         />
       )}

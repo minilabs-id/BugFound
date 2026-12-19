@@ -95,8 +95,8 @@ export function Sidebar({
           type="text"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="Filter sessions…"
-          aria-label="Filter sessions"
+          placeholder="Search sessions"
+          aria-label="Search sessions"
         />
         {query && (
           <button
@@ -112,17 +112,13 @@ export function Sidebar({
 
       <div className="sidebar-scroll">
         <div className="sidebar-group">
-          <div className="section-heading">
-            <span>Sessions</span>
-            <span className="section-count">{filteredSessions.length}</span>
-          </div>
           {filteredSessions.length ? (
             <ul className="session-list">
               {filteredSessions.map((session) => {
                 const selected = session.id === activeSession;
                 const pendingCount = pendingBySession.get(session.id) ?? 0;
                 const dateLabel = shortDate(session.updatedAt ?? session.createdAt);
-                const metaParts = [session.model, dateLabel].filter(Boolean).join(" · ");
+                const metaParts = dateLabel;
                 return (
                   <li className="session-row" key={session.id}>
                     <button

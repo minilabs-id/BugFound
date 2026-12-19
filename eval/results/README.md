@@ -3,8 +3,10 @@
 Files in this directory are intended to be recorded by an operator from an
 engagement against a local, licensed testbed; the harness does not generate them
 in CI. `eval/score.py` is a scorer that needs a report, manifest and replay to
-compute metrics. No measured effectiveness data is stored in `eval/results/`;
-the example directory contains invented data used to check arithmetic.
+compute metrics. No effectiveness benchmark is stored in `eval/results/`:
+`example-synthetic/` contains invented arithmetic-check data, and
+`multitenant-lab/` is a deterministic scripted-mock harness fixture (not a model
+or provider measurement).
 
 `eval/results/` is intentionally **tracked** (see `.gitignore`, which ignores
 only `eval/work/`). Keep the report, manifest, replay and score together so a
@@ -49,6 +51,17 @@ inputs are reported as `null` / `n/a` and are never guessed.
 shape of the scorer, and it is skipped by `eval/score.py --dir eval/results`
 because directories named `example-*` are not scored. Its numbers are invented
 and are used only to check scorer arithmetic. See its own README for details.
+
+## Deterministic harness fixture
+
+`multitenant-lab/` is the scored artifact set from the offline mock provider
+(`eval/fixtures/mock-llm`) and loopback lab (`eval/fixtures/multitenant-lab`).
+It exercises the real engagement loop without quota and is checked by
+`scripts/prod-gate.cmd` with `--strict --min-recall 1 --min-precision 1`. Its
+manifest, finding map, replay and score are committed together; see its own
+README. Metrics are fixture-local wiring evidence, not an effectiveness claim;
+`false_positive_rate` and `reproducibility` stay `not_measured` because one
+deterministic run has no negative hypotheses and no second run.
 
 ## What is still deferred
 

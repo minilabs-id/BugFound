@@ -185,11 +185,25 @@ mod tests {
     }
 
     #[test]
-    fn default_snapshot_reports_unlimited_steps_as_zero() {
+    fn default_snapshot_reports_safe_bounded_steps() {
         let dir = std::env::temp_dir().join(format!("bf-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::open(dir.join("bf.db")).expect("open temp store");
         let config = AppConfig::default();
+        let snapshot = app_snapshot(&store, &config).expect("snapshot");
+        assert_eq!(snapshot.settings.budgets.max_steps, 40);
+        assert_eq!(snapshot.settings.budgets.max_tokens, 300_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_unlimited_steps_are_rendered_as_zero() {
+        let dir = std::env::temp_dir().join(format!("bf-budget-u-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(dir.join("bf.db")).expect("open temp store");
+        let mut config = AppConfig::default();
+        // Operator cleared both layers -> effective max_steps is the usize::MAX sentinel.
+        config.agent.max_steps = 0;
         let snapshot = app_snapshot(&store, &config).expect("snapshot");
         assert_eq!(snapshot.settings.budgets.max_steps, 0);
         let _ = std::fs::remove_dir_all(&dir);

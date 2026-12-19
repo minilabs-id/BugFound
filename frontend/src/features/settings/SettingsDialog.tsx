@@ -389,6 +389,18 @@ export function SettingsDialog({
   };
 
   const activeNav = NAV_ITEMS.find((item) => item.id === tab) ?? NAV_ITEMS[0];
+  const unboundedBudgets = useMemo(() => {
+    const entries: [string, string][] = [
+      [maxSteps, "max steps"],
+      [maxToolCalls, "max tool calls"],
+      [maxNetworkCalls, "max network calls"],
+      [rpm, "requests per minute"],
+      [maxTokens, "max estimated tokens"],
+    ];
+    return entries
+      .filter(([raw]) => parseBudgetInput(raw) === 0)
+      .map(([, label]) => label);
+  }, [maxSteps, maxToolCalls, maxNetworkCalls, rpm, maxTokens]);
 
   return (
     <Dialog title="Settings" onClose={onClose} className="settings-modal">
@@ -732,6 +744,16 @@ export function SettingsDialog({
 
             {tab === "policy" && (
               <div className="settings-form">
+                {mode === "full_auto" && unboundedBudgets.length > 0 && (
+                  <div className="notice notice-warning" role="alert">
+                    <Icon name="alert" size={14} />
+                    <span>
+                      Full auto is selected with no limit for {unboundedBudgets.join(", ")}.
+                      Set explicit ceilings (0 = unlimited) before starting an unattended
+                      engagement.
+                    </span>
+                  </div>
+                )}
                 <div className="field">
                   <span className="field-label">Approval policy</span>
                   <div className="segmented theme-segmented" role="group" aria-label="Approval policy">

@@ -259,17 +259,19 @@ impl Default for AgentCfg {
             // Safe by default (T1): a fresh config asks before risky calls;
             // full autonomy is an explicit operator opt-in, never the default.
             mode: "ask".into(),
-            // 0 = unset. Desktop defaults are deliberately unlimited: neither
-            // turn steps nor tool/network calls are capped by configuration.
-            max_steps: 0,
+            // Safe autonomy defaults (2026-12-11): a fresh config is bounded
+            // out of the box so a FullAuto/chat run cannot burn tokens or
+            // hammer a target without limit. `0` still means unlimited when an
+            // operator explicitly clears a field.
+            max_steps: 40,
             system_prompt: None,
             system: None,
-            max_tool_calls: 0,
-            max_network_calls: 0,
-            requests_per_minute: 0,
+            max_tool_calls: 200,
+            max_network_calls: 150,
+            requests_per_minute: 60,
             // `auto_approve_all` already covers every tool; no redundant list.
             auto_approve_tools: Vec::new(),
-            max_estimated_tokens: 0,
+            max_estimated_tokens: 300_000,
             max_rounds: default_max_rounds(),
             llm_planning: false,
             resume_from_checkpoint: false,
@@ -701,8 +703,12 @@ mod tests {
     fn defaults_match_example_config() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.agent.mode, "ask");
-        assert_eq!(cfg.agent.max_steps, 0);
-        assert_eq!(cfg.effective_budgets().max_steps, usize::MAX);
+        assert_eq!(cfg.agent.max_steps, 40);
+        assert_eq!(cfg.effective_budgets().max_steps, 40);
+        assert_eq!(cfg.effective_budgets().max_tool_calls, 200);
+        assert_eq!(cfg.effective_budgets().max_network_calls, 150);
+        assert_eq!(cfg.effective_budgets().requests_per_minute, 60);
+        assert_eq!(cfg.effective_budgets().max_tokens, 300_000);
         assert_eq!(cfg.llm.base_url, "https://api.openai.com");
         assert_eq!(cfg.llm.timeout_ms, 60_000);
         assert_eq!(cfg.storage.path, ".bugfound/bugfound.db");
@@ -711,9 +717,10 @@ mod tests {
         assert!(!cfg.network.allow_network_write);
         assert!(!cfg.network.allow_intrusive);
         assert!(!cfg.agent.auto_approve_all);
-        assert_eq!(cfg.agent.max_tool_calls, 0);
-        assert_eq!(cfg.agent.max_network_calls, 0);
-        assert_eq!(cfg.agent.requests_per_minute, 0);
+        assert_eq!(cfg.agent.max_tool_calls, 200);
+        assert_eq!(cfg.agent.max_network_calls, 150);
+        assert_eq!(cfg.agent.requests_per_minute, 60);
+        assert_eq!(cfg.agent.max_estimated_tokens, 300_000);
         assert!(cfg.external_tools.enabled);
         assert!(cfg.external_tools.auto_detect);
         assert!(cfg.external_tools.commands.contains_key("chrome_mcp"));
@@ -787,18 +794,32 @@ allow_intrusive = true
 
         let fallback = AppConfig::default();
         let effective = fallback.effective_budgets();
-        // Both layers unset -> unlimited, not the raw `0` sentinel.
+        // A fresh config now carries safe bounded defaults instead of 0/unlimited.
+        assert_eq!(effective.max_steps, 40);
+        assert_eq!(effective.max_tool_calls, 200);
+        assert_eq!(effective.max_network_calls, 150);
+        assert_eq!(effective.requests_per_minute, 60);
+        assert_eq!(effective.max_tokens, 300_000);
+
+        // An operator who explicitly clears every budget still gets the
+        // unlimited sentinel for max_steps and unset (0) for the rest.
+        let unlimited = AppConfig {
+            agent: AgentCfg {
+                max_steps: 0,
+                max_tool_calls: 0,
+                max_network_calls: 0,
+                requests_per_minute: 0,
+                max_estimated_tokens: 0,
+                ..AgentCfg::default()
+            },
+            ..AppConfig::default()
+        };
+        let effective = unlimited.effective_budgets();
         assert_eq!(effective.max_steps, usize::MAX);
-        assert_eq!(effective.max_tool_calls, fallback.agent.max_tool_calls);
-        assert_eq!(
-            effective.max_network_calls,
-            fallback.agent.max_network_calls
-        );
-        assert_eq!(
-            effective.requests_per_minute,
-            fallback.agent.requests_per_minute
-        );
-        assert_eq!(effective.max_tokens, fallback.agent.max_estimated_tokens);
+        assert_eq!(effective.max_tool_calls, 0);
+        assert_eq!(effective.max_network_calls, 0);
+        assert_eq!(effective.requests_per_minute, 0);
+        assert_eq!(effective.max_tokens, 0);
     }
 
     #[test]

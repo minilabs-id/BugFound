@@ -1,4 +1,4 @@
-﻿use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -745,8 +745,18 @@ impl Store {
                canary TEXT NOT NULL, marker TEXT, created_at TEXT NOT NULL,
                UNIQUE(finding_id, role)
              );
-             CREATE INDEX IF NOT EXISTS idx_finding_captures_finding
-               ON finding_captures(finding_id, role);
+              CREATE INDEX IF NOT EXISTS idx_finding_captures_finding
+                ON finding_captures(finding_id, role);
+              CREATE TABLE IF NOT EXISTS finding_state_captures(
+                id TEXT PRIMARY KEY, finding_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('state_before','state_action','state_after')),
+                request_bytes BLOB NOT NULL, response_bytes BLOB NOT NULL,
+                canary TEXT NOT NULL, marker TEXT, created_at TEXT NOT NULL,
+                digest TEXT NOT NULL DEFAULT '',
+                UNIQUE(finding_id, role)
+              );
+              CREATE INDEX IF NOT EXISTS idx_finding_state_captures_finding
+                ON finding_state_captures(finding_id, role);
              CREATE TABLE IF NOT EXISTS session_inbox(
                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL,
                delivery TEXT NOT NULL, payload_json TEXT NOT NULL,
@@ -2458,6 +2468,92 @@ impl Store {
         }
     }
 
+    /// Attach a state-delta role capture
+    /// (`state_before` / `state_action` / `state_after`). Kept in its own
+    /// table so the paired-control CHECK stays narrow and a state capture can
+    /// never be mistaken for a benign/payload pair.
+    pub fn attach_state_capture(
+        &self,
+        finding_id: &str,
+        role: &str,
+        request: &[u8],
+        response: &[u8],
+        canary: &str,
+        marker: Option<&str>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            matches!(role, "state_before" | "state_action" | "state_after"),
+            "unsupported state capture role: {role}"
+        );
+        let conn = self.conn.lock().unwrap();
+        let digest = sha256_evidence_bytes(request, response, None);
+        conn.execute(
+            "INSERT INTO finding_state_captures(id, finding_id, role, request_bytes,
+             response_bytes, canary, marker, created_at, digest)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(finding_id, role) DO UPDATE SET
+               request_bytes=excluded.request_bytes,
+               response_bytes=excluded.response_bytes,
+               canary=excluded.canary, marker=excluded.marker,
+               created_at=excluded.created_at, digest=excluded.digest",
+            params![
+                Uuid::new_v4().to_string(),
+                finding_id,
+                role,
+                request,
+                response,
+                canary,
+                marker,
+                now(),
+                digest
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_state_capture(&self, finding_id: &str, role: &str) -> Result<Option<RoleCapture>> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<(RoleCapture, String)> = conn
+            .query_row(
+                "SELECT finding_id, role, request_bytes, response_bytes, canary, marker, created_at, digest
+                 FROM finding_state_captures WHERE finding_id=?1 AND role=?2",
+                params![finding_id, role],
+                |r| {
+                    Ok((
+                        RoleCapture {
+                            finding_id: r.get(0)?,
+                            role: r.get(1)?,
+                            request_bytes: r.get(2)?,
+                            response_bytes: r.get(3)?,
+                            canary: r.get(4)?,
+                            marker: r.get(5)?,
+                            created_at: r.get(6)?,
+                        },
+                        r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    ))
+                },
+            )
+            .optional()?;
+        match found {
+            None => Ok(None),
+            Some((capture, digest)) => {
+                if digest.is_empty()
+                    || digest
+                        != sha256_evidence_bytes(
+                            &capture.request_bytes,
+                            &capture.response_bytes,
+                            None,
+                        )
+                {
+                    return Err(anyhow!(
+                        "state capture digest mismatch: {finding_id}/{role}"
+                    ));
+                }
+                Ok(Some(capture))
+            }
+        }
+    }
+
     /// Record a ternary closure verdict. Never stamps `validated_at`, so a
     /// ruled-out or unresolved finding can never satisfy `verified_findings`.
     pub fn set_finding_verdict(
@@ -3828,8 +3924,12 @@ impl Store {
     }
 
     /// Findings that passed verification. Only these may appear in reports.
+    /// Uses the engagement lookup (runner sessions carry `engagement_id=<id>`
+    /// in their goal, so a bare session lookup silently found zero findings and
+    /// reports rendered "0 finding(s)" even after a proven candidate). Legacy
+    /// direct-session callers still work through the fallback.
     pub fn verified_findings(&self, session_id: &str) -> Result<Vec<Finding>> {
-        let findings = self.list_findings(session_id)?;
+        let findings = self.list_findings_for_engagement(session_id)?;
         Ok(findings
             .into_iter()
             .filter(|f| {
@@ -3961,6 +4061,74 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Crash/restart reconciliation for engagements left non-terminal by a
+    /// previous process. No engagement loop survives a process exit, so
+    /// `idle`/`running` engagements are stamped `interrupted`, running tasks
+    /// become `needs-review`, pending tasks become `skipped`, and a trace event
+    /// records the reconciliation. Returns `(engagement_id, previous_state,
+    /// flagged_tasks)` per reconciled row.
+    pub fn reconcile_stale_engagements(&self) -> Result<Vec<(String, String, usize)>> {
+        let mut conn = self.conn.lock().unwrap();
+        let rows: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, state FROM engagements WHERE state IN ('idle','running') ORDER BY rowid ASC",
+            )?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = conn.transaction()?;
+        let mut out = Vec::new();
+        for (id, previous) in rows {
+            let running: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE engagement_id=?1 AND status='running'",
+                params![id],
+                |r| r.get(0),
+            )?;
+            let pending: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE engagement_id=?1 AND status='pending'",
+                params![id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE tasks SET status='needs-review' WHERE engagement_id=?1 AND status='running'",
+                params![id],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET status='skipped' WHERE engagement_id=?1 AND status='pending'",
+                params![id],
+            )?;
+            let ts = now();
+            tx.execute(
+                "UPDATE engagements SET state='interrupted', updated_at=?2 WHERE id=?1",
+                params![id, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO engagement_controls(engagement_id,state,updated_at) VALUES(?1,'interrupted',?2)
+                 ON CONFLICT(engagement_id) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at",
+                params![id, ts],
+            )?;
+            let payload = serde_json::json!({
+                "previous_state": previous,
+                "running_tasks": running,
+                "pending_tasks": pending,
+                "reason": "process restarted while engagement was active"
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO trace_events(id,engagement_id,run_id,kind,payload_json,created_at)
+                 VALUES(?1,?2,?3,'engagement.interrupted',?4,?5)",
+                params![Uuid::new_v4().to_string(), id, id, payload, ts],
+            )?;
+            out.push((id, previous, (running + pending) as usize));
+        }
+        tx.commit()?;
+        Ok(out)
     }
 
     /// Persist a cross-process control state for an engagement.
@@ -4711,6 +4879,7 @@ const FINDING_WRITE_TOOLS: &[&str] = &["save_finding"];
 const ASSET_WRITE_TOOLS: &[&str] = &["record_asset"];
 const ARTIFACT_WRITE_TOOLS: &[&str] = &["save_artifact"];
 const POC_TOOLS: &[&str] = &["validate_poc", "poc_validate", "poc"];
+const STATE_PROBE_TOOLS: &[&str] = &["state_delta_probe", "state_probe"];
 
 /// Bind a staged collaborator token to a finding. The take is one-shot, so the
 /// token cannot leak to a later, unrelated finding even if binding fails.
@@ -4801,6 +4970,11 @@ pub fn persist_tool_result(
     if POC_TOOLS.contains(&n.as_str()) {
         if let Some(finding_id) = effective_args.get("finding_id").and_then(|v| v.as_str()) {
             persist_paired_controls(store, finding_id, result.structured.as_ref());
+        }
+    }
+    if STATE_PROBE_TOOLS.contains(&n.as_str()) {
+        if let Some(finding_id) = effective_args.get("finding_id").and_then(|v| v.as_str()) {
+            persist_state_controls(store, finding_id, result.structured.as_ref());
         }
     }
     if !result.ok {
@@ -5049,6 +5223,42 @@ fn persist_paired_controls(store: &Store, finding_id: &str, structured: Option<&
                 Some(canary),
             ) {
                 tracing::error!(error=%e, finding=%finding_id, role=%role, "failed to attach paired capture");
+            }
+        }
+    }
+}
+
+/// Persist tool-minted state-delta captures (`state_before`, `state_action`,
+/// `state_after`) from a `state_delta_probe` structured result. Roles are fixed
+/// constants chosen here, never supplied by the model.
+fn persist_state_controls(store: &Store, finding_id: &str, structured: Option<&Value>) {
+    let Some(captures) = structured.and_then(|v| v.get("state_capture")) else {
+        return;
+    };
+    for (role, key) in [
+        ("state_before", "before"),
+        ("state_action", "action"),
+        ("state_after", "after"),
+    ] {
+        let Some(capture) = captures.get(key) else {
+            continue;
+        };
+        let request = capture.get("request").and_then(Value::as_str).unwrap_or("");
+        let response = capture
+            .get("response")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let canary = capture.get("canary").and_then(Value::as_str).unwrap_or("");
+        if !request.is_empty() && !response.is_empty() && !canary.is_empty() {
+            if let Err(e) = store.attach_state_capture(
+                finding_id,
+                role,
+                request.as_bytes(),
+                response.as_bytes(),
+                canary,
+                Some(canary),
+            ) {
+                tracing::error!(error=%e, finding=%finding_id, role=%role, "failed to attach state-delta capture");
             }
         }
     }
@@ -8599,6 +8809,80 @@ fn failed_validate_poc_still_stores_paired_controls() {
 }
 
 #[test]
+fn state_delta_probe_persists_three_state_captures_only_for_allowlisted_tools() {
+    let store = Store::open(":memory:").unwrap();
+    let session = store.create_session("goal").unwrap();
+    let finding = store
+        .add_finding(
+            &session.id,
+            "CSRF state change",
+            "high",
+            None,
+            None,
+            "description",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let state = serde_json::json!({
+        "advisory": true,
+        "state_capture": {
+            "before": {"request":"GET /notes HTTP/1.1\r\nX-BugFound-Canary: b\r\n\r\n","response":"HTTP/1.1 200 OK\r\n\r\n[]","canary":"b"},
+            "action": {"request":"POST /notes HTTP/1.1\r\nX-BugFound-Canary: a\r\n\r\n","response":"HTTP/1.1 200 OK\r\n\r\nok","canary":"a"},
+            "after": {"request":"GET /notes HTTP/1.1\r\nX-BugFound-Canary: c\r\n\r\n","response":"HTTP/1.1 200 OK\r\n\r\n[hello]","canary":"c"}
+        }
+    });
+    // Persisted even when the probe result is not fully ok (partial captures).
+    persist_tool_result(
+        &store,
+        &session.id,
+        "state_delta_probe",
+        &serde_json::json!({"finding_id": finding.id}),
+        &bugfound_tools::ToolResult {
+            ok: false,
+            output: "partial".to_string(),
+            structured: Some(state.clone()),
+        },
+    );
+    for role in ["state_before", "state_action", "state_after"] {
+        let capture = store.get_state_capture(&finding.id, role).unwrap().unwrap();
+        assert_eq!(capture.marker.as_deref(), Some(capture.canary.as_str()));
+    }
+    // A non-allowlisted tool cannot attach state captures with the same shape.
+    let other = store
+        .add_finding(
+            &session.id,
+            "Other",
+            "low",
+            None,
+            None,
+            "d",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    persist_tool_result(
+        &store,
+        &session.id,
+        "http_request",
+        &serde_json::json!({"finding_id": other.id}),
+        &bugfound_tools::ToolResult {
+            ok: true,
+            output: "x".to_string(),
+            structured: Some(state),
+        },
+    );
+    assert!(store
+        .get_state_capture(&other.id, "state_before")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn dedupe_retry_replaces_primary_capture() {
     let store = Store::open(":memory:").unwrap();
     let session = store.create_session("goal").unwrap();
@@ -9279,6 +9563,69 @@ mod investigation_tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn verified_findings_use_engagement_marker_lookup() {
+        let store = memory_store("verified-engagement-marker");
+        // A runner session carries `engagement_id=<id>` in its goal; the
+        // finding lives under the runner session id, not the engagement id.
+        let runner = store
+            .create_session("engagement_id=eng-verified\nWSTG-CLNT: test")
+            .expect("runner session");
+        let validated = store
+            .add_finding(
+                &runner.id,
+                "validated finding",
+                "high",
+                None,
+                None,
+                "desc",
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("finding");
+        store
+            .set_finding_validation(&validated.id, "validated", Some("oracle"))
+            .expect("validate");
+        let candidate = store
+            .add_finding(
+                &runner.id,
+                "candidate finding",
+                "medium",
+                None,
+                None,
+                "desc",
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("candidate");
+        assert_ne!(candidate.id, validated.id);
+
+        let verified = store
+            .verified_findings("eng-verified")
+            .expect("verified findings");
+        assert_eq!(verified.len(), 1, "only the promoted finding is reported");
+        assert_eq!(verified[0].id, validated.id);
+
+        // A ruled-out verdict still filters out even after a promotion.
+        store
+            .set_finding_verdict(&validated.id, "ruled_out", Some("control matched"))
+            .expect("verdict");
+        assert!(store
+            .verified_findings("eng-verified")
+            .expect("verified findings")
+            .is_empty());
+
+        // Legacy callers that pass the finding's own session id keep working.
+        assert!(store
+            .verified_findings(&runner.id)
+            .expect("legacy")
+            .is_empty());
     }
 
     #[test]

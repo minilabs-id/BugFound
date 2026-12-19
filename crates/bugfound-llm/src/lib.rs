@@ -44,6 +44,34 @@ const MAX_CONTENT_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_ARGS: usize = 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 128;
 
+/// Attempt budget per model for retryable provider failures. Rate limits get
+/// a longer, slower budget: an account-wide RPM ceiling refills in seconds, so
+/// the old 3 tries with 500ms/1s sleeps gave up before the bucket reopened.
+const MAX_ATTEMPTS: u32 = 3;
+const MAX_RATE_LIMIT_ATTEMPTS: u32 = 6;
+
+fn attempt_budget(kind: LlmErrorKind) -> u32 {
+    if kind == LlmErrorKind::RateLimited {
+        MAX_RATE_LIMIT_ATTEMPTS
+    } else {
+        MAX_ATTEMPTS
+    }
+}
+
+/// Delay before retrying a retryable failure. A provider-provided Retry-After
+/// wins (capped at 15s); otherwise rate limits back off in whole seconds
+/// (2s, 4s, 8s, 10s, 10s) and other transient errors stay snappy.
+fn retry_delay(kind: LlmErrorKind, attempt: u32, retry_after: Option<Duration>) -> Duration {
+    if let Some(delay) = retry_after {
+        return delay.min(Duration::from_secs(15));
+    }
+    if kind == LlmErrorKind::RateLimited {
+        Duration::from_secs((2u64 << attempt.min(3)).min(10))
+    } else {
+        Duration::from_millis(500 * (1u64 << attempt.min(3)))
+    }
+}
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
@@ -721,7 +749,7 @@ impl Llm for LlmClient {
         for candidate in &candidates {
             body["model"] = serde_json::json!(candidate);
             let mut last_err: Option<anyhow::Error> = None;
-            for attempt in 0..3u32 {
+            for attempt in 0..MAX_RATE_LIMIT_ATTEMPTS {
                 let res = self
                     .http
                     .post(&url)
@@ -756,13 +784,13 @@ impl Llm for LlmClient {
                             .get(RETRY_AFTER)
                             .and_then(|v| v.to_str().ok())
                             .and_then(parse_retry_after)
-                            .map(|d| d.min(Duration::from_secs(10)));
+                            .map(|d| d.min(Duration::from_secs(15)));
                         // T4: error bodies are diagnostic only; cap them too.
                         let bytes = read_bounded_body(r, 4096).await;
                         let text = String::from_utf8_lossy(&bytes).into_owned();
                         let kind = LlmErrorKind::from_status(status, &text);
                         if kind.retryable() {
-                            if attempt == 2 {
+                            if attempt + 1 >= attempt_budget(kind) {
                                 return Err(LlmError {
                                     kind,
                                     message: format!("chat failed {status}: {text}"),
@@ -772,8 +800,7 @@ impl Llm for LlmClient {
                                 }
                                 .into());
                             }
-                            let fallback = Duration::from_millis(500 * (1u64 << attempt));
-                            let delay = retry_after.unwrap_or(fallback);
+                            let delay = retry_delay(kind, attempt, retry_after);
                             last_err = Some(
                                 LlmError {
                                     kind,
@@ -864,7 +891,7 @@ impl Llm for LlmClient {
         for candidate in &candidates {
             body["model"] = serde_json::json!(candidate);
             let mut last_err: Option<anyhow::Error> = None;
-            for attempt in 0..3u32 {
+            for attempt in 0..MAX_RATE_LIMIT_ATTEMPTS {
                 let response = self
                     .http
                     .post(&url)
@@ -881,8 +908,11 @@ impl Llm for LlmClient {
                             .map(|v| v.contains("json"))
                             .unwrap_or(false);
                         if is_json {
+                            // T4: bound even a success body — a hostile or buggy
+                            // provider must not OOM the process with an endless JSON blob.
+                            let bytes = read_bounded_body(r, MAX_SSE_BUFFER).await;
                             let value: serde_json::Value =
-                                r.json().await.context("invalid chat json")?;
+                                serde_json::from_slice(&bytes).context("invalid chat json")?;
                             let usage = value.get("usage").map(|u| TokenUsage {
                                 prompt_tokens: u
                                     .get("prompt_tokens")
@@ -913,14 +943,14 @@ impl Llm for LlmClient {
                             .get(RETRY_AFTER)
                             .and_then(|v| v.to_str().ok())
                             .and_then(parse_retry_after)
-                            .map(|d| d.min(Duration::from_secs(10)));
+                            .map(|d| d.min(Duration::from_secs(15)));
                         // Keep the body bounded: it is only diagnostic text and
                         // may contain provider-supplied secrets.
                         let bytes = read_bounded_body(r, 4096).await;
                         let text = String::from_utf8_lossy(&bytes);
                         let kind = LlmErrorKind::from_status(status, &text);
                         if kind.retryable() {
-                            if attempt == 2 {
+                            if attempt + 1 >= attempt_budget(kind) {
                                 return Err(LlmError {
                                     kind,
                                     message: format!("chat stream failed {status}: {text}"),
@@ -930,8 +960,7 @@ impl Llm for LlmClient {
                                 }
                                 .into());
                             }
-                            let fallback = Duration::from_millis(500 * (1u64 << attempt));
-                            let delay = retry_after.unwrap_or(fallback);
+                            let delay = retry_delay(kind, attempt, retry_after);
                             last_err = Some(
                                 LlmError {
                                     kind,
@@ -1155,6 +1184,42 @@ mod tests {
 
     fn body(json: &str) -> serde_json::Value {
         serde_json::from_str(json).expect("test JSON should parse")
+    }
+
+    #[test]
+    fn rate_limited_retries_back_off_in_seconds() {
+        assert_eq!(attempt_budget(LlmErrorKind::RateLimited), 6);
+        assert_eq!(attempt_budget(LlmErrorKind::Server), 3);
+        assert_eq!(
+            retry_delay(LlmErrorKind::RateLimited, 0, None),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            retry_delay(LlmErrorKind::RateLimited, 1, None),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            retry_delay(LlmErrorKind::RateLimited, 2, None),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            retry_delay(LlmErrorKind::RateLimited, 5, None),
+            Duration::from_secs(10)
+        );
+        // Other transient errors keep the old fast backoff.
+        assert_eq!(
+            retry_delay(LlmErrorKind::Server, 0, None),
+            Duration::from_millis(500)
+        );
+        // Retry-After wins, capped at 15s.
+        assert_eq!(
+            retry_delay(LlmErrorKind::RateLimited, 0, Some(Duration::from_secs(3))),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            retry_delay(LlmErrorKind::RateLimited, 0, Some(Duration::from_secs(600))),
+            Duration::from_secs(15)
+        );
     }
 
     #[test]

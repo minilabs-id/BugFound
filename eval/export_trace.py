@@ -49,12 +49,17 @@ KIND_ALIASES = {
 # Stable identities used to dedupe across sources. The tuple selects the first
 # available field; unrelated/context events fall back to their full JSON shape.
 IDENTITY_FIELDS = {
-    "run_start": ("run_id",),
+    # One run boundary per engagement; the engagement replay only stamps
+    # engagement_id on `started`, while trace rows carry both ids.
+    "run_start": ("engagement_id", "run_id"),
     "finding": ("id", "finding_id"),
     "verifier": ("finding_id", "candidate", "id"),
     "tested": ("id", "type", "cwe"),
-    "usage": ("run_id",),
-    "report": ("sha256", "run_id"),
+    # Each trace row has a unique id; keep multiple usage rows from one
+    # session instead of collapsing them on run_id alone.
+    "usage": ("event_id", "id", "run_id"),
+    # report_ready carries the path but no hash; join it with the trace row.
+    "report": ("path", "sha256", "run_id"),
     "action": ("call_id", "id", "tool"),
 }
 # Evidence carried by engagement logs must survive a merge with trace events.
@@ -119,6 +124,14 @@ def _verdict(payload):
     return None
 
 
+def _row_id(row):
+    try:
+        value = row["id"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    return str(value) if value not in (None, "") else None
+
+
 def event_from_row(row):
     """Turn one trace_events row into a score.py-compatible event."""
     try:
@@ -137,6 +150,9 @@ def event_from_row(row):
     event["run_id"] = row["run_id"] or row["engagement_id"] or "default"
     event["engagement_id"] = row["engagement_id"]
     event["created_at"] = row["created_at"]
+    trace_id = _row_id(row)
+    if trace_id is not None:
+        event["event_id"] = trace_id
 
     if kind == "finding":
         if not event.get("id"):
@@ -185,7 +201,7 @@ def load_trace(db_path):
     connection.row_factory = sqlite3.Row
     try:
         rows = connection.execute(
-            "SELECT engagement_id, run_id, kind, payload_json, created_at "
+            "SELECT id, engagement_id, run_id, kind, payload_json, created_at "
             "FROM trace_events ORDER BY rowid"
         ).fetchall()
     finally:
@@ -193,19 +209,25 @@ def load_trace(db_path):
     events = [event_from_row(row) for row in rows]
 
     # A run boundary is hard to infer from payloads alone; emit one explicit
-    # run_start per run_id so score.py can compute reproducibility (N>=2 runs).
-    seen_runs = {str(event.get("run_id")) for event in events if event["kind"] == "run_start"}
+    # run_start per engagement that lacks one. Internal role sessions carry
+    # distinct run_ids under one engagement_id, so inferring per run_id would
+    # count a single engagement as dozens of separate runs.
+    def run_key(event):
+        engagement = str(event.get("engagement_id") or "").strip()
+        return engagement or str(event.get("run_id") or "default")
+
+    seen_runs = {run_key(event) for event in events if event["kind"] == "run_start"}
     inferred = []
     for event in events:
-        run_id = str(event.get("run_id") or "default")
-        if run_id in seen_runs:
+        key = run_key(event)
+        if key in seen_runs:
             continue
-        seen_runs.add(run_id)
-        inferred.append({
-            "kind": "run_start",
-            "run_id": run_id,
-            "engagement_id": event.get("engagement_id"),
-        })
+        seen_runs.add(key)
+        boundary = {"kind": "run_start", "run_id": key}
+        engagement = str(event.get("engagement_id") or "").strip()
+        if engagement:
+            boundary["engagement_id"] = engagement
+        inferred.append(boundary)
     return inferred + events
 
 
@@ -227,6 +249,17 @@ def load_engagement_replay(path):
             elif "kind" in event:
                 event["kind"] = normalize_kind(event["kind"])
             events.append(event)
+    # The engagement replay is one engagement; its later lines (finding,
+    # report_ready, finished) omit engagement_id. Stamp it from the first
+    # line that carries it so score.py groups the whole replay as one run.
+    engagement = next(
+        (str(event.get("engagement_id")) for event in events if event.get("engagement_id")),
+        None,
+    )
+    if engagement:
+        for event in events:
+            if not event.get("engagement_id"):
+                event["engagement_id"] = engagement
     return events
 
 
@@ -332,7 +365,31 @@ def self_test():
     check("duplicate tested events deduped by identity",
           sum(1 for item in merged if item["kind"] == "tested") == 1)
 
+    trace_bounds = [
+        {"kind": "run_start", "run_id": "e1-0", "engagement_id": "e1"},
+        {"kind": "report", "run_id": "e1", "engagement_id": "e1",
+         "path": "out/report.md", "sha256": "a" * 64},
+    ]
+    engagement_bounds = [
+        {"kind": "run_start", "engagement_id": "e1"},
+        {"kind": "report", "path": "out/report.md"},
+    ]
+    merged_bounds = merged_replay(trace_bounds, engagement_bounds)
+    check("engagement run_start joins the trace run_start",
+          sum(1 for item in merged_bounds if item["kind"] == "run_start") == 1)
+    reports = [item for item in merged_bounds if item["kind"] == "report"]
+    check("engagement report_ready joins the trace report",
+          len(reports) == 1 and reports[0].get("sha256") == "a" * 64)
+
     with tempfile.TemporaryDirectory() as directory:
+        replay_file = os.path.join(directory, "replay-1.jsonl")
+        with open(replay_file, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"event": "started", "engagement_id": "e9"}) + "\n")
+            handle.write(json.dumps({"event": "finding", "id": "F-9"}) + "\n")
+            handle.write(json.dumps({"event": "report_ready", "path": "r.md"}) + "\n")
+        loaded_replay = load_engagement_replay(replay_file)
+        check("engagement_id is stamped onto every replay line",
+              all(item.get("engagement_id") == "e9" for item in loaded_replay))
         db_path = os.path.join(directory, "trace.db")
         try:
             load_trace(db_path)
@@ -345,23 +402,42 @@ def self_test():
             "CREATE TABLE trace_events(id TEXT, engagement_id TEXT, run_id TEXT, "
             "kind TEXT, payload_json TEXT, created_at TEXT)"
         )
-        connection.execute(
-            "INSERT INTO trace_events VALUES(?,?,?,?,?,?)",
+        rows = [
             ("1", "e1", "r1", "finding.saved",
              json.dumps({"id": "F-1", "type": "reflected XSS", "verified": True}),
              "2026-11-28T00:00:00Z"),
-        )
+            ("2", "e1", "r1", "run_start", "{}", "2026-11-28T00:00:00Z"),
+            ("3", "e1", "s1", "usage",
+             json.dumps({"prompt": 2, "completion": 1}), "2026-11-28T00:00:01Z"),
+            ("4", "e1", "s2", "usage",
+             json.dumps({"prompt": 3, "completion": 1}), "2026-11-28T00:00:02Z"),
+        ]
+        for row in rows:
+            connection.execute(
+                "INSERT INTO trace_events VALUES(?,?,?,?,?,?)", row
+            )
         connection.commit()
         connection.close()
         loaded = load_trace(db_path)
         check("read-only URI still reads existing DB",
               any(item["kind"] == "finding" for item in loaded))
+        run_starts = [item for item in loaded if item["kind"] == "run_start"]
+        check("one run_start per engagement, not per session sub-run",
+              len(run_starts) == 1)
+        usage = [item for item in loaded if item["kind"] == "usage"]
+        check("distinct usage rows survive export", len(usage) == 2)
+        check("trace rows keep their event_id for dedupe",
+              all(item.get("event_id") for item in usage))
         out = os.path.join(directory, "replay.jsonl")
         count = write_jsonl(out, merged_replay(loaded, engagement))
         written = load_engagement_replay(out)
         findings = [item for item in written if item["kind"] == "finding"]
         check("dedupe keeps exactly one finding", len(findings) == 1 and count == len(written))
         check("dedupe preserves engagement evidence", findings[0].get("evidence") == {"capture": "raw"})
+        check("dedupe keeps every usage row",
+              sum(1 for item in written if item["kind"] == "usage") == 2)
+        check("findings carry their engagement_id",
+              all(item.get("engagement_id") == "e1" for item in findings))
 
     for name, passed in checks:
         print("[%s] %s" % ("PASS" if passed else "FAIL", name))

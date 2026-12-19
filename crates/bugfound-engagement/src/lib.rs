@@ -848,6 +848,14 @@ pub fn resume_at(db: &Path, engagement_id: &str) -> Result<()> {
 /// at its next safe boundary. Plain [`resume_at`] never re-fetches the brief.
 pub fn resume_at_with_revalidation(db: &Path, engagement_id: &str, revalidate: bool) -> Result<()> {
     let store = Store::open(db)?;
+    let Some(engagement) = store.get_engagement(engagement_id)? else {
+        return Err(anyhow!("unknown engagement: {engagement_id}"));
+    };
+    if engagement.state == "interrupted" {
+        return Err(anyhow!(
+            "engagement {engagement_id} was interrupted by a process restart and cannot be resumed automatically; start a new engagement"
+        ));
+    }
     if let Some(state) = store.get_engagement_control(engagement_id)? {
         if state == "aborted" {
             return Err(anyhow!("engagement {engagement_id} was aborted"));
@@ -1179,6 +1187,19 @@ async fn engage_async(
     platform_options: EngagementPlatformOptions,
     brief_source: BriefSource,
 ) -> Result<EngagementProfile> {
+    // An engagement spawns role-scoped task sessions without an approval
+    // channel in the loop: a parked Ask session returns "waiting_approval",
+    // its playbook is marked needs-review, and the approval could only be
+    // resolved after the engagement already returned (in the desktop the
+    // single worker thread is blocked for the whole engagement). Ask mode
+    // therefore cannot complete a playbook that needs a network/write tool;
+    // fail fast with an actionable error instead of producing an empty report.
+    if options.mode == Mode::Ask && !options.auto_approve_all {
+        anyhow::bail!(
+            "engagement requires agent mode 'full_auto' (or auto_approve_all=true): \
+             Ask mode cannot approve tools mid-engagement; switch the mode and start again"
+        );
+    }
     std::fs::create_dir_all(workspace)
         .with_context(|| format!("create workspace {}", workspace.display()))?;
     let store = Store::open(db_path).context("open engagement store")?;
@@ -1823,6 +1844,21 @@ async fn run_engagement(
         profile.scope.engagement = Some(profile.engagement.clone());
     }
     profile.scope.notes = profile.notes.clone();
+    // Seed concrete start URLs from explicit scope entries that carry a scheme
+    // or a port. Without this the model sees only `127.0.0.1:8098` and probes
+    // `http://127.0.0.1/` (port 80), never reaching the listener. These are
+    // engagement-scoped observations only; scope enforcement is unchanged.
+    let seeded_targets = seeded_target_urls(&profile.scope.in_scope, program_url);
+    for target in &seeded_targets {
+        if let Err(error) = store.upsert_asset(
+            id,
+            "url",
+            target,
+            Some(&json!({"seeded": true, "source": "scope"}).to_string()),
+        ) {
+            tracing::warn!(error = %error, target = %target, "failed to seed target asset");
+        }
+    }
 
     // C16: brief/provenance persistence is part of the trust chain. A failed
     // write must abort instead of leaving a reportable engagement with no
@@ -2270,8 +2306,16 @@ async fn run_engagement(
             } else {
                 String::new()
             };
+            let target_hint = if seeded_targets.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "Start from these exact in-scope target URLs (keep scheme and port; a bare host means port 80): {}\n",
+                    seeded_targets.join(", ")
+                )
+            };
             let goal = format!(
-            "engagement_id={id}\n{angle}{}\n\nScope reminder: {scope_reminder}\n\
+            "engagement_id={id}\n{angle}{}\n\nScope reminder: {scope_reminder}\n{target_hint}\
              Tool guidance (already registered; do not call tool_registry repeatedly): \
              http_probe(url) is the read-only HTTP recon tool. State-changing http_request and \
              active_scan are intentionally withheld unless the brief and operator opt-ins allow them. \
@@ -2279,11 +2323,15 @@ async fn run_engagement(
              parameters with byte offsets before you probe inputs. http_diff(a,b) compares two captured \
              responses. decode(operation,input) handles url/base64/hex. sequencer(tokens) assesses token \
              randomness. collaborator start/fetch provides an OOB oracle (external only when configured). \
-             Every network tool call with an explicit target records coverage automatically. \
+             For a persisted state change (CSRF, business logic, stored data), call \
+             state_delta_probe with the same finding_id to capture before/action/after and declare \
+             oracle_type state_delta. Every network tool call with an explicit target records \
+             coverage automatically. \
              If you observe a concrete anomaly worth reporting, call validate_finding FIRST with the five \
              falsification fields (counterevidence, confidence, confidence_rationale, \
-             severity_change_conditions, oracle_type), fix anything it reports, then call save_finding \
-             with the SAME fields - otherwise no finding can be verified. Never guess the canary. \
+             severity_change_conditions, oracle_type) and the capture_ref returned by the HTTP tool \
+             in its `capture` field, fix anything it reports, then call save_finding with the SAME \
+             fields - otherwise no finding can be verified. Never guess the canary. \
              Use session_finish when the playbook is done. Return findings and evidence in your final answer. \
              Do not submit anything to any external system.{discovered}",
             task.statement
@@ -2953,7 +3001,14 @@ fn feedback_prompt(store: &Store, engagement_id: &str) -> String {
 fn role_agent_config(base: &AgentConfig, role: RoleId) -> AgentConfig {
     let profile = role_profile(role);
     let mut config = base.clone();
-    config.max_steps = config.max_steps.min(profile.max_steps);
+    // 0 means "unset" on the agent layer (some callers forward a 0 budget).
+    // `min(0, cap)` collapsed to 0 and let the runner's 20-step fallback
+    // replace every per-role cap (Recon 12, Report 4, ...).
+    config.max_steps = if config.max_steps == 0 {
+        profile.max_steps
+    } else {
+        config.max_steps.min(profile.max_steps)
+    };
     if profile.max_tool_calls > 0 {
         config.max_tool_calls = profile.max_tool_calls;
     }
@@ -3665,6 +3720,79 @@ pub fn normalize_scope_pattern(value: &str) -> String {
     pattern.trim().trim_end_matches([',', ';']).to_string()
 }
 
+/// Concrete start URLs derived from explicit scope entries that carry a scheme
+/// or a port, plus the program URL when its host is explicitly in scope.
+///
+/// A bare host entry (e.g. `example.com`) is deliberately NOT converted: the
+/// scheme is unknown and guessing `http://` would point tools at the wrong
+/// listener. `host:port` entries are unambiguous, and port 443 maps to https.
+/// Hosts with a scheme keep their full URL. The planner and the task prompt
+/// use these so a non-default port in the brief is not dropped to port 80.
+pub fn seeded_target_urls(scope_in: &[String], program_url: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |value: String| {
+        if !value.is_empty() && !out.contains(&value) && out.len() < 8 {
+            out.push(value);
+        }
+    };
+    for raw in scope_in {
+        let entry = normalize_scope_pattern(raw);
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.starts_with("http://") || entry.starts_with("https://") {
+            if let Ok(parsed) = url::Url::parse(&entry) {
+                if parsed.host_str().is_some() {
+                    push(parsed.to_string());
+                }
+            }
+            continue;
+        }
+        // host:port (single colon; IPv6 literals are left alone).
+        if entry.matches(':').count() == 1 {
+            if let Some((host, port)) = entry.rsplit_once(':') {
+                if !host.is_empty()
+                    && !port.is_empty()
+                    && port.len() <= 5
+                    && port.chars().all(|c| c.is_ascii_digit())
+                {
+                    let scheme = if port == "443" { "https" } else { "http" };
+                    push(format!("{scheme}://{entry}/"));
+                }
+            }
+        }
+    }
+    // The program URL itself, only when its host[:port] is in scope.
+    if let Ok(parsed) = url::Url::parse(program_url.trim()) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            if let Some(host) = parsed.host_str() {
+                let host = host.to_ascii_lowercase();
+                let host_port = match parsed.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.clone(),
+                };
+                let in_scope = scope_in.iter().any(|raw| {
+                    let entry = normalize_scope_pattern(raw).to_ascii_lowercase();
+                    if entry == host || entry == host_port {
+                        return true;
+                    }
+                    entry
+                        .strip_prefix("http://")
+                        .or_else(|| entry.strip_prefix("https://"))
+                        .is_some_and(|rest| {
+                            let authority = rest.split('/').next().unwrap_or("");
+                            authority == host_port || authority == host
+                        })
+                });
+                if in_scope {
+                    push(parsed.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn string_array(values: &[Value]) -> Vec<String> {
     values
         .iter()
@@ -4106,6 +4234,12 @@ fn agent_config(
         max_estimated_tokens: options.max_estimated_tokens,
         auto_approve_tools,
         auto_approve_all: options.auto_approve_all,
+        // FullAuto engagements test many endpoints inside the authorised scope;
+        // parking the whole playbook on every new URL made unattended runs stall
+        // after the first request. The narrow opt-in only covers target drift:
+        // scope is still enforced per call by the policy engine, and an
+        // injection-flagged context still forces re-approval in every mode.
+        auto_approve_target_change: options.mode == Mode::FullAuto,
         ..AgentConfig::default()
     }
 }
@@ -4544,7 +4678,9 @@ impl OracleType {
             Self::Differential => {
                 "cross-owner differential capture with positive and negative ownership controls"
             }
-            Self::StateDelta => "pre/post state snapshot plus a reset recipe",
+            Self::StateDelta => {
+                "pre/post state captures around a successful action from state_delta_probe"
+            }
             Self::Timing => "repeated timing samples with baseline and noise threshold",
             Self::OobHit => "external DNS/HTTP listener hit bound to the canary",
             Self::BrowserDeferred => "browser-executed DOM or artifact proof",
@@ -4570,16 +4706,27 @@ fn effective_oracle(store: &Store, finding: &bugfound_store::Finding) -> OracleT
             .flatten()
             .is_some()
     };
+    let state_capture = |role| {
+        store
+            .get_state_capture(&finding.id, role)
+            .ok()
+            .flatten()
+            .is_some()
+    };
     let has_benign = role_capture("paired_benign");
     let has_payload = role_capture("paired_payload");
     let has_roles = has_benign || has_payload || role_capture("primary");
+    let has_state = state_capture("state_before")
+        && state_capture("state_action")
+        && state_capture("state_after");
     match finding.oracle_type.as_deref() {
         Some("differential") | Some("comparator") if has_benign && has_payload => {
             OracleType::Differential
         }
+        Some("state_delta") if has_state => OracleType::StateDelta,
         Some("differential") | Some("comparator") => OracleType::OpenProofGap,
         _ if has_roles => OracleType::OpenProofGap,
-        Some("state_delta") => OracleType::StateDelta,
+        Some("state_delta") => OracleType::OpenProofGap,
         Some("timing") => OracleType::Timing,
         Some("oob_hit") => OracleType::OobHit,
         Some("browser_deferred") => OracleType::BrowserDeferred,
@@ -4776,6 +4923,7 @@ fn verify_candidate(
     }
     match oracle {
         OracleType::Differential => Ok(differential_candidate(store, finding, roe, oracle)),
+        OracleType::StateDelta => Ok(state_delta_candidate(store, finding, roe, oracle)),
         OracleType::CanaryEcho => canary_candidate(store, finding, roe, oracle),
         _ => Ok(CandidateVerdict {
             oracle,
@@ -4919,6 +5067,124 @@ fn differential_candidate(
         gap_reason: None,
         detail,
     }
+}
+
+/// Deterministic state-delta comparator: before/action/after tool captures.
+/// Confirmation requires three distinct tool-minted markers present in their
+/// own requests, 2xx responses for all three exchanges, and different
+/// before/after bodies once all three markers are scrubbed. Anything missing
+/// or unchanged is an open proof gap.
+fn state_delta_candidate(
+    store: &Store,
+    finding: &bugfound_store::Finding,
+    roe: &RoePolicy,
+    oracle: OracleType,
+) -> CandidateVerdict {
+    let gap = |capture_hash: Option<String>, reason: &str| CandidateVerdict {
+        oracle,
+        confirmed: false,
+        capture_hash,
+        verdict: "open_proof_gap",
+        gap_reason: Some(reason.to_string()),
+        detail: String::new(),
+    };
+    let (Ok(Some(before)), Ok(Some(action)), Ok(Some(after))) = (
+        store.get_state_capture(&finding.id, "state_before"),
+        store.get_state_capture(&finding.id, "state_action"),
+        store.get_state_capture(&finding.id, "state_after"),
+    ) else {
+        return gap(
+            None,
+            "missing proof: pre/post state captures around a successful action from state_delta_probe",
+        );
+    };
+    let digest = state_delta_digest(&before, &action, &after);
+    let missing_marker = |capture: &bugfound_store::RoleCapture| {
+        let Some(marker) = capture.marker.as_deref() else {
+            return true;
+        };
+        if marker.is_empty() {
+            return true;
+        }
+        let request = String::from_utf8_lossy(&capture.request_bytes);
+        !request.contains(marker)
+    };
+    if missing_marker(&before) || missing_marker(&action) || missing_marker(&after) {
+        return gap(
+            Some(digest),
+            "missing proof: state-delta capture lacks its tool-minted marker",
+        );
+    }
+    let markers: Vec<&str> = [&before, &action, &after]
+        .iter()
+        .map(|capture| capture.marker.as_deref().unwrap_or(""))
+        .collect();
+    if markers[0] == markers[1] || markers[0] == markers[2] || markers[1] == markers[2] {
+        return gap(
+            Some(digest),
+            "missing proof: state-delta captures must use distinct tool markers",
+        );
+    }
+    for capture in [&before, &action, &after] {
+        let response = String::from_utf8_lossy(&capture.response_bytes);
+        if !has_success_status(&response) {
+            return gap(
+                Some(digest),
+                "missing proof: every state-delta exchange must succeed with 2xx",
+            );
+        }
+    }
+    let before_response = String::from_utf8_lossy(&before.response_bytes);
+    let after_response = String::from_utf8_lossy(&after.response_bytes);
+    let (Some(before_body), Some(after_body)) = (
+        response_body(&before_response),
+        response_body(&after_response),
+    ) else {
+        return gap(
+            Some(digest),
+            "missing proof: state-delta captures need HTTP response bodies",
+        );
+    };
+    let scrub = |body: &str| {
+        let mut out = body.to_string();
+        for marker in &markers {
+            out = out.replace(marker, "");
+        }
+        out
+    };
+    if scrub(before_body) == scrub(after_body) {
+        return gap(
+            Some(digest),
+            "missing proof: resource state did not change between before and after captures",
+        );
+    }
+    if !roe_allows_finding(finding, roe) {
+        return gap(Some(digest), "rules of engagement deny this finding");
+    }
+    CandidateVerdict {
+        oracle,
+        confirmed: true,
+        capture_hash: Some(digest.clone()),
+        verdict: "confirmed",
+        gap_reason: None,
+        detail: format!("deterministic state-delta role-capture replay; sha256={digest}"),
+    }
+}
+
+fn state_delta_digest(
+    before: &bugfound_store::RoleCapture,
+    action: &bugfound_store::RoleCapture,
+    after: &bugfound_store::RoleCapture,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"bugfound-state-delta-v1");
+    for capture in [before, action, after] {
+        hasher.update(&capture.request_bytes);
+        hasher.update(&capture.response_bytes);
+        hasher.update(capture.marker.as_deref().unwrap_or("").as_bytes());
+        hasher.update(capture.canary.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// Only the body of an HTTP response repr can carry independent reflection
@@ -5558,6 +5824,36 @@ mod tests {
     use bugfound_tools::Tool;
 
     #[test]
+    fn role_agent_config_applies_profile_step_cap_when_base_is_zero() {
+        // 0 on the agent layer means "unset"; it must not erase the per-role cap.
+        let unset = AgentConfig {
+            max_steps: 0,
+            ..AgentConfig::default()
+        };
+        assert_eq!(
+            role_agent_config(&unset, RoleId::Recon).max_steps,
+            role_profile(RoleId::Recon).max_steps
+        );
+        assert_eq!(
+            role_agent_config(&unset, RoleId::Report).max_steps,
+            role_profile(RoleId::Report).max_steps
+        );
+        let unlimited = AgentConfig {
+            max_steps: usize::MAX,
+            ..AgentConfig::default()
+        };
+        assert_eq!(
+            role_agent_config(&unlimited, RoleId::Testing).max_steps,
+            role_profile(RoleId::Testing).max_steps
+        );
+        let tighter = AgentConfig {
+            max_steps: 5,
+            ..AgentConfig::default()
+        };
+        assert_eq!(role_agent_config(&tighter, RoleId::Testing).max_steps, 5);
+    }
+
+    #[test]
     fn roe_policy_hash_binds_the_typed_policy() {
         let base = RoePolicy::default();
         let hash = roe_policy_hash(&base);
@@ -5773,6 +6069,29 @@ Fuzzing is authorized.
     }
 
     #[test]
+    fn ask_mode_engagement_fails_fast_instead_of_stalling() {
+        let db = temp_db("ask-mode-engagement");
+        let workspace = std::env::temp_dir().join(format!(
+            "bugfound-ask-mode-engagement-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&workspace);
+        let options = EngagementOptions {
+            mode: Mode::Ask,
+            ..EngagementOptions::default()
+        };
+        let brief = "In scope:\nexample.com\nRules of engagement:\n";
+        let error = engage_with_local_brief(&db, &workspace, brief, options)
+            .expect_err("Ask-mode engagement must not start");
+        assert!(
+            format!("{error:#}").contains("full_auto"),
+            "error must name the required mode: {error:#}"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
     fn config_budgets_are_honoured() {
         let options = EngagementOptions {
             mode: Mode::Ask,
@@ -5811,6 +6130,88 @@ Fuzzing is authorized.
         assert_eq!(config.rate_limit.max_network_calls, 2);
         assert_eq!(config.auto_approve_tools, vec!["echo"]);
         assert!(!config.auto_approve_all);
+    }
+
+    #[test]
+    fn full_auto_engagement_applies_narrow_target_change_opt_in_only() {
+        let brief = "In scope:\nexample.com\nRules of engagement:\n";
+        let roe = parse_roe(brief);
+        let profile = extract_profile_from_text(brief, "https://example.com/security");
+        let workspace = std::env::temp_dir().join(format!(
+            "bugfound-tool-prompt-target-change-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&workspace);
+        let mut options = EngagementOptions {
+            mode: Mode::FullAuto,
+            ..EngagementOptions::default()
+        };
+        let tools = build_tools(&workspace, &profile, &roe, &options).expect("tools");
+        let config = agent_config(&options, "scope", Vec::new(), &roe, &tools);
+        assert!(config.auto_approve_target_change);
+        assert!(
+            !config.auto_approve_all,
+            "target-change opt-in must not become blanket auto-approval"
+        );
+
+        // Ask mode keeps the target-drift re-approval.
+        options.mode = Mode::Ask;
+        let tools = build_tools(&workspace, &profile, &roe, &options).expect("tools");
+        let config = agent_config(&options, "scope", Vec::new(), &roe, &tools);
+        assert!(!config.auto_approve_target_change);
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn seeded_target_urls_keep_ports_and_skip_ambiguous_hosts() {
+        // host:port becomes an exact http URL; the bare host is not guessed.
+        let seeds = seeded_target_urls(
+            &["127.0.0.1".to_string(), "127.0.0.1:8098".to_string()],
+            "local-brief://offline",
+        );
+        assert_eq!(seeds, vec!["http://127.0.0.1:8098/".to_string()]);
+
+        // Scheme entries are kept verbatim; port 443 maps to https.
+        let seeds = seeded_target_urls(
+            &[
+                "https://app.example.test/login".to_string(),
+                "api.example.test:443".to_string(),
+            ],
+            "",
+        );
+        assert_eq!(
+            seeds,
+            vec![
+                "https://app.example.test/login".to_string(),
+                "https://api.example.test:443/".to_string(),
+            ]
+        );
+
+        // A bare host with no scheme or port is never seeded.
+        assert!(seeded_target_urls(
+            &["example.test".to_string()],
+            "https://security.example.test/"
+        )
+        .is_empty());
+
+        // The program URL seeds only when its host[:port] is in scope.
+        let seeds = seeded_target_urls(
+            &["127.0.0.1:8098".to_string()],
+            "http://127.0.0.1:8098/start",
+        );
+        assert_eq!(
+            seeds,
+            vec![
+                "http://127.0.0.1:8098/".to_string(),
+                "http://127.0.0.1:8098/start".to_string(),
+            ]
+        );
+        let seeds = seeded_target_urls(&["127.0.0.1:8098".to_string()], "https://out.example/");
+        assert_eq!(seeds, vec!["http://127.0.0.1:8098/".to_string()]);
+        assert!(
+            seeds.iter().all(|seed| !seed.contains("out.example")),
+            "out-of-scope program URL must not become a seed"
+        );
     }
 
     #[test]
@@ -7738,6 +8139,192 @@ mod r7a_tests {
         );
         let mut trace = TraceRun::new(session);
         verify_findings(&store, session, &RoePolicy::default(), &mut trace).unwrap();
+        let updated = store
+            .list_findings(session)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == finding.id)
+            .unwrap();
+        assert_eq!(updated.verdict.as_deref(), Some("open_proof_gap"));
+    }
+
+    fn state_finding(store: &Store, session: &str, _name: &str) -> bugfound_store::Finding {
+        let finding = stored_finding(store, session, "HTTP/1.1 200 OK\nbefore");
+        capture_for(store, &finding, "HTTP/1.1 200 OK\nbefore", "primary-canary");
+        // D4: every promoted finding must carry its own evidence row.
+        store
+            .add_evidence_bytes(
+                &finding.id,
+                "tool-capture",
+                b"GET /?q=1 HTTP/1.1",
+                b"HTTP/1.1 200 OK\r\n\r\nbefore",
+                None,
+            )
+            .unwrap();
+        store
+            .set_finding_falsification(
+                &finding.id,
+                Some("paired control checked"),
+                Some("medium"),
+                Some("checked paired control"),
+                Some("if state unchanged"),
+                Some("state_delta"),
+            )
+            .unwrap();
+        finding
+    }
+
+    fn attach_state_capture(
+        store: &Store,
+        finding_id: &str,
+        role: &str,
+        marker: &str,
+        response: &str,
+    ) {
+        let request = format!("GET /notes HTTP/1.1\r\nX-BugFound-Canary: {marker}\r\n\r\n");
+        store
+            .attach_state_capture(
+                finding_id,
+                role,
+                request.as_bytes(),
+                response.as_bytes(),
+                marker,
+                Some(marker),
+            )
+            .unwrap();
+    }
+
+    fn ok_body(body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n{body}")
+    }
+
+    #[test]
+    fn state_delta_promotes_when_action_succeeds_and_state_changes() {
+        let db = temp_db("state-delta-promote");
+        let store = Store::open(&db).unwrap();
+        let session = "state-delta-promote";
+        let finding = state_finding(&store, session, "promote");
+        attach_state_capture(
+            &store,
+            &finding.id,
+            "state_before",
+            "marker-before",
+            &ok_body("notes: []"),
+        );
+        attach_state_capture(
+            &store,
+            &finding.id,
+            "state_action",
+            "marker-action",
+            &ok_body("created"),
+        );
+        attach_state_capture(
+            &store,
+            &finding.id,
+            "state_after",
+            "marker-after",
+            &ok_body("notes: [hello]"),
+        );
+
+        let mut trace = TraceRun::new(session);
+        let promoted = verify_findings(&store, session, &RoePolicy::default(), &mut trace).unwrap();
+        assert_eq!(
+            promoted,
+            1,
+            "{:?}",
+            store
+                .list_findings(session)
+                .unwrap()
+                .into_iter()
+                .map(|f| (f.status, f.verdict, f.gap_reason, f.oracle_type))
+                .collect::<Vec<_>>()
+        );
+        let updated = store
+            .list_findings(session)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == finding.id)
+            .unwrap();
+        assert_eq!(updated.status, "validated");
+        assert_eq!(updated.oracle_type.as_deref(), Some("state_delta"));
+        let provenance = store.finding_provenance(&finding.id).unwrap().unwrap();
+        assert_eq!(provenance.verdict, "proven");
+        assert_eq!(provenance.oracle, "state_delta");
+        assert_eq!(store.verified_findings(session).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn state_delta_unchanged_body_stays_open_proof_gap() {
+        let db = temp_db("state-delta-unchanged");
+        let store = Store::open(&db).unwrap();
+        let session = "state-delta-unchanged";
+        let finding = state_finding(&store, session, "unchanged");
+        attach_state_capture(
+            &store,
+            &finding.id,
+            "state_before",
+            "marker-before",
+            &ok_body("notes: []"),
+        );
+        attach_state_capture(
+            &store,
+            &finding.id,
+            "state_action",
+            "marker-action",
+            &ok_body("created"),
+        );
+        attach_state_capture(
+            &store,
+            &finding.id,
+            "state_after",
+            "marker-after",
+            &ok_body("notes: []"),
+        );
+
+        let mut trace = TraceRun::new(session);
+        let promoted = verify_findings(&store, session, &RoePolicy::default(), &mut trace).unwrap();
+        assert_eq!(promoted, 0);
+        let updated = store
+            .list_findings(session)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == finding.id)
+            .unwrap();
+        assert_eq!(updated.verdict.as_deref(), Some("open_proof_gap"));
+        assert!(updated.validated_at.is_none());
+    }
+
+    #[test]
+    fn state_delta_failed_action_stays_open_proof_gap() {
+        let db = temp_db("state-delta-action-failed");
+        let store = Store::open(&db).unwrap();
+        let session = "state-delta-action-failed";
+        let finding = state_finding(&store, session, "failed-action");
+        attach_state_capture(
+            &store,
+            &finding.id,
+            "state_before",
+            "marker-before",
+            &ok_body("notes: []"),
+        );
+        attach_state_capture(
+            &store,
+            &finding.id,
+            "state_action",
+            "marker-action",
+            "HTTP/1.1 403 Forbidden\r\n\r\ndenied",
+        );
+        attach_state_capture(
+            &store,
+            &finding.id,
+            "state_after",
+            "marker-after",
+            &ok_body("notes: [hello]"),
+        );
+
+        let mut trace = TraceRun::new(session);
+        let promoted = verify_findings(&store, session, &RoePolicy::default(), &mut trace).unwrap();
+        assert_eq!(promoted, 0);
         let updated = store
             .list_findings(session)
             .unwrap()

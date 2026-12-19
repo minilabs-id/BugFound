@@ -1,4 +1,6 @@
 /target
+/eval/live/target
+/.mingit
 /.bugfound
 /bugfound.toml
 **/*.rs.bk
@@ -21,6 +23,8 @@ node_modules/
 
 # CI/build log captures fetched locally for debugging.
 *.log
+# Except recorded engagement run logs committed with eval results.
+!eval/results/*/run.log
 
 # Local app config may hold credentials; never commit it (T1).
 crates/bugfound-app/bugfound.toml

@@ -68,6 +68,9 @@ impl AppState {
         // D17: operator-controlled retention runs before the runtime is built,
         // so every surface sees the same already-pruned store.
         apply_retention(&store, config.storage.retention_days, &mut startup_warnings);
+        // Crash/restart recovery: settle stale running sessions and stamp
+        // stale engagements `interrupted` instead of leaving them `running`.
+        settle_stale_work(&store, &mut startup_warnings);
         let mut runtime = RuntimeHandle::new(store.clone());
         // E1: `abort_at` reopens the DB by path, so only a file-backed store
         // can be used to abort an engagement from `stop`.
@@ -161,6 +164,40 @@ fn retention_cutoff(days: usize) -> String {
         (second_of_day % 3600) / 60,
         second_of_day % 60
     )
+}
+
+/// Reconcile work left half-done by a previous process (crash, forced exit).
+/// Sessions are settled for explicit resume (unanswered tool calls marked) and
+/// stale engagements are stamped `interrupted` with their tasks flagged. Nothing
+/// is replayed automatically: replaying side-effecting tools without operator
+/// intent is unsafe.
+fn settle_stale_work(store: &Store, warnings: &mut Vec<String>) {
+    match bugfound_core::settle_on_boot(store) {
+        Ok(settlement) if !settlement.interrupted.is_empty() => {
+            warnings.push(format!(
+                "Recovered {} interrupted session(s) from a previous run; review them before resuming.",
+                settlement.interrupted.len()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) => warnings.push(format!(
+            "startup: could not settle stale sessions ({error}); review sessions manually."
+        )),
+    }
+    match store.reconcile_stale_engagements() {
+        Ok(reconciled) if !reconciled.is_empty() => {
+            let ids: Vec<String> = reconciled.iter().map(|(id, _, _)| id.clone()).collect();
+            warnings.push(format!(
+                "Marked {} engagement(s) interrupted after a previous process exited: {}. Their tasks are flagged for review; start a new engagement to continue.",
+                reconciled.len(),
+                ids.join(", ")
+            ));
+        }
+        Ok(_) => {}
+        Err(error) => warnings.push(format!(
+            "startup: could not reconcile stale engagements ({error})."
+        )),
+    }
 }
 
 /// Startup retention pass. `retention_days == 0` and the in-memory fallback
@@ -488,5 +525,55 @@ mod tests {
                 .expect("verify event chain"),
             "the retained chain must still verify"
         );
+    }
+
+    #[test]
+    fn startup_settles_stale_sessions_and_reconciles_engagements() {
+        let store = Store::open(":memory:").expect("open store");
+        let running = store.create_session("crash test").expect("session");
+        store
+            .set_session_state(&running.id, "running")
+            .expect("mark running");
+        let engagement = store
+            .create_engagement("https://example.test")
+            .expect("engagement");
+        store
+            .set_engagement_state(&engagement.id, "running")
+            .expect("engagement running");
+        let task = store
+            .create_task(&engagement.id, "WSTG-TEST task", "wstg-info", None, 1)
+            .expect("task");
+        store
+            .update_task_status(&task.id, "running")
+            .expect("task running");
+
+        let mut warnings = Vec::new();
+        settle_stale_work(&store, &mut warnings);
+
+        assert_eq!(warnings.len(), 2, "unexpected warnings: {warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("interrupted session")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("engagement(s) interrupted")));
+        assert_eq!(
+            store.get_session(&running.id).unwrap().unwrap().state,
+            "interrupted"
+        );
+        assert_eq!(
+            store.get_engagement(&engagement.id).unwrap().unwrap().state,
+            "interrupted"
+        );
+        assert_eq!(
+            store.get_engagement_control(&engagement.id).unwrap(),
+            Some("interrupted".to_string())
+        );
+        assert_eq!(
+            store.list_tasks(&engagement.id).unwrap()[0].status,
+            "needs-review"
+        );
+        // Idempotent: a second startup finds nothing left to recover.
+        let mut second = Vec::new();
+        settle_stale_work(&store, &mut second);
+        assert!(second.is_empty(), "unexpected warnings: {second:?}");
     }
 }

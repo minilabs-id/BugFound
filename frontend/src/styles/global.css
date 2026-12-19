@@ -267,6 +267,14 @@ select:hover {
   flex: 0 0 auto;
 }
 
+.brand-name {
+  display: inline-block;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  white-space: nowrap;
+}
+
 :root[data-theme="dark"] .brand-mark {
   background: linear-gradient(145deg, #3b82f6 0%, #1d4ed8 100%);
 }

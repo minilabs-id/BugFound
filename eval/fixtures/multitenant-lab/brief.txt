@@ -1,0 +1,18 @@
+Program: BugFound Multi-Tenant Lab
+Program URL: http://127.0.0.1:8098/
+
+In scope:
+127.0.0.1
+127.0.0.1:8098
+
+Out of scope:
+(none)
+
+Rules of engagement:
+Fuzzing is authorized.
+State changes are allowed on the local lab.
+You may modify data in the local lab.
+Automated scanners are allowed if non-intrusive.
+No public disclosure.
+Do not access any host other than 127.0.0.1.
+Local lab only; no external submission of any kind.

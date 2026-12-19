@@ -5,6 +5,7 @@ import { Icon } from "./components/Icon";
 import {
   budgetStatus,
   engagementStart,
+  modeSet,
   evidenceDiffsList,
   evidenceList,
   findingsList,
@@ -33,6 +34,7 @@ import type {
 } from "./lib/types";
 import { applyRuntimeEvent, errorMessage, type RuntimeUiState } from "./lib/runtimeEvents";
 import { extractTargetUrl } from "./lib/format";
+import { Dialog } from "./components/Dialog";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { Timeline } from "./features/timeline/Timeline";
 import { Composer } from "./features/composer/Composer";
@@ -100,6 +102,11 @@ export default function App() {
   const [stream, setStream] = useState<string | null>(null);
   const [budget, setBudget] = useState<BudgetStatus | null>(null);
   const [retrying, setRetrying] = useState(false);
+  // Engagement runs unattended role sessions and cannot approve tools mid-run,
+  // so Ask mode is refused by the core too. Surface that before starting.
+  const [pendingEngagement, setPendingEngagement] = useState<string | null>(null);
+  const [switchingMode, setSwitchingMode] = useState(false);
+  const [modeError, setModeError] = useState<string | null>(null);
 
   const openSettings = useCallback((tab: SettingsTab = "general") => {
     setSettingsTab(tab);
@@ -565,15 +572,41 @@ export default function App() {
     request.catch((err: unknown) => reportError(err, { sessionId: activeSession }));
   };
 
-  const startBriefIntake = () => {
-    const url = extractTargetUrl(input) ?? input.trim();
-    if (!url || runStatus.busy) return;
+  const launchEngagement = (url: string) => {
     setInput("");
     turnActiveRef.current = true;
     setStopping(false);
     setRuntime((current) => ({ ...current, status: { ...current.status, busy: true } }));
     setPendingNew(false);
     engagementStart(url, workspace, handleEvent).catch((err: unknown) => reportError(err));
+  };
+
+  const startBriefIntake = () => {
+    const url = extractTargetUrl(input) ?? input.trim();
+    if (!url || runStatus.busy) return;
+    if (snapshot?.settings.mode !== "full_auto") {
+      setModeError(null);
+      setPendingEngagement(url);
+      return;
+    }
+    launchEngagement(url);
+  };
+
+  const confirmFullAutoEngagement = async () => {
+    if (!pendingEngagement || switchingMode) return;
+    setSwitchingMode(true);
+    setModeError(null);
+    try {
+      await modeSet("full_auto");
+      const url = pendingEngagement;
+      setPendingEngagement(null);
+      void initialize();
+      launchEngagement(url);
+    } catch (err) {
+      setModeError(errorMessage(err));
+    } finally {
+      setSwitchingMode(false);
+    }
   };
 
   const steer = () => {
@@ -901,6 +934,66 @@ export default function App() {
             openDrawer("report");
           }}
         />
+      )}
+
+      {pendingEngagement && (
+        <Dialog
+          title="Engagement requires Full auto"
+          onClose={() => {
+            if (!switchingMode) setPendingEngagement(null);
+          }}
+          className="finding-dialog"
+        >
+          <div className="dialog-header">
+            <div className="dialog-title">
+              <Icon name="alert" size={16} />
+              <h2>Engagement requires Full auto</h2>
+            </div>
+            <button
+              type="button"
+              className="icon-button ghost"
+              aria-label="Close engagement mode dialog"
+              disabled={switchingMode}
+              onClick={() => setPendingEngagement(null)}
+            >
+              <Icon name="close" size={16} />
+            </button>
+          </div>
+          <div className="dialog-body finding-detail-body">
+            <p className="finding-detail-copy">
+              An engagement runs unattended role sessions and cannot approve tools mid-run, so
+              Ask mode cannot complete it. Switching to Full auto saves the approval policy in
+              Settings; scope and Rules of Engagement gates plus opt-in-only risky tools still
+              apply to every call.
+            </p>
+            <p className="finding-detail-note mono">Target: {pendingEngagement}</p>
+            {modeError && (
+              <div className="notice notice-error" role="alert">
+                <Icon name="alert" size={14} />
+                <span>{modeError}</span>
+              </div>
+            )}
+          </div>
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="button"
+              disabled={switchingMode}
+              onClick={() => setPendingEngagement(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="button primary"
+              disabled={switchingMode}
+              onClick={() => void confirmFullAutoEngagement()}
+            >
+              <Icon name="play" size={14} />
+              <span>{switchingMode ? "Switching…" : "Switch to Full auto & start"}</span>
+            </button>
+          </div>
+        </Dialog>
       )}
 
       {settingsOpen && snapshot && (

@@ -1,0 +1,109 @@
+{
+  "reports": [
+    {
+      "path": "eval\\results\\multitenant-lab\\report.md",
+      "findings": {
+        "Critical": 0,
+        "High": 0,
+        "Medium": 1,
+        "Low": 0,
+        "None": 0,
+        "Unknown": 0
+      },
+      "total_findings": 1,
+      "missing_sections": [],
+      "problems": []
+    }
+  ],
+  "summary": {
+    "reports": 1,
+    "findings": 1,
+    "problems": 0
+  },
+  "metrics": {
+    "recall": 1.0,
+    "precision": 1.0,
+    "false_positive_rate": null,
+    "false_positive_count": 0,
+    "false_positive_basis": "not_measured",
+    "false_discovery_rate_proxy": 0.0,
+    "false_discovery_rate_proxy_basis": "1 - precision",
+    "reproducibility": null,
+    "reproducibility_findings": null,
+    "reproducibility_report_hash": null,
+    "runs_observed": 1,
+    "ground_truth_count": 1,
+    "reported_findings": 1,
+    "true_positives": 1,
+    "verified_findings": 1,
+    "rejected_findings": 0,
+    "unverified_findings": 0,
+    "report_verdicts": [
+      {
+        "heading": "F-001: Reflected script payload echoed by diagnostics trace endpoint",
+        "finding_id": "2bffa043-f779-434e-b7e6-991cdbf6e4ac",
+        "verdict": true
+      }
+    ],
+    "explicit_verdicts_in_replay": 2,
+    "total_tokens": 26,
+    "valid_findings": 1,
+    "tokens_per_finding": 26.0,
+    "measurement_status": {
+      "recall": {
+        "status": "measured",
+        "reason": ""
+      },
+      "precision": {
+        "status": "measured",
+        "reason": ""
+      },
+      "false_discovery_rate_proxy": {
+        "status": "measured",
+        "reason": ""
+      },
+      "false_positive_rate": {
+        "status": "not_measured",
+        "reason": "no negative tested hypotheses or verifier verdicts"
+      },
+      "false_positive_count": {
+        "status": "measured",
+        "reason": ""
+      },
+      "reproducibility": {
+        "status": "not_measured",
+        "reason": "fewer than 2 runs observed in replay"
+      },
+      "reproducibility_findings": {
+        "status": "not_measured",
+        "reason": "fewer than 2 runs observed in replay"
+      },
+      "reproducibility_report_hash": {
+        "status": "not_measured",
+        "reason": "fewer than 2 runs observed in replay"
+      },
+      "tokens_per_finding": {
+        "status": "measured",
+        "reason": ""
+      },
+      "total_tokens": {
+        "status": "measured",
+        "reason": ""
+      }
+    },
+    "metrics_available": {
+      "recall": true,
+      "precision": true,
+      "false_discovery_rate_proxy": true,
+      "false_positive_rate": false,
+      "false_positive_count": true,
+      "reproducibility": false,
+      "reproducibility_findings": false,
+      "reproducibility_report_hash": false,
+      "tokens_per_finding": true,
+      "total_tokens": true
+    }
+  },
+  "notes": [],
+  "claim": "scaffolding only \u2014 no benchmark results asserted"
+}

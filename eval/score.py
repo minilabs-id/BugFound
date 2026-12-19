@@ -283,7 +283,9 @@ def load_manifest(path):
                 "expected_vulns[%d].aliases must be a string or list, got %s"
                 % (index, type(aliases).__name__)
             )
-        identifiers = identifiers_from([key, entry.get("cwe")] + list(aliases))
+        identifiers = identifiers_from(
+            [key, entry.get("type"), entry.get("cwe")] + list(aliases)
+        )
         ground_truth.append({"key": key, "identifiers": identifiers})
     return ground_truth
 
@@ -432,7 +434,8 @@ def _verdict_maps(replay_events):
         if finding_id is not None:
             by_id[str(finding_id)] = verdict
         identifiers = identifiers_from([
-            finding_id, event.get("type"), event.get("cwe"), event.get("candidate")
+            finding_id, event.get("type"), event.get("cwe"), event.get("candidate"),
+            event.get("title"),
         ])
         for identifier in identifiers:
             by_identifier[identifier].add(verdict)
@@ -487,7 +490,7 @@ def compute_metrics(results, ground_truth, replay_events, finding_map=None):
             continue
         finding_id = event.get("id") or event.get("finding_id")
         identifiers = identifiers_from(
-            [finding_id, event.get("type"), event.get("cwe")]
+            [finding_id, event.get("type"), event.get("cwe"), event.get("title")]
             + list(event.get("aliases") or [])
         )
         own_verdict = _explicit_verdict(event)
@@ -653,8 +656,14 @@ def compute_metrics(results, ground_truth, replay_events, finding_map=None):
         kind = event["kind"]
         if kind not in ("run_start", "finding", "report"):
             continue
-        run_id = str(event.get("run_id") or "default")
-        run = runs[run_id]  # count run_start boundaries even without findings/hashes
+        # Reproducibility is across top-level engagement runs. Trace exports
+        # stamp every row with engagement_id while internal role sessions use
+        # distinct run_ids; grouping by run_id would count one engagement as
+        # dozens of "runs". Synthetic replays without engagement_id fall back
+        # to run_id.
+        engagement = str(event.get("engagement_id") or "").strip()
+        run_key = "engagement:" + engagement if engagement else "run:" + str(event.get("run_id") or "default")
+        run = runs[run_key]  # count run_start boundaries even without findings/hashes
         if kind == "finding":
             identifiers = identifiers_from(
                 [event.get("id"), event.get("type"), event.get("cwe")]
@@ -1035,6 +1044,63 @@ def self_test():
             exit_code = error.code
         check("malformed manifest exits non-zero cleanly", exit_code != 0)
         check("malformed manifest produces no traceback", "Traceback" not in err.getvalue())
+
+        # 10. Manifest `type` and replay finding `title` participate in
+        #     ground-truth matching (engagement findings carry a title, not a
+        #     type/CWE in the replay row).
+        manifest_type = os.path.join(directory, "manifest-type.json")
+        with open(manifest_type, "w", encoding="utf-8") as handle:
+            json.dump({"expected_vulns": [{"id": "typed-xss", "type": "reflected XSS"}]}, handle)
+        type_gt = load_manifest(manifest_type)
+        replay = load([
+            {"kind": "finding", "run_id": "r1", "id": "F-10",
+             "type": "reflected XSS", "verified": True},
+        ], directory, "manifest_type")
+        m = compute_metrics([], type_gt, replay)
+        check("manifest type participates in matching", m["true_positives"] == 1)
+
+        title_gt = [{
+            "key": "trace-xss",
+            "identifiers": identifiers_from([
+                "Reflected script payload echoed by diagnostics trace endpoint"
+            ]),
+        }]
+        replay = load([
+            {"kind": "finding", "run_id": "r1-2", "id": "325b1faf",
+             "title": "Reflected script payload echoed by diagnostics trace endpoint",
+             "verified": True},
+        ], directory, "finding_title")
+        m = compute_metrics([], title_gt, replay)
+        check("replay finding title participates in ground-truth matching", m["true_positives"] == 1)
+
+        # 11. Reproducibility groups role sub-sessions into their engagement.
+        replay = load([
+            {"kind": "run_start", "run_id": "e1-0", "engagement_id": "e1"},
+            {"kind": "finding", "run_id": "e1-36", "engagement_id": "e1",
+             "id": "A", "type": "reflected XSS", "cwe": "CWE-79", "verified": True},
+            {"kind": "report", "run_id": "e1", "engagement_id": "e1",
+             "sha256": "a" * 64},
+            {"kind": "run_start", "run_id": "e2-0", "engagement_id": "e2"},
+            {"kind": "finding", "run_id": "e2-9", "engagement_id": "e2",
+             "id": "B", "type": "reflected XSS", "cwe": "CWE-79", "verified": True},
+            {"kind": "report", "run_id": "e2", "engagement_id": "e2",
+             "sha256": "a" * 64},
+        ], directory, "engagement_runs")
+        m = compute_metrics([], [xss], replay)
+        check("sub-session run_ids group into one engagement run", m["runs_observed"] == 2)
+        check("reproducibility measured across engagements", m["reproducibility"] == 1.0)
+        single = load([
+            {"kind": "run_start", "run_id": "e3-0", "engagement_id": "e3"},
+            {"kind": "finding", "run_id": "e3-36", "engagement_id": "e3",
+             "id": "C", "type": "reflected XSS", "cwe": "CWE-79", "verified": True},
+            {"kind": "report", "run_id": "e3", "engagement_id": "e3",
+             "sha256": "b" * 64},
+        ], directory, "single_engagement")
+        m = compute_metrics([], [xss], single)
+        check("one engagement is one run even with several sub-session ids",
+              m["runs_observed"] == 1)
+        check("single engagement reproducibility stays not_measured",
+              m["measurement_status"]["reproducibility"]["status"] == "not_measured")
 
     for name, passed in checks:
         print("[%s] %s" % ("PASS" if passed else "FAIL", name))

@@ -133,7 +133,9 @@ local contract pre-flight with no store lookup; it does not set a verdict.
 
 ### Appendix E — Reproduction command
 
-`bugfound engage --url <program-url> --cwd <engagement-dir>`
+Run from the BugFound desktop app (composer: paste the program URL/brief), or
+headlessly with `cargo run --manifest-path eval/live/Cargo.toml -- --brief <file>`
+(env-only provider credentials); see `docs/RUNBOOK.md` and `eval/README.md`.
 ~~~
 
 ## Finding field contract

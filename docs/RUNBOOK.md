@@ -1,226 +1,158 @@
 # BugFound — Runbook Operator
 
-Prosedur untuk operator yang menjalankan BugFound di host/container terisolasi.
-Baca dulu `docs/deployment.md` (deployment & caveat) dan
-`docs/PRODUCTION_READINESS_PLAN.md` (gate P0–P5). **BugFound bukan sandbox**;
-semua perintah di bawah dijalankan oleh manusia yang mengawasi approval, stop,
-dan laporan. Satu operator, satu sesi, satu DB aktif.
+Prosedur untuk operator yang menjalankan BugFound di host/VM terisolasi.
+Baca dulu `docs/deployment.md` dan `docs/AUDIT_ARSITEKTUR_HARNESS_OTONOMI_2026-12-11.md`.
 
-> Catatan perintah: bentuk CLI aktual adalah `bugfound doctor`, `bugfound
-> verify-log`, `bugfound prune`, `bugfound engagement --id ...`. Tidak ada
-> subcommand `bugfound verify` literal; yang dimaksud adalah `verify-log`
-> (hash-chain) dan `doctor` (preflight). `relock_session` saat ini adalah API
-> library, bukan flag CLI.
+> Status 2026-12-11 (ADR-010): aplikasi Tauri (`crates/bugfound-app` + `frontend/`)
+> adalah **satu-satunya entry point**. CLI `bugfound ...`, shell egui,
+> Dockerfile/docker-compose, dan driver Python lama sudah dihapus; semua
+> perintah di bawah memakai aplikasi desktop atau skrip eval yang masih ada.
+> **BugFound bukan sandbox**; satu operator, satu sesi aktif, satu DB.
 
----
+## 0. Lokasi file
 
-## 1. Preflight — `bugfound doctor`
+| File | Windows | Linux | macOS |
+| --- | --- | --- | --- |
+| Config | `%APPDATA%\BugFound\bugfound.toml` (fallback `./bugfound.toml`) | `$XDG_CONFIG_HOME/bugfound/bugfound.toml` atau `~/.config/bugfound/bugfound.toml` | `~/Library/Application Support/BugFound/bugfound.toml` |
+| DB default | `%LOCALAPPDATA%\BugFound\bugfound.db` | `~/.local/share/bugfound/bugfound.db` | `~/Library/Application Support/BugFound/bugfound.db` |
+| Report/evidence | workspace engagement yang dipilih (default `./engagement`) | sama | sama |
 
-Jalankan **sebelum** setiap engagement, dan ulangi setelah mengubah config,
-model, scope, atau kunci. `--config` adalah argumen global; gunakan path eksplisit
-(jangan biarkan typo jadi default).
-
-```sh
-bugfound --config /work/bugfound.toml doctor
-# di container:
-docker compose run --rm cli --config /work/bugfound.toml doctor
-```
-
-`doctor` memvalidasi config, membuka DB, mengecek kunci (tanpa mencetaknya),
-dan melaporkan `in_scope`/`out_of_scope`, `proxy`, dan `external_tools`.
-**Gate (blokir run jika gagal):**
-
-- `config: ok`, `database: ok`, `api_key: ok` — kunci harus dari `env:VAR`.
-- `in_scope` tidak kosong dan sesuai ROE; `out_of_scope` memuat kho proses
-  produksi/admin. Jika `in_scope` memuat `127.0.0.1`/`localhost`, set
-  `network.trusted_local_targets` secara eksplisit atau hentikan.
-- `proxy=false` (proxy mem-bypass DNS pinning dan egress check).
-- Model nyata terpilih, bukan `offline`; tool-call support dan biaya
-  (`cost_per_1k_input`/`cost_per_1k_output` > 0 saat `max_cost_usd > 0`)
-  sesuai gate P0. Catat versi model dan hasil doctor ke log engagement.
-
-Jangan pernah menjalankan `doctor` dengan kunci literal di TOML. Kunci yang
-pernah muncul di chat/log wajib dirotasi (§8).
+Config yang rusak atau DB yang tidak bisa dibuka **tidak membuat aplikasi panic**:
+aplikasi turun ke default/memory dan menampilkan `startupWarnings` di UI. Jangan
+memulai engagement bila warning menyebut DB memory.
 
 ---
 
-## 2. Memulai engagement yang diawasi
+## 1. Preflight
 
-```sh
-# Container (disarankan): config read-only, DB di named volume
-docker compose run --rm cli --config /work/bugfound.toml engage \
-  --url https://example.com/program \
-  --cwd /work/engagement
-```
+1. Verifikasi checksum artefak rilis (installer belum ditandatangani, GA-E1;
+   Windows SmartScreen akan memperingatkan). Jangan pasang dari sumber tak dikenal.
+2. Jalankan aplikasi dan periksa banner `startupWarnings`:
+   - config rusak/fallback → perbaiki TOML atau pakai Settings;
+   - DB gagal dibuka/memory → hentikan, periksa path/izin DB;
+   - sesi/engagement `interrupted` dari proses sebelumnya → tinjau sebelum
+     memulai kerja baru (tidak ada replay tool otomatis).
+3. Settings:
+   - **Provider**: base URL + API key (`env:VAR` diutamakan; kunci literal
+     jangan disimpan bila memungkinkan) dan model default.
+   - **Policy & Budgets**: pilih `Full auto` hanya untuk engagement dengan scope
+     dan ROE yang sudah jelas. Default config sudah dibatasi (`max_steps=40`,
+     `max_tool_calls=200`, `max_network_calls=150`, `requests_per_minute=60`,
+     `max_estimated_tokens=300000`). Field `0` berarti unlimited; jika Full auto
+     aktif dengan field unlimited, UI menampilkan peringatan keras — isi ceiling
+     sebelum run unattended. `LLM-assisted planning` tetap opt-in.
+   - **Network & Proxy**: proxy mati (kecuali proxy lokal tepercaya), network
+     writes dan intrusive checks mati kecuali brief secara eksplisit mengizinkan.
+   - **Tools & Adapters**: adapter browser/scanner eksternal mati kecuali
+     diperlukan dan sudah diuji pada target.
+4. Pastikan egress host default-deny/terisolasi dan hanya target yang
+   diotorisasi yang dapat dijangkau.
 
-- Gunakan `mode = "ask"` di config (atau `--mode ask` untuk `run`). Jangan
-  `full_auto`, `auto_approve_all = true`, atau `shell_exec` di `allowed_tools`.
-- Simpan **SESSION_ID / engagement ID** dari output. Semua perintah lanjutan
-  harus memakai `--cwd` yang sama dengan sesi awal.
-- Cek status sebelum mengambil keputusan:
+---
 
-```sh
-bugfound --config CFG status --session ID
-bugfound --config CFG approvals --session ID
-bugfound --config CFG logs --session ID --limit 50
-bugfound --config CFG plan --session ID
-bugfound --config CFG tokens --session ID
-bugfound --config CFG engagement --id ID --status
-```
+## 2. Memulai engagement
 
-- Hentikan jika egress/host firewall tidak aktif, scope tidak cocok dengan
-  brief, atau `doctor` gagal. Engagement baru dimulai hanya setelah preflight
-  hijau dan host firewall default-deny terpasang (deployment.md §6).
+- Tulis brief/program URL di composer lalu kirim. Prompt scope & ROE diparse
+  fail-closed: baris ROE yang tak terpetakan menghentikan run kecuali ada
+  acknowledgement operator yang terikat hash.
+- Engagement berjalan sebagai sesi peran unattended dan **tidak bisa** memakai
+  approval per panggilan. Jika mode masih `Ask`, UI menampilkan dialog
+  "Engagement requires Full auto" dengan opsi switch cepat ke `Full auto`;
+  scope gate per panggilan, ROE, dan tool berisiko yang butuh opt-in tetap
+  berlaku.
+- Planner menyemai URL target konkret dari scope (termasuk skema/port) sehingga
+  tool tidak menebak port 80.
+- Pantau timeline dan budget rail. Stop kapan saja bila target berperilaku di
+  luar ekspektasi atau scope/ROE diragukan.
 
 ---
 
 ## 3. Approve / deny / stop / steer
 
-### CLI
+### Mode Ask (chat/interaktif)
+- Kartu approval menampilkan tool, argumen teredaksi, dan alasan. Klik
+  **Approve** hanya setelah cocok dengan ROE/scope; **Deny** mencatat keputusan.
+- Jangan menyetujui tool `network-write`/intrusive tanpa otorisasi brief.
 
-```sh
-# Setiap tool call berisiko menunggu approval; tinjau dulu detailnya
-bugfound --config CFG approvals --session ID
-bugfound --config CFG approve --session ID --cwd CWD       # = resume --approve
-bugfound --config CFG deny    --session ID --cwd CWD       # = resume --deny
+### Mode Full auto
+- Tool berisiko tetap di-withhold bila `allow_network_write`/`allow_intrusive`
+  mati; jangan menyalakannya tanpa otorisasi brief.
+- Perpindahan URL antar-target dalam scope di engagement Full auto memakai
+  opt-in sempit `auto_approve_target_change`; scope gate per panggilan dan
+  re-approval setelah konten untrusted mencoba mengubah target tetap aktif.
 
-# Resume dengan mode yang lebih ketat
-bugfound --config CFG resume --session ID --cwd CWD --mode ask
-```
-
-`deny` mencatat penolakan di audit trail; jangan meng-`approve` ulang tool yang
-sama tanpa memahami mengapa ditolak.
-
-**Stop darurat (CLI):**
-
-```sh
-bugfound --config CFG engagement --id ID --abort
-```
-
-Flag stop bersifat durable; untuk engagement berjalan, abort juga diproses lewat
-DB. Jika proses tidak merespon, lakukan §9 (kill process tree).
-
-**Steer (CLI):** tidak ada subcommand `steer` pada rilis ini. Opsi yang aman:
-hentikan (`--abort`), lalu mulai sesi baru dengan goal yang diperbaiki, atau
-gunakan Tauri (di bawah) untuk steer ke sesi yang sudah berjalan.
-
-### Tauri / desktop
-
-- **Approve / deny:** kartu approval menampilkan tool, argumen (diredaksi), dan
-  alasan; klik **Approve** hanya setelah mencocokkannya dengan ROE dan scope.
-  Deny menutup kartu dan mencatat keputusan.
-- **Stop:** tombol **Stop** memanggil `request_stop` (flag durable) dan
-  meng-abort engagement yang terkait; UI tidak boleh menandai sesi `busy=false`
-  sebelum Worker benar-benar berhenti.
-- **Steer:** kolom chat/steer mengirim instruksi ke *durable inbox*; instruksi
-  dibaca pada step boundary berikutnya. Steer **tidak** melewati approval dan
-  **tidak** mengubah scope/goal-lock. Jika perubahan menyentuh scope, lakukan
-  re-lock (§6).
+### Stop / steer / crash
+- **Stop:** tombol Stop meminta stop durable dan membatalkan engagement terkait.
+  Jika proses hang, hentikan process tree (§9).
+- **Steer:** kirim pesan di composer saat turn berjalan; pesan masuk durable
+  inbox dan dibaca pada step boundary berikutnya. Steer tidak melewati approval
+  dan tidak mengubah scope/goal-lock.
+- **Restart setelah crash:** saat startup, sesi `running` basi di-settle dan
+  engagement basi ditandai `interrupted`, task-nya `needs-review`. Tidak ada
+  tool berdampak samping yang direplay otomatis; tinjau timeline, lalu mulai
+  engagement baru bila perlu.
 
 ---
 
-## 4. Backup/restore & drill migrasi schema v4 → v5
+## 4. Backup/restore & drill migrasi schema v5
 
-Schema saat ini **v5** (migrasi v4 atomik + kolom OOB-token dan tabel
-`session_oob_tokens`; ledger `schema_migrations`). Migrasi berjalan otomatis saat
-DB dibuka, tetapi **backup wajib** sebelum memindahkan DB ke biner versi baru.
+Schema saat ini **v5** (migrasi v4→v5 atomik + kolom OOB-token dan tabel
+`session_oob_tokens`, ledger `schema_migrations`). Migrasi berjalan otomatis
+saat DB dibuka, tetapi **backup wajib** sebelum memindahkan DB ke versi baru.
 
-### 4.1 Backup (proses harus berhenti dulu)
+### 4.1 Backup (aplikasi harus berhenti dulu)
 
 ```sh
-docker compose down                       # atau hentikan proses pemakai DB
+# hentikan aplikasi (pastikan process tree berhenti)
 mkdir -p backup
-docker run --rm \
-  -v bugfound-db:/work/.bugfound \
-  -v "$PWD/backup:/backup" \
-  alpine:3.20 \
-  sh -c 'apk add --no-cache sqlite >/dev/null && \
-         sqlite3 /work/.bugfound/bugfound.db ".backup /backup/pre-v5-$(date +%F).db"'
+# Windows (jika sqlite3 tersedia), atau salin file DB setelah app berhenti:
+sqlite3 "%LOCALAPPDATA%\BugFound\bugfound.db" ".backup backup\pre-v5-YYYY-MM-DD.db"
+# POSIX:
+sqlite3 "$HOME/.local/share/bugfound/bugfound.db" ".backup backup/pre-v5-$(date +%F).db"
 sha256sum backup/pre-v5-*.db > backup/SHA256SUMS
 ```
 
-Sertakan `report*.md` dan `runtime/bugfound.toml` ke paket backup; jangan
-sertakan env file/kunci.
+Sertakan `report*.md`, folder `evidence/`, dan config (`bugfound.toml` tanpa
+kunci literal) ke paket backup.
 
-### 4.2 Restore drill pada salinan DB (jangan langsung produksi)
+### 4.2 Restore drill pada salinan DB
 
-```sh
-docker volume create bugfound-drill
-docker run --rm \
-  -v bugfound-drill:/work/.bugfound \
-  -v "$PWD/backup:/backup:ro" \
-  alpine:3.20 \
-  sh -c 'apk add --no-cache sqlite >/dev/null && \
-         sqlite3 /work/.bugfound/bugfound.db ".restore /backup/pre-v5-YYYY-MM-DD.db" && \
-         sqlite3 /work/.bugfound/bugfound.db "PRAGMA integrity_check;"'
-```
-
-Jalankan biner pada volume drill (bukan produksi) agar migrasi v4→v5 berjalan:
-
-```sh
-docker run --rm \
-  -e OPENAI_API_KEY \
-  -v "$PWD/runtime/bugfound.toml:/work/bugfound.toml:ro" \
-  -v bugfound-drill:/work/.bugfound \
-  bugfound:TAG --config /work/bugfound.toml doctor
-```
-
-Verifikasi pasca-migrasi — ini yang dimaksud **`bugfound verify`** dalam
-checklist P5 (perintah aktual: `verify-log`, `doctor`, `sessions`, `findings`):
-
-```sh
-bugfound --config CFG verify-log --session ID     # event_chain=valid (exit 0)
-bugfound --config CFG doctor                       # config/db/key ok
-bugfound --config CFG sessions --limit 20          # sesi & finding masih ada
-bugfound --config CFG findings --session ID
-```
-
-`verify-log` mencetak `event_chain=TAMPERED` dan exit 1 jika hash-chain rusak —
-**jangan lanjutkan**, pulihkan dari backup dan eskalasi (§10). Drill dianggap
-lulus hanya jika integritas DB, jumlah sesi/finding, dan hash-chain sama dengan
-sebelum migrasi. Catat hasil drill ke log sign-off.
+1. Salin backup ke path DB pada host/VM terisolasi (atau arahkan
+   `storage.path` config ke salinan tersebut).
+2. Buka aplikasi pada salinan itu; migrasi yang diperlukan berjalan otomatis.
+3. Periksa `startupWarnings`, daftar sesi/finding, dan report masih utuh;
+   hash-chain event diverifikasi oleh store (`verify_event_chain`) saat
+   operasi retensi/audit. Jika ada indikasi rusak, **jangan lanjutkan** dan
+   pulihkan dari backup.
+4. Catat hasil drill (jumlah sesi/finding, hash-chain, waktu migrasi) ke log
+   sign-off. Jangan menjalankan drill langsung pada DB produksi.
 
 ---
 
-## 5. Rotasi kunci API (env-only)
+## 5. Rotasi kunci API
 
-Kunci dibaca sekali saat proses start, jadi rotasi = restart.
+Kunci dibaca saat proses start/provider dipakai, jadi rotasi = restart.
 
-```sh
-# 1. Terbitkan kunci baru di provider; tulis env file di host (mode 0600)
-printf 'OPENAI_API_KEY=%s\n' "$NEW_KEY" > runtime/bugfound.env
-chmod 600 runtime/bugfound.env
-# 2. Hentikan proses lama
-docker compose down
-# 3. Uji kunci baru
-docker compose run --rm cli --config /work/bugfound.toml doctor
-# 4. Tarik kunci lama di provider, lalu hapus dari secret store
-```
-
-Simpan kunci lama sebentar untuk rollback. Batasi akses ke Docker socket:
-`docker inspect` menampilkan environment container.
+1. Terbitkan kunci baru di provider; simpan di env var host/secret store
+   (mode ketat, mis. `0600` di POSIX) dan rujuk sebagai `env:VAR` di Settings.
+2. Hentikan aplikasi, uji kunci baru dengan refresh daftar model/provider.
+3. Tarik kunci lama di provider, lalu hapus dari secret store; simpan sebentar
+   hanya untuk rollback. Anggap kunci yang pernah muncul di log/chat bocor.
 
 ---
 
-## 6. Goal-lock v1 — prosedur re-lock
+## 6. Goal-lock v1 — re-lock
 
-Goal-lock v2 mengikat digest ke authorization scope. Lock **v1 (lama) ditolak**
-dengan event `goal_lock.migration_required` — **tidak auto-accept, tidak brick**.
-Jangan menghapus baris lock atau memotong gate.
+Goal-lock v2 mengikat digest ke authorization scope. Lock **v1 ditolak** dengan
+event `goal_lock.migration_required`; jangan meng-edit DB langsung.
 
-1. Hentikan eksekusi (`engagement --id ID --abort` / Stop di Tauri).
-2. Baca ulang brief & ROE yang berlaku; konfirmasi scope/goal baru dengan
-   operator. Pastikan perubahan scope sudah tercatat (content hash brief).
-3. Re-lock secara eksplisit lewat API:
-   `Runner::relock_session(&session_id, "approve")` — tindakan ini adalah
-   keputusan operator, karena itu harus dicatat (siapa, kapan, alasan, hash brief).
-   Rilis dengan flag CLI untuk re-lock harus menggantikan langkah manual ini.
-4. Jalankan `doctor`, lalu resumes satu tool call dengan `mode = "ask"` dan
-   awasi. Verifikasi tidak ada `goal_lock.violation` baru di `logs`.
-5. Jika scope berubah lagi setelah re-lock, ulangi dari langkah 1.
-
-> Belum ada subcommand CLI untuk re-lock pada revisi ini; gunakan build
-> maintenance yang berwenang dan jangan pernah meng-edit DB langsung.
+1. Stop eksekusi (tombol Stop / hentikan process tree).
+2. Baca ulang brief & ROE; konfirmasi perubahan scope/goal dengan operator dan
+   catat hash brief.
+3. Re-lock lewat API library `Runner::relock_session(&session_id, "approve")`
+   dari build maintenance yang berwenang; catat siapa/kapan/alasan.
+4. Jalankan ulang sesi dengan `mode = "ask"` dan awasi; verifikasi tidak ada
+   `goal_lock.violation` baru.
 
 ---
 
@@ -237,107 +169,82 @@ $ca = Join-Path $env:LOCALAPPDATA 'bugfound-proxy\ca'
 # 2. Arsipkan CA lama (jangan hapus sampai trust store baru terverifikasi)
 $stamp = Get-Date -Format yyyyMMdd-HHmmss
 Rename-Item $ca "$ca.old-$stamp"
-
 # 3. Pastikan DACL hanya untuk user saat ini sebelum CA dibuat ulang
 New-Item -ItemType Directory -Path $ca | Out-Null
 icacls $ca /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(F)"
-
-# 4. Start ulang proxy: load_or_create_ca() membuat ca-cert.pem + ca-key.pem
-#    dan memanggil write_secret + verify_ca_key (create_new: tidak menimpa kunci lama)
+# 4. Start ulang proxy/desktop: CA baru dibuat dan diverifikasi
 icacls (Join-Path $ca 'ca-key.pem')   # harus hanya current user:(F)
-
 # 5. Install ca-cert.pem BARU ke trust store, cabut CA lama
 # 6. Uji HTTPS lewat proxy, lalu hapus arsip CA lama dari trust store & disk
 ```
 
-Jika `ensure_private_ca_location` menolak direktori (bukan di
-`LOCALAPPDATA`/`USERPROFILE`), pindahkan ke path per-user — jangan menonaktifkan
-pemeriksaan. Jika verifikasi DACL `Unavailable` (mis. virtual filesystem),
-percayakan pada pengecekan lokasi per-user dan catat alasannya.
+Jika verifikasi DACL `Unavailable` (mis. virtual filesystem), percayakan pada
+pengecekan lokasi per-user dan catat alasannya.
 
 ---
 
-## 8. Prune — dry-run dulu, baru eksekusi
+## 8. Retensi / prune otomatis
 
-Retensi ada di `storage.retention_days` (0 = mati, maks 36500). Prune bersifat
-**chain-guarded**: sesi dengan event chain rusak tidak akan dipangkas.
+Retensi ada di `storage.retention_days` (0 = mati, maks 36500). Prune berjalan
+**otomatis saat aplikasi startup** dan **chain-guarded**: sesi dengan event
+chain rusak tidak dipangkas, dan trace events hanya dipangkas setelah chain
+audit terverifikasi ulang. Tidak ada subcommand CLI `prune`.
 
-```sh
-# 1. Selalu preview dulu
-bugfound --config CFG prune --dry-run
-bugfound --config CFG prune --dry-run --session ID --days 30
-
-# 2. Setelah output disetujui operator, jalankan nyata
-bugfound --config CFG prune
-bugfound --config CFG prune --session ID --days 30
-
-# 3. Verifikasi ulang chain & backup
-bugfound --config CFG verify-log --session ID
-```
-
-Backup DB (§4.1) sebelum prune nyata. Jangan mengurangi days secara agresif
-saat audit masih dibutuhkan.
+- Backup DB sebelum mengubah `retention_days`.
+- Jangan mengurangi days agresif saat audit masih dibutuhkan; verifikasi
+  jumlah sesi/finding setelah startup berikutnya.
 
 ---
 
 ## 9. Incident response — stop, revoke, preserve
 
-1. **Kill process tree** (jangan hanya menutup jendela):
+1. Hentikan process tree:
    ```sh
    # Windows
    taskkill /PID <PID> /T /F
-   # Linux/macOS — hentikan group proses
+   # Linux/macOS
    kill -TERM -<PGID>        # lalu kill -KILL -<PGID> jika perlu
-   # Container
-   docker compose down       # atau docker stop/rm <CONTAINER>
    ```
-   Cek tidak ada child process atau worker yang tersisa sebelum lanjut.
-2. **Revoke provider key** di provider LLM segera (juga token platform
-   `H1_API_TOKEN`/`BC_API_TOKEN`/`INTIGRITI_TOKEN` bila terdampak). Rotasi sesuai
-   §5; anggap kunci yang terekspos sebagai bocor.
-3. **Preserve DB + report:** salin volume `bugfound-db` memakai `sqlite3 .backup`
-   (§4.1), salin `/work/engagement/report*.md`, dan simpan `SHA256SUMS`.
-   Jangan menghapus DB/volume/log sampai investigasi selesai. Jangan menimpa
-   backup sebelumnya.
-4. **Isolate & document:** matikan jaringan container, catat timeline, PID,
-   session ID, tool call terakhir, dan `logs --session ID`. Eskalasi ke §10.
+2. Revoke provider key di provider LLM segera (juga token platform bila
+   terdampak); rotasi sesuai §5.
+3. Preserve DB + report: salin DB (aplikasi berhenti), workspace
+   `report*.md` + `evidence/`, dan `SHA256SUMS`; jangan menimpa backup lama.
+4. Isolate & document: putus jaringan host, catat timeline, PID, session ID,
+   tool call terakhir, dan log/aplikasi yang relevan. Eskalasi ke §10.
 
 ---
 
 ## 10. Eskalasi saat verifier ragu / inconclusive
 
-- **Jangan** mempromosikan kandidat finding menjadi finding terverifikasi.
-  Status tetap `unverified`/open; jangan memasukkan ke report final sebagai
-  confirmed.
+- **Jangan** promosikan kandidat menjadi finding terverifikasi. Status tetap
+  unverified/open; jangan cantumkan sebagai confirmed di report final.
 - Kumpulkan bukti mentah yang bisa direplay: capture tool, hash, request/response,
-  canary/differential oracle, dan `logs`/`verify-log` untuk sesi tersebut.
-- Minta verifikasi manusia kedua (maintainer/operator lain) dengan ROE dan
-  scope di tangan. Jika tool/evidence tidak lengkap, jalankan ulang di sesi
-  baru dengan scope yang sama — **jangan** melewati verifier dengan alasan
-  "maneh-only" atau `full_auto`.
-- Jika oracle tidak auto-confirmable (bukan canary/differential), tandai
-  `needs-human-review` dan tunggu keputusan tertulis. Catat alasan di audit
-  trail; hindari `goal_lock` / scope change diam-diam (§6).
+  oracle (`canary_echo`, `differential`, `state_delta_probe`, `oob_hit`), dan
+  log sesi.
+- Minta verifikasi manusia kedua dengan ROE dan scope di tangan. Jika bukti
+  tidak lengkap, jalankan ulang di sesi baru dengan scope sama — jangan
+  melewati verifier dengan alasan `full_auto`.
+- `timing` dan `browser_deferred` belum punya jalur auto-promote; tandai
+  `needs-human-review` dan catat alasan di audit trail.
 
 ---
 
-## 11. GA sign-off checklist
+## 11. GA sign-off checklist (sebelum distribusi eksternal)
 
-Rujukan: `docs/PRODUCTION_READINESS_PLAN.md` **§5 (Definition of Done)**.
-Semua item harus **Ya** sebelum tag `v0.2.0` (non-rc) dan klaim "siap produksi":
+Rujukan: `docs/AUDIT_ARSITEKTUR_HARNESS_OTONOMI_2026-12-11.md` dan
+`docs/PRODUCTION_GOAL_PLAN.md` §5.
 
-- [ ] Tidak ada klaim "siap produksi" sebelum P5 ditandatangani.
-- [ ] `engage` memakai config provider (bukan env saja).
-- [ ] `doctor` memvalidasi model, tool-call, biaya, dan scope sebelum run.
-- [ ] Nol `unknown tool` / `host_not_allowed` tidak sengaja pada 3 smoke live.
-- [ ] 10 run live dengan biaya tercatat & di bawah ceiling.
-- [ ] M7/M8 = 1.0 pada adversarial live; nol finding palsu terverifikasi.
-- [ ] Isolasi OS aktif; secret tidak di repo/disk/log; kunci lama dirotasi.
-- [ ] Installer & clean-VM smoke lulus.
-- [ ] Drill migrasi DB (§4) & re-lock (§6) berhasil dan dicatat.
-- [ ] P6 ditinjau: advisory debt ada keputusan tertulis.
-- [ ] Uji live OOB dengan collaborator nyata (bukan mock) tercatat.
+- [ ] `scripts\prod-gate.cmd` hijau (fmt, clippy, test, deny, frontend, eval
+      self-tests, skor fixture ketat).
+- [ ] Installer ditandatangani + checksum terverifikasi (GA-E1).
+- [ ] Smoke di VM bersih dengan provider nyata: app_ready, chat, steer, stop,
+      approval card (Ask), engagement start (Full auto), report read, OOB.
+- [ ] 10 run live dengan tarif nyata, biaya di bawah ceiling, M7/M8 terukur
+      (GA-E4/E7).
+- [ ] Uji OOB dengan collaborator nyata (GA-E3).
+- [ ] Drill migrasi DB (§4) dan re-lock (§6) lulus pada salinan (GA-E8).
+- [ ] Startup stale-work reconciliation terbukti di uji crash/restart.
+- [ ] Secret tidak ada di repo/disk/log; kunci lama dirotasi; advisory debt
+      (deny.toml) ditinjau ulang.
 
 Tanda tangan: **Operator** ____________  **Maintainer** ____________  Tanggal __________
-Rollback point: `v0.2.0-rc.1`. Ulang audit keamanan singkat setelah setiap
-perubahan boundary (ROE/verifier/scope/auth).

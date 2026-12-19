@@ -1,0 +1,16 @@
+{
+  "project": "multitenant-lab",
+  "note": "Ground truth for the deterministic mock-provider end-to-end fixture (eval/fixtures/mock-llm + eval/fixtures/multitenant-lab). Harness proof only; not a benchmark or effectiveness measurement.",
+  "expected_vulns": [
+    {
+      "id": "F-001",
+      "type": "reflected XSS",
+      "cwe": "CWE-79",
+      "endpoint": "GET /trace?q=",
+      "aliases": [
+        "Reflected script payload echoed by diagnostics trace endpoint",
+        "F-001: Reflected script payload echoed by diagnostics trace endpoint"
+      ]
+    }
+  ]
+}

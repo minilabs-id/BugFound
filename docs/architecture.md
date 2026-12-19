@@ -40,9 +40,11 @@ the verification commands in `PRODUCTION_PLAN.md` §4.
    `Runner` with a role-scoped tool registry.
 4. Tool calls pass through policy, budget and approval gates. Captures are
    stored by the tool, not supplied by the model.
-5. `verify_findings` replays stored bytes. `canary_echo` and `differential`
-   have confirm paths in `verify_candidate`; other classes return
-   `open_proof_gap` with a named missing proof.
+5. `verify_findings` replays stored bytes. `canary_echo`, `differential` and
+   `state_delta` (from three `state_delta_probe` captures with distinct tool
+   markers) have deterministic confirm paths in `verify_candidate`; `timing`,
+   `browser_deferred` and other classes return `open_proof_gap` with a named
+   missing proof. A ruled-out paired control blocks every oracle.
 6. The report renderer writes to the engagement workspace. No code path in
    `crates/` sends a report to a third party.
 
@@ -78,6 +80,26 @@ domain vocabulary out of `bugfound-core/src`.
   `EngagementEvent`s into the same chat timeline. The engagement layer still
   creates a fresh role-scoped `Runner` per task; that boundary carries the
   `engagement_id=<id>` marker used by control, coverage and reporting.
+
+## Autonomy boundaries
+
+- The desktop app is the only entry point (ADR-010). An engagement runs
+  unattended role sessions and therefore requires `mode = full_auto` (or an
+  explicit `auto_approve_all`); `engage` fails fast in Ask mode instead of
+  stalling on the first approval, and the desktop UI offers a one-click switch
+  to Full auto with an explanation of what remains gated.
+- A fresh config carries bounded defaults (`max_steps=40`, `max_tool_calls=200`,
+  `max_network_calls=150`, `requests_per_minute=60`,
+  `max_estimated_tokens=300000`). An operator can clear a field to `0`
+  (unlimited); Policy & Budgets shows a warning when Full auto is active with
+  any unlimited budget.
+- Full-auto engagements set the narrow `auto_approve_target_change` opt-in so
+  playbooks can move between in-scope URLs; the per-call scope gate and
+  re-approval after untrusted-content injection remain enforced.
+- On startup the desktop shell settles sessions left `running` and marks stale
+  engagements `interrupted` with their tasks flagged for review. Side-effecting
+  tools are never replayed automatically; the operator decides whether to
+  resume or start clean.
 
 ## Deployment shape
 

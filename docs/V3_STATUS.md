@@ -6,6 +6,19 @@
 > not claim V3 feature completeness or unattended/public-target effectiveness;
 > the accepted exceptions are recorded in §6a.
 
+> **Update 2026-12-11 (desktop-only line, ADR-010):** `bugfound-app` + Tauri is
+> the only entry point; the CLI, egui shell and Python lab drivers were removed.
+> The audit `docs/AUDIT_ARSITEKTUR_HARNESS_OTONOMI_2026-12-11.md` closed F1-F7:
+> Ask-mode engagements fail fast with a UI switch to Full auto, fresh configs
+> carry bounded budgets (with a Policy warning when Full auto has an unlimited
+> field), Full auto opts into narrow target-change approval while keeping the
+> per-call scope gate, startup reconciles stale sessions/engagements, role step
+> caps survive a zero base, and the verifier now has a deterministic
+> `state_delta` path (`state_delta_probe`). A deterministic mock-provider
+> fixture is scored in `eval/results/multitenant-lab/`. Current gate:
+> `scripts/prod-gate.cmd`. Sections below remain as the historical 2026-11-27/
+> 29 record; where they name removed CLI/Python drivers, they are superseded.
+
 ## 1. What V3 is
 
 **Agent-Driven Hybrid Bug Bounty Agent.** The agent chooses the next
@@ -29,7 +42,7 @@ listed in §6.
 | P1 | `roe_hash` bound to typed policy, `IntentGate` fail-closed preflight, idempotency keys, host-risk preservation, schema `Warn` default, `busy_timeout`, ROE-aware CLI paths | approval identity threading, `brief_version` ack, redaction consolidation still open |
 | P2 | `Planner` seam + `NextStep`/`Plan`, `select_round_tasks`, coverage/repetition ranking, `prioritize_targets` wired | deterministic reference planner initially |
 | P3 | Versioned 9-technique catalog with preconditions/safe bounds/pinned mappings, deferred `search`/`get`, catalog-aware ranking | LLM planner landed as a later increment, not in P3 itself |
-| P4 | Verifier state machine, CVSS-style confidence, `OobOracle` trait + `HttpOobOracle` (loopback admin API), verifier-owned finding provenance, authoritative report hash | `state_delta`/`timing`/`browser_deferred` stay inconclusive; OOB correlation uses a harness-minted per-finding token |
+| P4 | Verifier state machine, CVSS-style confidence, `OobOracle` trait + `HttpOobOracle` (loopback admin API), verifier-owned finding provenance, authoritative report hash | `state_delta` is deterministic via `state_delta_probe` (before/action/after captures); `timing`/`browser_deferred` stay inconclusive; OOB correlation uses a harness-minted per-finding token |
 | P5 | Immutable version-checked checkpoints, bounded context projection, observation digests, cost gate | M9 interrupted-run consistency unmeasured by a lab |
 | P6 | 16 Tauri IPC commands: read projections + `runtime_chat`, `runtime_chat_send`, `runtime_steer`, `runtime_stop`, `runtime_decide`, `pending_approvals`, `engagement_start` with ordered event Channel; frontend composer, Engage button, approval cards with Approve/Deny, live event feed; honest evaluator, fixed stale e2e script | GUI flow compile/unit-tested, not end-to-end smoke-tested with a live provider |
 | Increment | `LlmPlanner` behind `AsyncPlanner`; model proposes, harness re-ranks/filters | config flag `agent.llm_planning` default `false` |
@@ -42,6 +55,11 @@ are fixture-local verification — not public-target effectiveness. Metrics
 marked `not_measured` were never fabricated.
 
 ## 3. Measured evidence (local authorised fixture only)
+
+> Historical record (2026-11-27/28): the `agent_lab.py` / `live_readiness.py`
+> drivers cited here were removed with ADR-010. Do not quote these rows as
+> current harness evidence; the current deterministic harness proof is
+> `eval/results/multitenant-lab/` and the open live/cost items are GA-E3/E4/E7.
 
 | Metric | Value | Source |
 | --- | --- | --- |
@@ -102,22 +120,20 @@ marker + legacy fallback); regression test
 
 ## 4. Verification commands
 
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo deny check
-pnpm --dir frontend test
-pnpm --dir frontend build
-python eval/score.py --self-test
-python eval/agent_eval.py --self-test
-python eval/agent_lab.py --runs 3 --adaptive
-python eval/agent_lab.py --runs 3 --adaptive --live
-python eval/adversarial_lab.py
+```cmd
+scripts\prod-gate.cmd
 ```
 
+That gate runs `cargo fmt --all -- --check`, `cargo clippy --workspace
+--all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check`,
+frontend `tsc --noEmit`, `check-classes.mjs`, `vitest run`, `vite build`,
+the eval self-tests (`score.py`, `export_trace.py`, `agent_eval.py` plus
+`py_compile`) and the strict deterministic fixture score. Individual eval
+self-tests: `python eval/score.py --self-test`, `python eval/export_trace.py
+--self-test`, `python eval/agent_eval.py --self-test`.
+
 CI: `.github/workflows/ci.yml` (Rust checks, ADR-001 boundary) and
-`.github/workflows/desktop-ui.yml` (frontend, Tauri shell, both labs).
+`.github/workflows/desktop-ui.yml` (frontend, Tauri shell).
 
 ## 5. Key file map
 
@@ -130,7 +146,7 @@ CI: `.github/workflows/ci.yml` (Rust checks, ADR-001 boundary) and
 | Verifier authority | `crates/bugfound-engagement/src/verification.rs` |
 | Persistence & provenance | `crates/bugfound-store/src/lib.rs` |
 | Tauri shell & IPC | `crates/bugfound-app/src/lib.rs`, `crates/bugfound-desktop-core/src/{commands,dto,projection}.rs`, `frontend/` |
-| Evaluation & fixtures | `eval/agent_eval.py`, `eval/agent_lab.py`, `eval/adversarial_lab.py`, `eval/fixtures/agent/` |
+| Evaluation & fixtures | `eval/score.py`, `eval/export_trace.py`, `eval/agent_eval.py`, `eval/live/`, `eval/fixtures/mock-llm/`, `eval/fixtures/multitenant-lab/`, `eval/results/multitenant-lab/` |
 | Design docs | `docs/architecture/01_CURRENT_STATE_AUDIT.md` … `06_AGENT_EVALUATION_PLAN.md`, `docs/architecture/adr/ADR-V3-*` |
 | Desktop UI overhaul (Tauri decision) | `docs/adr/ADR-009-tauri-react-desktop-ui.md`, `docs/roadmap/DESKTOP_UI_OVERHAUL.md` |
 
@@ -144,13 +160,14 @@ CI: `.github/workflows/ci.yml` (Rust checks, ADR-001 boundary) and
 2. **Adversarial depth** — more attack classes (tool poisoning, replay,
    approval escalation) before treating M7/M8 as anything but fixture-local.
 3. **Live OOB depth** — the loopback collaborator admin API is wired into
-   `HttpOobOracle` with bearer admin auth; `collaborator start` mints an
-   `oob_proof.token` that the harness stores on the finding, and the oracle
-   matches the interaction record's exact `token` field. What remains is
-   paired-control coverage and broader oracle classes.
-4. **Additional oracles** — `state_delta`, `timing`, `browser_deferred` with
-   paired controls. Tokenless legacy OOB findings fail closed: OOB alone can
-   no longer promote them.
+   `HttpOobOracle` with bearer admin auth; an OOB token is minted, stored on the
+   finding, and matched against the exact interaction `token` field. What
+   remains is a real external collaborator run (GA-E3).
+4. **Additional oracles** — `state_delta` now has a deterministic confirm path
+   (`state_delta_probe` before/action/after captures plus paired-control and ROE
+   gates). `timing` and `browser_deferred` remain open proof gaps pending a
+   deterministic sample/threshold design and browser engine. Tokenless legacy
+   OOB findings fail closed: OOB alone can no longer promote them.
 5. **OS sandbox** — filesystem + egress isolation as an explicit lab opt-in;
    not implemented.
 6. **Parallel sessions** — deliberately out of V3 scope; not implemented.
@@ -158,12 +175,11 @@ CI: `.github/workflows/ci.yml` (Rust checks, ADR-001 boundary) and
    canonical scope JSON, locks are `v2:`-prefixed, and legacy v1 locks require
    an explicit `Runner::relock_session(id, "approve")` ruling instead of being
    silently accepted. Reproducers are in `runner_integration.rs`.
-8. **D17 retention scheduling** — config-driven retention is now wired:
+8. **D17 retention scheduling** — config-driven retention is wired:
    `storage.retention_days` (0 = disabled, max 36500) triggers a chain-guarded
-   audit/trace prune at desktop startup, and `bugfound prune --dry-run` previews
-   the same operation for the CLI. A recurring background scheduler (cron/TTL
-   worker) is still not implemented; pruning happens at process start or on
-   explicit CLI invocation.
+   audit/trace prune at desktop startup. The CLI `prune` command was removed with
+   ADR-010. A recurring background scheduler (cron/TTL worker) is still not
+   implemented; pruning happens at process start.
 
 **Schema note:** the store has migrated to schema v5 (atomic v4 migration plus
 the v5 OOB-token column and `session_oob_tokens` table). Earlier layers added
@@ -182,10 +198,10 @@ recorded and accepted rather than silently ignored:
 | ID | Exception | Accepted because / required follow-up |
 | --- | --- | --- |
 | GA-E1 | Clean-VM GUI smoke and binary signing not executed on this host | Release workflow produces draft artifacts + SHA-256; operator must smoke-test on a clean VM and sign before external distribution. |
-| GA-E2 | Docker Compose not validated (`docker` unavailable) | `docker-compose.yml` is deployment guidance; validate on a Docker host before container deployment. |
+| GA-E2 | Docker Compose/container path removed with ADR-010 | Desktop app is the only entry point; use host/VM isolation until a container packaging story returns. |
 | GA-E3 | Live OOB not executed against an external collaborator process | Loopback admin/API integration tests and mock-collaborator labs are green; run a real collaborator before relying on OOB as evidence. |
-| GA-E4 | Provider cost not measured (rates unavailable; configured 0) | `max_cost_usd` requires non-zero `cost_per_1k_*`; operator must set real rates and a ceiling before live use. |
-| GA-E5 | 8 RUSTSEC ignores remain (7 egui-only, 1 Tauri/proc-macro-error) | Signed risk acceptance: egui removal pending ADR-009 Phase 3 parity; proc-macro-error has no patch compatible with pinned Rust 1.90. Reopen at toolchain ≥1.92. |
+| GA-E4 | Provider cost not measured on a paid tariff (4 free-provider live runs only; rates 0) | `max_cost_usd` requires non-zero `cost_per_1k_*` and a real rate; operator must set real rates and a ceiling before paid live use. |
+| GA-E5 | 8 RUSTSEC ignores remain in `deny.toml` (7 legacy egui-stack entries, 1 Tauri proc-macro-error) | Signed risk acceptance through 2027-02-26; egui crate removal landed with ADR-010 but the ignore entries still need pruning after verifying the tree, and proc-macro-error has no patch compatible with pinned Rust 1.90. Reopen at toolchain ≥1.92. |
 | GA-E6 | OS sandbox and parallel sessions remain out of scope by design | Use container isolation; one engagement per DB/session. |
 | GA-E7 | M7/M8 live effectiveness and 10-run cost sweep not completed | Offline adversarial lab is 3/3 and live readiness is 3/3 for exit/report/token hygiene; re-measure M7/M8 with real rates before any effectiveness claim. |
 | GA-E8 | Production-copy DB migration drill and re-lock rehearsal not executed | Automated v4→v5 upgrade tests and goal-lock re-lock tests pass; run the `docs/RUNBOOK.md` drill on a backup copy before the first production engagement. |

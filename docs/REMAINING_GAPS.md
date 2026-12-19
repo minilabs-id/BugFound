@@ -9,6 +9,7 @@ sites in `PRODUCTION_PLAN.md` §3 when this document is read.
 | Area | Current state | What an operator does instead |
 | --- | --- | --- |
 | Browser engine | No DOM renderer or JavaScript engine. Browser adapters are external CLI adapters and are off by default. | Use `http_request`, `http_probe` and `dns_lookup` on in-scope assets. |
+| Timing oracle | `timing` and `browser_deferred` remain open proof gaps; `state_delta` is deterministic via `state_delta_probe` (before/action/after captures with distinct tool markers). | Treat timing/DOM-XSS claims as `needs-human-review`; record manual evidence outside auto-promotion. |
 | Distributed execution | Session state is local to one process. Claims, approvals and budgets are SQLite-backed; there is no cross-node placement or fencing. | Run one process on an isolated host. |
 | Submission | No code path sends a report to a platform, email or third party. | Review the local report and submit it manually. |
 | Performance benchmark | No latency, throughput or load measurement is shipped. | Record timings separately if needed. |
@@ -42,3 +43,5 @@ call site and test.
 | Scope prefixes | Engagement / policy / tools | Relative prefixes are anchored to the program apex before scope intersection. |
 | Path exclusions | Policy / tools | Path-scoped out-of-scope rules apply to the named path, not to the bare host. |
 | Oracle parity | Tools | `oracle_proof_gap` matches the confirm paths in the engagement verifier. |
+| State-delta oracle | Engagement / tools / store | `state_delta_probe` stores before/action/after captures for allowlisted tools; the verifier promotes only when markers are distinct, all exchanges are 2xx and the scrubbed state body changes, with paired-control and ROE gates still applied. |
+| Stale-work reconciliation | Desktop / core / store | Startup settles running sessions and stamps stale engagements `interrupted` without replaying side-effecting tools. |

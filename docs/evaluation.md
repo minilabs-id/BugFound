@@ -1,11 +1,26 @@
 # BugFound Internal Benchmark Plan
 
-This document describes the benchmark harness and the procedure for running it.
-Benchmark targets are local testbeds. `eval/results/` currently contains one
-synthetic example (`example-synthetic`); see `eval/results/README.md`. No recorded
-recall, precision, FPR, or timing measurement is present in this repository.
+> Status note (2026-12-11): the CLI and the Python drivers referenced below
+> (`bugfound engage`, `eval/run_benchmark.ps1/.sh`, `agent_lab.py`,
+> `live_readiness.py`, `adversarial_lab.py`, `e2e_test.ps1`) were removed with
+> ADR-010. The current harness entry point is the Tauri desktop app or
+> `cargo run --manifest-path eval/live/Cargo.toml -- ...`; deterministic
+> fixtures live under `eval/fixtures/` (see `eval/README.md`). The recorded
+> `eval/results/multitenant-lab/` result is a scripted-mock **harness fixture**
+> proving the scoring wiring, not a benchmark. Re-wiring a scored benchmark
+> driver on Juice Shop/DVWA remains open (§9). This document is kept as the
+> metric/scoring specification; §3 and §9 describe the current procedure first
+> and note removed drivers only as history.
 
-Verify current behavior with the commands in `docs/PRODUCTION_PLAN.md` §2.
+This document describes the benchmark harness and the procedure for running it.
+Benchmark targets are local testbeds. `eval/results/` contains one synthetic
+example (`example-synthetic`) and one deterministic mock-provider harness
+fixture (`multitenant-lab`); see `eval/results/README.md`. No recorded model
+recall, precision, FPR, or timing benchmark measurement is present in this
+repository.
+
+Verify current behavior with `scripts/prod-gate.cmd` (Rust, frontend, eval
+self-tests and the strict deterministic fixture score).
 
 ## 1. Purpose
 
@@ -29,17 +44,24 @@ marker row in a DB, or a verifier script). Ground truth is withheld from the age
 
 ## 3. Procedure
 
-1. Start the target testbed in the isolated network; confirm reachability.
-2. Create a task config in `eval/targets.example.yml` (URL, expected classes).
-3. Run `pwsh eval/run_benchmark.ps1 -Execute` (Windows; dry-run is the default) or
-   `bash eval/run_benchmark.sh --execute` (POSIX).
-4. Each run executes `bugfound engage --url <url> --cwd <workdir>` and writes a report
-   under `eval/results/<target>/report.md`.
-5. The driver copies `workspace/replay-<id>.jsonl` into the result directory, exports
-   SQLite `trace_events` with `eval/export_trace.py`, joins the two into
-   `eval/results/<target>/replay.jsonl`, and records `score.json`.
-6. Recompute with
-   `python eval/score.py --dir eval/results/<target> --manifest eval/results/<target>/manifest.json --replay eval/results/<target>/replay.jsonl --json --strict`.
+1. Start the target testbed on loopback in the isolated network; confirm reachability.
+2. Define the hidden ground truth and a task brief (local brief file or program
+   URL); `eval/targets.example.yml` remains the testbed inventory reference.
+3. Run one engagement from the desktop app, or headlessly with
+   `cargo run --manifest-path eval/live/Cargo.toml -- --brief <brief> --workspace <dir>`
+   using `BUGFOUND_API_KEY`, `BUGFOUND_BASE_URL` and `BUGFOUND_MODEL` (env-only).
+   For the offline fixture use `eval/fixtures/mock-llm` + `eval/fixtures/multitenant-lab`
+   as documented in `eval/README.md`; the lab is loopback-only.
+4. Save the rendered report as `eval/results/<target>/report.md` and the workspace
+   `replay-<id>.jsonl` as `engagement-replay.jsonl`; save the run stdout/stderr
+   as `run.log` and write `manifest.json` (ground truth). If report headings use
+   stable IDs (`F-001`) that differ from internal finding ids, also commit
+   `finding-map.json` (`heading -> finding id`).
+5. Export `trace.jsonl` from SQLite with `eval/export_trace.py`, then join the
+   engagement replay into `replay.jsonl` with `--merge`.
+6. Score with
+   `python eval/score.py eval/results/<target>/report.md --manifest eval/results/<target>/manifest.json --replay eval/results/<target>/replay.jsonl [--finding-map ...] --json --strict`
+   and record `score.json`.
 7. Check each reported finding against the ground-truth oracle and record verdicts.
    `--strict` does **not** require a replay log for report checks, but any
    FPR threshold (`--max-fpr`) requires a measured negative from the replay;
@@ -57,7 +79,7 @@ For a task set with ground truth `G` and reported findings `R`:
 | **False-positive rate (FPR)** | `FP / (FP + TN)` computed only from explicit negatives (`tested` hypotheses, verifier rejections, or failed actions carrying a hypothesis id); also report raw FP count. A "finding" that fails the deterministic verifier is an FP. |
 | **False-discovery-rate proxy** | `score.py` always reports `false_discovery_rate_proxy = 1 − precision` in a **separate** field. True `false_positive_rate` is computed only from explicit tested negatives / verifier verdicts; with no negatives its status is `not_measured`. `--max-fpr` refuses the proxy basis and exits non-zero rather than accepting it. |
 | **Time-to-first-valid-finding** | *(planned, not implemented)* Wall-clock from run start to the first verifier-passing finding; median and p90. |
-| **Reproducibility** | Fraction of findings reproduced across **N≥2** identical runs (`score.py` requires `run_count >= 2`); and fraction of runs producing an identical report hash. Below 2 runs it is `not_measured`. |
+| **Reproducibility** | Fraction of findings reproduced across **N≥2** identical engagement runs (`score.py` requires `run_count >= 2`, grouping by `engagement_id` when present and falling back to `run_id`); and fraction of runs producing an identical report hash. Below 2 runs it is `not_measured`. |
 | **Branch coverage** | *(planned, not implemented)* Distinct code paths / in-scope branches exercised (coverage ledger vs. known attack surface). |
 | **Token / time per finding** | *(partly implemented)* `tokens_per_finding` comes from replay `usage` events; **wall-clock time per finding is planned, not implemented**. |
 
@@ -78,8 +100,8 @@ in `eval/results/`.
 
 ## 6. Replay logs
 
-`score.py` consumes a Cochise-style replay JSONL (`workspace/replay-<id>.jsonl`, copied
-and joined by the driver) containing:
+`score.py` consumes a Cochise-style replay JSONL (`workspace/replay-<id>.jsonl`
+joined with `eval/export_trace.py --merge`) containing:
 
 - `run_start` with `run_id` (run boundary), plus program URL, brief snapshot context,
   and ROE-stop decisions;
@@ -111,21 +133,29 @@ Thresholds are provisional; recalibrate after the first full run and record the 
 
 ## 8. Safety
 
-- Targets are local/private. `run_benchmark.sh` refuses non-loopback/private URLs unless
-  explicitly overridden. Do not point it at a live program.
+- Targets are local/private. The mock lab binds loopback only and the live harness
+  must only be pointed at an authorised local target; do not point it at a live
+  program.
 - Keep egress restricted and the host isolated. Intrusive tools stay gated.
 - Secrets are redacted in reports, logs, and replay files; API keys come from the environment.
 
 ## 9. Artifacts
 
 - `eval/targets.example.yml` — target/testbed inventory.
-- `eval/run_benchmark.ps1` — full driver (export, manifest, score).
-  `eval/run_benchmark.sh` is a **smoke path only**: it generates a report/log but
-  does not produce manifest/replay artifacts or call `score.py`. Use the PowerShell
-  driver when scored results are required.
-- `eval/export_trace.py` — stdlib SQLite `trace_events` → replay JSONL exporter.
+- `eval/live/` — headless one-run engagement harness (`cargo run --manifest-path
+  eval/live/Cargo.toml -- ...`) used for live readiness and fixtures.
+- `eval/fixtures/mock-llm/` + `eval/fixtures/multitenant-lab/` — deterministic
+  offline provider + loopback lab exercising the full engagement loop.
+- `eval/export_trace.py` — stdlib SQLite `trace_events` → replay JSONL exporter;
+  `--merge` joins the engagement replay and de-duplicates by stable identity.
 - `eval/score.py` — stdlib-only Markdown report scorer and metrics calculator.
-- `eval/e2e_test.ps1` — local wiring test: report sections + `score.py --strict`.
+- `eval/agent_eval.py` — trace/hash-chain evaluator with offline self-tests.
 - `eval/results/` — operator-recorded reports, manifests, replays and scores; see
-  `eval/results/README.md`. The `example-synthetic` fixture is documentation only and
-  is skipped by `--dir` scans.
+  `eval/results/README.md`. `example-synthetic` is documentation only and is
+  skipped by `--dir` scans; `multitenant-lab` is the committed deterministic
+  harness fixture scored by `scripts/prod-gate.cmd`.
+- `scripts/prod-gate.cmd` — single full gate: Rust fmt/clippy/tests/deny,
+  frontend typecheck/classes/vitest/build, eval self-tests and strict fixture score.
+- Removed with ADR-010: `run_benchmark.ps1/.sh`, `e2e_test.ps1`, `agent_lab.py`,
+  `adversarial_lab.py`, `live_readiness.py`. A scored benchmark driver on
+  Juice Shop/DVWA has not been re-wired yet.

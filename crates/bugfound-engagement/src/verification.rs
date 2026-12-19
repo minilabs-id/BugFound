@@ -74,8 +74,13 @@ impl OracleOutcome {
     }
 
     /// Oracles that can currently promote a candidate from tool-captured bytes.
+    /// `state_delta` is deterministic (before/action/after tool captures with
+    /// distinct markers); `timing` and `browser_deferred` stay inconclusive.
     fn is_deterministic(self) -> bool {
-        matches!(self, Self::CanaryEcho | Self::Differential | Self::OobHit)
+        matches!(
+            self,
+            Self::CanaryEcho | Self::Differential | Self::StateDelta | Self::OobHit
+        )
     }
 }
 
@@ -508,9 +513,37 @@ mod tests {
     }
 
     #[test]
+    fn state_delta_with_passed_control_promotes() {
+        let verification = Verifier.decide(
+            OracleOutcome::StateDelta,
+            ControlOutcome::Passed,
+            "catalog-1",
+            "TLP:AMBER",
+            "before/after bodies differ",
+            &NoOob,
+            "unused",
+            true,
+        );
+        assert!(verification.is_proven());
+        assert_eq!(verification.oracle, "state_delta");
+
+        // A missing control still blocks promotion even for a deterministic oracle.
+        let missing = Verifier.decide(
+            OracleOutcome::StateDelta,
+            ControlOutcome::Missing,
+            "catalog-1",
+            "TLP:AMBER",
+            "",
+            &NoOob,
+            "unused",
+            true,
+        );
+        assert!(!missing.is_proven());
+    }
+
+    #[test]
     fn unavailable_oracles_stay_inconclusive() {
         for oracle in [
-            OracleOutcome::StateDelta,
             OracleOutcome::Timing,
             OracleOutcome::BrowserDeferred,
             OracleOutcome::Unavailable,

@@ -1747,6 +1747,11 @@ impl HttpRequestTool {
             build_response_repr(status, raw_headers, raw_body),
             canary.to_string(),
         );
+        // Opaque reference so `validate_finding` can see a tool capture exists
+        // without exposing the canary or the authoritative bytes. Verification
+        // still replays the stored capture; this string is advisory only.
+        let mut out = out;
+        out["capture_ref"] = json!(format!("bugfound-capture-{}", capture.sha256()));
         let mut structured = out.clone();
         structured["capture"] = capture.as_value();
         ToolResult {
@@ -2468,6 +2473,219 @@ impl Tool for ValidatePoCTool {
     }
 }
 
+/// Deterministic state-delta probe: capture the resource before, send the
+/// state-changing action, then capture the resource after. All three requests
+/// go through the scoped HTTP client (own tool-minted canary each) and the
+/// store persists them as role captures (`state_before`/`state_action`/
+/// `state_after`). The engagement verifier confirms `state_delta` only when
+/// the action succeeded and the before/after bodies differ after markers are
+/// scrubbed.
+pub struct StateDeltaProbeTool {
+    http: HttpRequestTool,
+}
+
+impl StateDeltaProbeTool {
+    pub fn new() -> Self {
+        Self::with_options(ToolOptions::default())
+    }
+
+    pub fn with_options(options: ToolOptions) -> Self {
+        Self {
+            http: HttpRequestTool::with_options(options),
+        }
+    }
+}
+
+impl Default for StateDeltaProbeTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl Tool for StateDeltaProbeTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "state_delta_probe".into(),
+            description: "Capture a state-changing proof as a before/action/after sequence through the scoped HTTP client: GET `before_url`, send the state-changing `action_url` (`action_method` POST/PUT/PATCH/DELETE with optional headers/body), then GET `after_url` (defaults to `before_url`). Each exchange is tool-captured with its own canary and recorded for `finding_id`; the verifier confirms a `state_delta` finding only when the action and both reads succeed and the before/after bodies differ after marker scrubbing. Requires network-write opt-in like validate_poc.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "finding_id": {"type":"string","description":"Id of the finding this state-delta proof belongs to"},
+                    "before_url": {"type":"string","description":"Absolute http/https URL of the resource before the action"},
+                    "before_headers": {"type":"object","additionalProperties":{"type":"string"}},
+                    "after_url": {"type":"string","description":"Resource URL to read after the action (defaults to before_url)"},
+                    "action_url": {"type":"string","description":"Absolute http/https URL of the state-changing request"},
+                    "action_method": {"type":"string","enum":["POST","PUT","PATCH","DELETE"],"default":"POST"},
+                    "action_headers": {"type":"object","additionalProperties":{"type":"string"}},
+                    "action_body": {"type":"string"}
+                },
+                "required": ["finding_id", "before_url", "action_url"]
+            }),
+            risk: "network-write".into(),
+        }
+    }
+
+    async fn run(&self, input: Value) -> Result<ToolResult> {
+        let Some(finding_id) = input
+            .get("finding_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(ToolResult {
+                ok: false,
+                output: "finding_id required".into(),
+                structured: Some(json!({"error": "finding_id required"})),
+            });
+        };
+        let Some(before_url) = input.get("before_url").and_then(Value::as_str) else {
+            return Ok(ToolResult {
+                ok: false,
+                output: "before_url required".into(),
+                structured: Some(json!({"error": "before_url required"})),
+            });
+        };
+        let Some(action_url) = input.get("action_url").and_then(Value::as_str) else {
+            return Ok(ToolResult {
+                ok: false,
+                output: "action_url required".into(),
+                structured: Some(json!({"error": "action_url required"})),
+            });
+        };
+        let after_url = input
+            .get("after_url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(before_url);
+        let action_method = input
+            .get("action_method")
+            .and_then(Value::as_str)
+            .unwrap_or("POST")
+            .to_ascii_uppercase();
+        if !matches!(action_method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+            return Ok(denial_result(
+                "unsupported_action_method",
+                json!({"method": action_method}),
+            ));
+        }
+        // Same opt-in gate as validate_poc/http_request: a state-changing
+        // action needs the operator's network-write opt-in (or an explicit
+        // allowed_methods entry).
+        let explicitly_allowed =
+            self.http
+                .options
+                .allowed_methods
+                .as_ref()
+                .is_some_and(|allowed| {
+                    allowed
+                        .iter()
+                        .any(|method| method.eq_ignore_ascii_case(&action_method))
+                });
+        if !explicitly_allowed && !self.http.options.allow_network_write {
+            return Ok(denial_result(
+                "method_requires_network_write",
+                json!({"method": action_method}),
+            ));
+        }
+
+        let read_request = |url: &str, headers_key: &str| {
+            let mut request = json!({"url": url, "method": "GET"});
+            if let Some(headers) = input.get(headers_key) {
+                request["headers"] = headers.clone();
+            }
+            request
+        };
+        let mut action_request = json!({"url": action_url, "method": action_method});
+        if let Some(headers) = input.get("action_headers") {
+            action_request["headers"] = headers.clone();
+        }
+        if let Some(body) = input.get("action_body").and_then(Value::as_str) {
+            action_request["body"] = json!(body);
+        }
+
+        let before = self
+            .http
+            .run(read_request(before_url, "before_headers"))
+            .await?;
+        let action = self.http.run(action_request).await?;
+        let after = self
+            .http
+            .run(read_request(after_url, "before_headers"))
+            .await?;
+
+        let status_of = |result: &ToolResult| -> u16 {
+            result
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("status"))
+                .and_then(Value::as_u64)
+                .and_then(|value| u16::try_from(value).ok())
+                .unwrap_or(0)
+        };
+        let capture_of = |result: &ToolResult| -> Option<Value> {
+            result
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("capture"))
+                .cloned()
+        };
+        let before_capture = capture_of(&before);
+        let action_capture = capture_of(&action);
+        let after_capture = capture_of(&after);
+        // Combined opaque reference for validate_finding preflight; it never
+        // exposes any canary or raw bytes.
+        let mut hasher = Sha256::new();
+        hasher.update(b"bugfound-state-delta-v1");
+        for capture in [&before_capture, &action_capture, &after_capture]
+            .into_iter()
+            .flatten()
+        {
+            for key in ["request", "response", "canary"] {
+                hasher.update(
+                    capture
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .as_bytes(),
+                );
+            }
+        }
+        let digest = format!("{:x}", hasher.finalize());
+        let (before_status, action_status, after_status) =
+            (status_of(&before), status_of(&action), status_of(&after));
+        let ok = before.ok && action.ok && after.ok;
+        let mut structured = json!({
+            "advisory": true,
+            "finding_id": finding_id,
+            "before_status": before_status,
+            "action_status": action_status,
+            "after_status": after_status,
+            "capture_ref": format!("bugfound-capture-{digest}"),
+        });
+        let mut captures = serde_json::Map::new();
+        for (key, capture) in [
+            ("before", before_capture),
+            ("action", action_capture),
+            ("after", after_capture),
+        ] {
+            if let Some(capture) = capture {
+                captures.insert(key.to_string(), capture);
+            }
+        }
+        if !captures.is_empty() {
+            structured["state_capture"] = Value::Object(captures);
+        }
+        let output = format!(
+            "State-delta probe for finding {finding_id}: before={before_status}, action={action_status}, after={after_status}. Captures recorded; independent verification required."
+        );
+        Ok(ToolResult {
+            ok,
+            output: truncate(&output),
+            structured: Some(structured),
+        })
+    }
+}
+
 pub struct DnsLookupTool {
     timeout_ms: u64,
     options: ToolOptions,
@@ -2709,13 +2927,12 @@ fn is_known_oracle(oracle: &str) -> bool {
 }
 
 /// Proof the deterministic verifier still needs for an oracle class.
-/// `canary_echo` and `differential` both have authoritative confirm paths in
-/// `bugfound-engagement::verify_candidate`; every other class stays an open
-/// proof gap. Keep this in sync with the verifier, not with older docs.
+/// `canary_echo`, `differential` and `state_delta` have authoritative confirm
+/// paths in `bugfound-engagement::verify_candidate`; every other class stays an
+/// open proof gap. Keep this in sync with the verifier, not with older docs.
 fn oracle_proof_gap(oracle: &str) -> Option<&'static str> {
     match oracle {
-        "canary_echo" | "differential" => None,
-        "state_delta" => Some("pre/post state snapshot plus a reset recipe"),
+        "canary_echo" | "differential" | "state_delta" => None,
         "timing" => Some("repeated timing samples with baseline and noise threshold"),
         "oob_hit" => Some("external DNS/HTTP listener hit bound to the canary"),
         "browser_deferred" => Some("browser-executed DOM or artifact proof"),
@@ -2866,11 +3083,11 @@ fn finding_input_properties() -> Value {
         "severity_change_conditions":{"type":"string","description":"Concrete conditions that would raise or lower the severity."},
         "oracle_type":{
             "type":"string","enum":ORACLE_TYPES,
-            "description":"Oracle that matches the captures actually produced; only canary_echo can be auto-confirmed.",
+            "description":"Oracle that matches the captures actually produced; only classes with a deterministic confirm path (canary_echo, differential, state_delta) can be auto-confirmed.",
             "x-enumDescriptions":{
                 "canary_echo":"Tool-minted canary reflected in a 2xx tool-captured response.",
                 "differential":"Cross-owner differential capture with positive and negative ownership controls.",
-                "state_delta":"Pre/post state snapshot plus a reset recipe.",
+                "state_delta":"Pre/post state captures around a successful action, produced by state_delta_probe.",
                 "timing":"Repeated timing samples with baseline and noise threshold.",
                 "oob_hit":"External DNS/HTTP listener hit bound to the canary.",
                 "browser_deferred":"Browser-executed DOM or artifact proof."
@@ -2958,7 +3175,7 @@ impl Tool for ValidateFindingTool {
         let properties = finding_input_properties();
         ToolSpec {
             name: "validate_finding".into(),
-            description: r#"Local CONTRACT pre-flight before calling save_finding (not authoritative evidence validation). No network, no writes, and no store lookup: capture references are self-reported, and this tool never persists a finding or sets a validation status. Authoritative verification is verify_findings, which replays tool-captured bytes. Supply the same object you would pass to save_finding (plus an optional finding_id for correlation). All five falsification fields must be non-empty strings and oracle_type must match the captures you produced; canary_echo and differential are the auto-confirmable classes. The canary is tool-minted and never shown to you - do not guess it, and any token found in the candidate is redacted to <redacted-canary> in the result. Returns {"ok":true,"ready":bool,"missing_fields":[...],"declared_oracle":...,"missing_evidence":[...],"falsified":bool,"reasons":[...]}; when fields are missing the {"error":"falsification_incomplete","paths":[...]} shape matches save_finding exactly."#.into(),
+            description: r#"Local CONTRACT pre-flight before calling save_finding (not authoritative evidence validation). No network, no writes, and no store lookup: capture references are self-reported, and this tool never persists a finding or sets a validation status. Authoritative verification is verify_findings, which replays tool-captured bytes. Supply the same object you would pass to save_finding (plus an optional finding_id for correlation). All five falsification fields must be non-empty strings and oracle_type must match the captures you produced; canary_echo, differential and state_delta are the auto-confirmable classes (state_delta requires a state_delta_probe capture). The canary is tool-minted and never shown to you - do not guess it, and any token found in the candidate is redacted to <redacted-canary> in the result. Returns {"ok":true,"ready":bool,"missing_fields":[...],"declared_oracle":...,"missing_evidence":[...],"falsified":bool,"reasons":[...]}; when fields are missing the {"error":"falsification_incomplete","paths":[...]} shape matches save_finding exactly."#.into(),
             // No schema-level requirements: fields are enforced in `run` so the
             // model receives the same structured error it would get from save.
             input_schema: json!({"type":"object","properties":properties,"required":[]}),
@@ -2977,9 +3194,12 @@ impl Tool for ValidateFindingTool {
         } else {
             match oracle_proof_gap(oracle) {
                 Some(gap) => vec![gap.to_string()],
-                None if !has_capture_reference(&canonical) => {
-                    vec!["tool-canary reflection in a 2xx response".to_string()]
-                }
+                None if !has_capture_reference(&canonical) => vec![match oracle {
+                    "state_delta" => {
+                        "state_delta_probe capture reference (capture_ref)".to_string()
+                    }
+                    _ => "tool-canary reflection in a 2xx response".to_string(),
+                }],
                 None => Vec::new(),
             }
         };
@@ -4979,6 +5199,7 @@ pub fn try_default_registry_with_options(
     reg.register(Arc::new(SaveArtifactTool::new(cwd)?));
     reg.register(Arc::new(EchoTool));
     reg.register(Arc::new(ValidatePoCTool::with_options(options.clone())));
+    reg.register(Arc::new(StateDeltaProbeTool::with_options(options.clone())));
     if options.enable_external_tools {
         reg.register(Arc::new(PipelineTool::from_filtered_registry(
             reg.clone(),
@@ -8822,6 +9043,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_request_exposes_capture_ref_for_validate_finding() {
+        let (url, server) = serve_once("hello".to_string()).await;
+        let tool = HttpRequestTool::with_options(local_tool_options());
+        let result = tool.run(json!({"url": url})).await.unwrap();
+        assert!(result.ok);
+        let data = result.structured.unwrap();
+        let capture_ref = data["capture_ref"]
+            .as_str()
+            .expect("http_request must expose capture_ref")
+            .to_string();
+        assert!(capture_ref.starts_with("bugfound-capture-"));
+        assert!(
+            result.output.contains(&capture_ref),
+            "the model-visible output must carry the capture reference"
+        );
+        let canary = data["capture"]["canary"].as_str().unwrap().to_string();
+        assert!(
+            !result.output.contains(&canary),
+            "capture_ref must not leak the canary"
+        );
+        server.await.unwrap();
+
+        let candidate = json!({
+            "title":"t","severity":"high","description":"d",
+            "counterevidence":"control",
+            "confidence":"medium",
+            "confidence_rationale":"rationale",
+            "severity_change_conditions":"conditions",
+            "oracle_type":"canary_echo",
+            "capture": capture_ref
+        });
+        let structured = ValidateFindingTool
+            .run(candidate)
+            .await
+            .unwrap()
+            .structured
+            .unwrap();
+        assert_eq!(structured["ready"], json!(true), "{structured}");
+        assert_eq!(structured["missing_evidence"], json!([]));
+    }
+
+    async fn serve_state_delta_three() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for index in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let body = match index {
+                    0 => "notes: []",
+                    1 => "created",
+                    _ => "notes: [hello]",
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn state_delta_probe_requires_opt_in_and_captures_three_exchanges() {
+        // Without the network-write opt-in the tool refuses before any I/O.
+        let gated = StateDeltaProbeTool::with_options(local_tool_options());
+        let denied = gated
+            .run(json!({
+                "finding_id": "f-state",
+                "before_url": "http://127.0.0.1:1/notes",
+                "action_url": "http://127.0.0.1:1/notes"
+            }))
+            .await
+            .unwrap();
+        assert!(!denied.ok);
+        assert_eq!(
+            denied.structured.unwrap()["error"],
+            json!("method_requires_network_write")
+        );
+
+        let (base, server) = serve_state_delta_three().await;
+        let options = ToolOptions {
+            allow_network_write: true,
+            ..local_tool_options()
+        };
+        let tool = StateDeltaProbeTool::with_options(options);
+        let result = tool
+            .run(json!({
+                "finding_id": "f-state",
+                "before_url": format!("{base}/notes"),
+                "action_url": format!("{base}/notes"),
+                "action_method": "POST",
+                "action_body": "hello"
+            }))
+            .await
+            .unwrap();
+        assert!(result.ok, "{}", result.output);
+        let structured = result.structured.unwrap();
+        assert_eq!(structured["before_status"], json!(200));
+        assert_eq!(structured["action_status"], json!(200));
+        assert_eq!(structured["after_status"], json!(200));
+        let state = structured["state_capture"]
+            .as_object()
+            .expect("state captures");
+        for key in ["before", "action", "after"] {
+            let capture = &state[key];
+            assert!(
+                capture["request"]
+                    .as_str()
+                    .unwrap()
+                    .contains("X-BugFound-Canary"),
+                "capture {key} must carry the tool canary header"
+            );
+            assert!(!capture["canary"].as_str().unwrap().is_empty());
+        }
+        assert_ne!(state["before"]["canary"], state["action"]["canary"]);
+        assert_ne!(state["action"]["canary"], state["after"]["canary"]);
+        let capture_ref = structured["capture_ref"].as_str().unwrap();
+        assert!(capture_ref.starts_with("bugfound-capture-"));
+        assert_eq!(capture_ref.len(), "bugfound-capture-".len() + 64);
+        assert!(!result
+            .output
+            .contains(state["before"]["canary"].as_str().unwrap()));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn http_body_is_capped_when_streamed() {
         let (url, server) = serve_once("x".repeat(64 * 1024)).await;
         let tool = HttpRequestTool::with_options(local_tool_options());
@@ -11067,11 +11443,11 @@ async fn validate_finding_reports_oracle_evidence_gaps() {
 
 #[test]
 fn oracle_proof_gap_matches_verifier_capability() {
-    // Mirrors engagement::verify_candidate: these two classes have an
+    // Mirrors engagement::verify_candidate: these three classes have an
     // authoritative confirm path, all others are still proof gaps.
     assert!(oracle_proof_gap("canary_echo").is_none());
     assert!(oracle_proof_gap("differential").is_none());
-    assert!(oracle_proof_gap("state_delta").is_some());
+    assert!(oracle_proof_gap("state_delta").is_none());
     assert!(oracle_proof_gap("timing").is_some());
     assert!(oracle_proof_gap("oob_hit").is_some());
     assert!(oracle_proof_gap("browser_deferred").is_some());

@@ -5,36 +5,21 @@ import type { ApprovalSummary, SessionSummary } from "../../lib/types";
 interface Props {
   sessions: SessionSummary[];
   activeSession: string | null;
+  runningSessionId: string | null;
   approvals: ApprovalSummary[];
   pendingDelete: string | null;
   creatingSession: boolean;
-  open: boolean;
   onSelect: (id: string) => void;
   onNew: () => void;
   onDelete: (id: string) => void;
   onCancelDelete: () => void;
   onSettings: () => void;
-  onToggleSidebar: () => void;
-}
-
-function shortDate(value: string | null): string {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  const now = new Date();
-  const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate();
-  if (sameDay) {
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-  }
-  return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
 export function Sidebar({
   sessions,
   activeSession,
+  runningSessionId,
   approvals,
   pendingDelete,
   creatingSession,
@@ -43,9 +28,9 @@ export function Sidebar({
   onDelete,
   onCancelDelete,
   onSettings,
-  onToggleSidebar,
 }: Props) {
   const [query, setQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
 
   const pendingBySession = useMemo(() => {
     const counts = new Map<string, number>();
@@ -66,135 +51,152 @@ export function Sidebar({
     );
   }, [query, sessions]);
 
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setQuery("");
+  };
+
   return (
     <aside className="sidebar" aria-label="Sessions">
-      <div className="sidebar-top">
-        <div className="brand">
-          <span className="brand-mark"><Icon name="brand" size={18} /></span>
-          <span className="brand-name">BugFound</span>
+      <div className="sidebar-brand-row">
+        <div className="sidebar-brand">
+          <span className="sidebar-brand-logo">
+            <Icon name="brand" size={20} />
+          </span>
+          <span className="sidebar-brand-name">BugFound</span>
         </div>
-        <button
-          type="button"
-          className="icon-button ghost"
-          title="Hide sidebar (Ctrl+B)"
-          aria-label="Hide sidebar"
-          onClick={onToggleSidebar}
-        >
-          <Icon name="sessions" size={15} />
-        </button>
       </div>
 
-      <button className="new-session" type="button" onClick={onNew} disabled={creatingSession}>
-        <Icon name="plus" size={15} />
-        <span>New session</span>
-      </button>
-
-      <div className="sidebar-search">
-        <Icon name="search" size={13} className="sidebar-search-icon" />
-        <input
-          type="text"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search sessions"
-          aria-label="Search sessions"
-        />
-        {query && (
+      <div className="sb-head">
+        <span className="sb-head-label">Sessions</span>
+        <div className="sb-head-actions">
           <button
             type="button"
-            className="icon-button ghost sidebar-search-clear"
-            aria-label="Clear filter"
-            onClick={() => setQuery("")}
+            className="icon-button ghost sb-head-icon-btn"
+            title="New session (Ctrl+N)"
+            aria-label="New session"
+            onClick={onNew}
+            disabled={creatingSession}
           >
-            <Icon name="close" size={12} />
+            <Icon name="plus" size={15} />
           </button>
-        )}
+          <button
+            type="button"
+            className="icon-button ghost sb-head-icon-btn"
+            title={searchOpen ? "Close search" : "Search sessions"}
+            aria-label={searchOpen ? "Close search" : "Search sessions"}
+            aria-expanded={searchOpen}
+            onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
+          >
+            <Icon name="search" size={14} />
+          </button>
+        </div>
       </div>
 
-      <div className="sidebar-scroll">
-        <div className="sidebar-group">
-          {filteredSessions.length ? (
-            <ul className="session-list">
-              {filteredSessions.map((session) => {
-                const selected = session.id === activeSession;
-                const pendingCount = pendingBySession.get(session.id) ?? 0;
-                const dateLabel = shortDate(session.updatedAt ?? session.createdAt);
-                const metaParts = dateLabel;
-                return (
-                  <li className="session-row" key={session.id}>
-                    <button
-                      type="button"
-                      className={`session-item${selected ? " is-selected" : ""}`}
-                      aria-current={selected ? "true" : undefined}
-                      onClick={() => onSelect(session.id)}
-                      title={session.title}
+      {searchOpen && (
+        <div className="sb-search-wrap">
+          <Icon name="search" size={13} className="sb-search-icon" />
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search sessions"
+            aria-label="Search sessions"
+            autoFocus
+          />
+          {query && (
+            <button
+              type="button"
+              className="icon-button ghost sb-search-clear"
+              aria-label="Clear search"
+              onClick={() => setQuery("")}
+            >
+              <Icon name="close" size={12} />
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="sb-scroll">
+        {filteredSessions.length ? (
+          <ul className="sb-sessions">
+            {filteredSessions.map((session) => {
+              const selected = session.id === activeSession;
+              const running = session.id === runningSessionId;
+              const pendingCount = pendingBySession.get(session.id) ?? 0;
+              return (
+                <li
+                  className={`sb-sess-item${selected ? " active" : ""}${running ? " is-running" : ""}`}
+                  key={session.id}
+                >
+                  {pendingDelete === session.id ? (
+                    <div
+                      className="sb-sess-confirm"
+                      role="group"
+                      aria-label={`Confirm deleting ${session.title}`}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.stopPropagation();
+                          onCancelDelete();
+                        }
+                      }}
                     >
-                      <span className="session-item-text">
-                        <span className="session-title">{session.title}</span>
-                        {metaParts && <span className="session-sub">{metaParts}</span>}
-                      </span>
-                      {pendingCount > 0 && (
-                        <span
-                          className="session-attention-count"
-                          title={`${pendingCount} pending approval${pendingCount > 1 ? "s" : ""}`}
-                          aria-label={`${pendingCount} pending approval${pendingCount > 1 ? "s" : ""}`}
-                        >
-                          {pendingCount}
-                        </span>
-                      )}
-                    </button>
-                    {pendingDelete === session.id ? (
-                      <span
-                        className="session-confirm"
-                        role="group"
-                        aria-label={`Confirm deleting ${session.title}`}
-                        onKeyDown={(event) => {
-                          if (event.key === "Escape") {
-                            event.stopPropagation();
-                            onCancelDelete();
-                          }
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className="button small"
-                          autoFocus
-                          onClick={onCancelDelete}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          className="button small danger"
-                          onClick={() => onDelete(session.id)}
-                        >
-                          Delete
-                        </button>
-                      </span>
-                    ) : (
+                      <span className="sb-sess-confirm-label">Delete this session?</span>
+                      <button type="button" className="button small" autoFocus onClick={onCancelDelete}>
+                        Cancel
+                      </button>
                       <button
                         type="button"
-                        className="icon-button ghost session-delete"
+                        className="button small danger"
+                        onClick={() => onDelete(session.id)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="sb-sess-open"
+                        aria-current={selected ? "true" : undefined}
+                        onClick={() => onSelect(session.id)}
+                        title={session.title}
+                      >
+                        <span className="sb-sess-title">{session.title}</span>
+                        {pendingCount > 0 && (
+                          <span
+                            className="sb-sess-pending"
+                            title={`${pendingCount} pending approval${pendingCount > 1 ? "s" : ""}`}
+                          >
+                            <Icon name="alert" size={11} />
+                            {pendingCount}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-button ghost sb-sess-delete"
                         title="Delete session"
                         aria-label={`Delete ${session.title}`}
                         onClick={() => onDelete(session.id)}
                       >
                         <Icon name="trash" size={13} />
                       </button>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
-            <p className="sidebar-empty">
-              {query.trim() ? "No matching sessions." : "No sessions yet."}
-            </p>
-          )}
-        </div>
+                    </>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+          <p className="sidebar-empty">
+            {query.trim() ? "No matching sessions." : "No sessions yet. Start one from the composer."}
+          </p>
+        )}
       </div>
 
       <div className="sidebar-footer">
-        <button className="nav-button" type="button" onClick={onSettings}>
+        <button type="button" className="sb-settings-btn" onClick={onSettings}>
           <Icon name="settings" size={15} />
           <span>Settings</span>
         </button>

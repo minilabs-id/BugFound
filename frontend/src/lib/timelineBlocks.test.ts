@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildTimelineTurns,
   formatMessageTime,
   groupTimelineItems,
   isNearBottom,
   parseMarkdownBlocks,
+  turnDurationMs,
 } from "./timelineBlocks";
 import type { TimelineItem } from "./types";
 
@@ -15,13 +17,10 @@ const SAMPLE_ITEMS: TimelineItem[] = [
 ];
 
 describe("timelineBlocks helpers", () => {
-  it("hides activity items in normal mode and groups consecutive ones in verbose mode", () => {
-    const normal = groupTimelineItems(SAMPLE_ITEMS, "normal");
-    expect(normal.map((b) => b.type)).toEqual(["message", "message"]);
-
-    const verbose = groupTimelineItems(SAMPLE_ITEMS, "verbose");
-    expect(verbose.map((b) => b.type)).toEqual(["message", "activity-group", "message"]);
-    const group = verbose[1];
+  it("always groups consecutive activity items into one collapsible strip", () => {
+    const blocks = groupTimelineItems(SAMPLE_ITEMS);
+    expect(blocks.map((b) => b.type)).toEqual(["message", "activity-group", "message"]);
+    const group = blocks[1];
     expect(group.type).toBe("activity-group");
     if (group.type === "activity-group") {
       expect(group.items).toHaveLength(2);
@@ -30,17 +29,53 @@ describe("timelineBlocks helpers", () => {
     }
   });
 
-  it("omits internal system messages in both normal and verbose modes", () => {
+  it("omits internal system messages", () => {
     const withSystem: TimelineItem[] = [
       { id: "sys1", kind: "system", role: "system", text: "Internal system prompt", ts: null, meta: null },
       ...SAMPLE_ITEMS,
     ];
-    expect(groupTimelineItems(withSystem, "normal").map((b) => b.id)).toEqual(["m1", "m2"]);
-    expect(groupTimelineItems(withSystem, "verbose").map((b) => b.id)).toEqual([
+    expect(groupTimelineItems(withSystem).map((b) => b.id)).toEqual([
       "m1",
       "act-group-a1",
       "m2",
     ]);
+  });
+
+  it("splits blocks into turns at user prompts", () => {
+    const blocks = groupTimelineItems([
+      ...SAMPLE_ITEMS,
+      { id: "m3", kind: "user", role: "user", text: "Re-test with another id", ts: null, meta: null },
+      { id: "m4", kind: "assistant", role: "assistant", text: "Confirmed.", ts: null, meta: null },
+    ]);
+    const turns = buildTimelineTurns(blocks);
+    expect(turns).toHaveLength(2);
+    expect(turns[0]?.prompt?.id).toBe("m1");
+    expect(turns[0]?.blocks.map((b) => b.id)).toEqual(["act-group-a1", "m2"]);
+    expect(turns[1]?.prompt?.id).toBe("m3");
+    expect(turns[1]?.blocks.map((b) => b.id)).toEqual(["m4"]);
+  });
+
+  it("computes a turn duration from its first to last timestamped item", () => {
+    const turns = buildTimelineTurns(groupTimelineItems(SAMPLE_ITEMS));
+    expect(turnDurationMs(turns[0]!)).toBe(8 * 60 * 1000 + 6 * 1000);
+    expect(
+      turnDurationMs({
+        id: "turn-empty",
+        prompt: null,
+        blocks: [],
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps leading assistant output in an unprompted turn", () => {
+    const turns = buildTimelineTurns(
+      groupTimelineItems([
+        { id: "lead", kind: "assistant", role: "assistant", text: "Resumed output.", ts: null, meta: null },
+      ]),
+    );
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.prompt).toBeNull();
+    expect(turns[0]?.blocks).toHaveLength(1);
   });
 
   it("parses fenced code blocks, headings, lists, blockquotes, and paragraphs", () => {

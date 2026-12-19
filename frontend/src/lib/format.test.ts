@@ -5,8 +5,8 @@ import {
   formatBudget,
   formatCompactCount,
   formatCount,
+  formatElapsed,
   parseBudgetInput,
-  shouldShowInspector,
 } from "./format";
 
 describe("format helpers", () => {
@@ -52,11 +52,11 @@ describe("format helpers", () => {
     );
   });
 
-  it("auto-hides Inspector on empty sessions unless manually overridden", () => {
-    expect(shouldShowInspector({ railOpen: true, hasActivity: false, manualOverride: null })).toBe(false);
-    expect(shouldShowInspector({ railOpen: true, hasActivity: true, manualOverride: null })).toBe(true);
-    expect(shouldShowInspector({ railOpen: false, hasActivity: true, manualOverride: null })).toBe(false);
-    expect(shouldShowInspector({ railOpen: true, hasActivity: false, manualOverride: true })).toBe(true);
-    expect(shouldShowInspector({ railOpen: true, hasActivity: true, manualOverride: false })).toBe(false);
+  it("formats elapsed turn time without flicker", () => {
+    expect(formatElapsed(0)).toBe("00:00");
+    expect(formatElapsed(59_400)).toBe("00:59");
+    expect(formatElapsed(61_000)).toBe("01:01");
+    expect(formatElapsed(3_661_000)).toBe("1:01:01");
+    expect(formatElapsed(-50)).toBe("00:00");
   });
 });

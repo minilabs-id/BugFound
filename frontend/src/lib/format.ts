@@ -54,6 +54,18 @@ export function formatCompactCount(value: number): string {
 
 export type BudgetTone = "normal" | "warn" | "danger";
 
+/** Formats a running-turn duration the way Minicode does: MM:SS, or H:MM:SS past an hour. */
+export function formatElapsed(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
 /** Returns subtle warning/danger tone when session usage nears its configured ceiling. */
 export function budgetTone(used: number, max: number): BudgetTone {
   if (max <= 0) return "normal";
@@ -63,16 +75,4 @@ export function budgetTone(used: number, max: number): BudgetTone {
   return "normal";
 }
 
-/**
- * Determines whether the right Inspector rail should be visible.
- * Empty sessions hide the rail automatically unless the operator explicitly opened it.
- */
-export function shouldShowInspector(params: {
-  railOpen: boolean;
-  hasActivity: boolean;
-  manualOverride: boolean | null;
-}): boolean {
-  if (params.manualOverride !== null) return params.manualOverride;
-  return params.railOpen && params.hasActivity;
-}
 

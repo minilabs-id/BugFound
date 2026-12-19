@@ -50,6 +50,35 @@
   --ease: ease-out;
 
   --backdrop: rgba(10, 9, 8, 0.66);
-  --sidebar-width: 264px;
-  --content-max: 860px;
+  --sidebar-width: 292px;
+  --content-max: 940px;
+}
+
+@keyframes soft-pop {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes soft-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes running-shimmer-sweep {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: -220px 0;
+  }
 }

@@ -1,5 +1,4 @@
 import type { TimelineItem } from "./types";
-import type { ViewMode } from "../state/uiStore";
 import { isToolFailureText } from "./runtimeEvents";
 
 export interface ActivityGroupBlock {
@@ -18,6 +17,13 @@ export interface MessageBlock {
 }
 
 export type TimelineBlock = ActivityGroupBlock | MessageBlock;
+
+/** One conversation turn: an optional user prompt followed by activity + replies. */
+export interface TimelineTurn {
+  id: string;
+  prompt: MessageBlock | null;
+  blocks: TimelineBlock[];
+}
 
 export type MarkdownBlock =
   | { type: "code"; lang: string; content: string }
@@ -58,11 +64,11 @@ function formatTimeRange(items: TimelineItem[]): string | null {
 }
 
 /**
- * Transforms raw TimelineItem[] into conversation blocks:
- * - In "normal" mode, activity items are hidden.
- * - In "verbose" mode, consecutive activity items are grouped into one compact collapsible block.
+ * Transforms raw TimelineItem[] into conversation blocks. Consecutive activity
+ * items collapse into one compact strip chip (Minicode-style) that expands on
+ * demand; internal system messages are always omitted.
  */
-export function groupTimelineItems(items: TimelineItem[], viewMode: ViewMode): TimelineBlock[] {
+export function groupTimelineItems(items: TimelineItem[]): TimelineBlock[] {
   const blocks: TimelineBlock[] = [];
   let activityBuffer: TimelineItem[] = [];
 
@@ -88,9 +94,7 @@ export function groupTimelineItems(items: TimelineItem[], viewMode: ViewMode): T
       continue;
     }
     if (item.kind === "activity") {
-      if (viewMode === "verbose") {
-        activityBuffer.push(item);
-      }
+      activityBuffer.push(item);
       continue;
     }
     flushActivities();
@@ -104,6 +108,52 @@ export function groupTimelineItems(items: TimelineItem[], viewMode: ViewMode): T
 
   flushActivities();
   return blocks;
+}
+
+/**
+ * Splits flat blocks into turns at each user message so the transcript can
+ * render prompt, activity strip, reply, and turn footer as one unit.
+ */
+export function buildTimelineTurns(blocks: TimelineBlock[]): TimelineTurn[] {
+  const turns: TimelineTurn[] = [];
+  let current: TimelineTurn | null = null;
+
+  for (const block of blocks) {
+    const isUserPrompt =
+      block.type === "message" && !block.isToolFailure && block.item.kind === "user";
+    if (isUserPrompt) {
+      current = { id: `turn-${block.id}`, prompt: block, blocks: [] };
+      turns.push(current);
+      continue;
+    }
+    if (!current) {
+      current = { id: `turn-lead-${turns.length}`, prompt: null, blocks: [] };
+      turns.push(current);
+    }
+    current.blocks.push(block);
+  }
+
+  return turns;
+}
+
+/** Wall-clock duration of one turn, from its first to its last timestamped item. */
+export function turnDurationMs(turn: TimelineTurn): number | null {
+  const stamps: string[] = [];
+  if (turn.prompt?.item.ts) stamps.push(turn.prompt.item.ts);
+  for (const block of turn.blocks) {
+    if (block.type === "message") {
+      if (block.item.ts) stamps.push(block.item.ts);
+    } else {
+      for (const item of block.items) {
+        if (item.ts) stamps.push(item.ts);
+      }
+    }
+  }
+  const times = stamps.map((stamp) => Date.parse(stamp)).filter(Number.isFinite);
+  if (times.length < 2) return null;
+  const first = times[0];
+  const last = times[times.length - 1];
+  return last >= first ? last - first : null;
 }
 
 /**

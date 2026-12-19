@@ -39,6 +39,15 @@ interface Props {
 
 const ALL_METHODS = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
 
+const PHASE_OPTIONS: { value: HarnessPhase; label: string }[] = [
+  { value: "intake", label: "Intake — reading brief" },
+  { value: "recon", label: "Recon — mapping surface" },
+  { value: "mapping", label: "Mapping — attack surface" },
+  { value: "hypothesis", label: "Hypothesis — candidate bugs" },
+  { value: "verification", label: "Verification — proving impact" },
+  { value: "reporting", label: "Reporting — writing findings" },
+];
+
 function parseLines(raw: string): string[] {
   return raw
     .split(/[\n,]/)
@@ -362,6 +371,14 @@ export function WorkspaceDrawer({
   if (!open) return null;
 
   const isLocked = profile?.scopeStatus === "locked";
+  const inScopeCount = parseLines(inScopeText).length;
+  const outOfScopeCount = parseLines(outOfScopeText).length;
+  const allowedMethodCount = allowedMethods.length;
+  const maxRpsValue = Math.max(1, Math.min(30, Number(maxRps) || 5));
+  const displayName = programName.trim() || "Untitled engagement";
+  const displayTarget =
+    programUrl.trim() ||
+    (sessionId ? `Session ${sessionId.slice(0, 8)}` : "No session yet — save or chat to start");
 
   return (
     <>
@@ -374,22 +391,77 @@ export function WorkspaceDrawer({
         className="workspace-drawer"
         aria-label="Bug bounty workspace drawer"
       >
-        <header className="workspace-drawer-header">
-          <div className="workspace-drawer-heading">
-            <h2>Workspace</h2>
-            <span className="workspace-drawer-meta mono tabular">
-              {isLocked ? "Scope locked" : "Scope unlocked"} · {profile?.tlpLabel ?? "TLP:RED"}
-            </span>
+        <header className="workspace-drawer-hero">
+          <div className="drawer-hero-top">
+            <div className="drawer-hero-heading">
+              <span className="drawer-hero-eyebrow">Engagement workspace</span>
+              <h2>{displayName}</h2>
+              <span className="drawer-hero-target mono" title={displayTarget}>
+                {displayTarget}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="icon-button ghost"
+              aria-label="Close drawer"
+              title="Close (Esc)"
+              onClick={onClose}
+            >
+              <Icon name="close" size={16} />
+            </button>
           </div>
-          <button
-            type="button"
-            className="icon-button ghost"
-            aria-label="Close drawer"
-            title="Close (Esc)"
-            onClick={onClose}
-          >
-            <Icon name="close" size={16} />
-          </button>
+
+          <div className="drawer-hero-badges">
+            <span className={`drawer-status-badge${isLocked ? " is-locked" : ""}`}>
+              <Icon name={isLocked ? "lock" : "unlock"} size={11} />
+              {isLocked ? "Scope locked" : "Scope unlocked"}
+            </span>
+            <span className="drawer-hero-badge mono">{profile?.tlpLabel ?? "TLP:RED"}</span>
+            <span className="drawer-hero-badge mono">{phase}</span>
+            {outOfScopeCount > 0 && (
+              <span className="drawer-hero-badge mono">{outOfScopeCount} excluded</span>
+            )}
+          </div>
+
+          <div className="drawer-metrics" role="group" aria-label="Engagement summary">
+            <button
+              type="button"
+              className={`drawer-metric${tab === "scope" ? " is-active" : ""}`}
+              onClick={() => onTabChange("scope")}
+              title="Open Scope & ROE"
+            >
+              <span className="drawer-metric-value tabular">{inScopeCount}</span>
+              <span className="drawer-metric-label">In-scope</span>
+            </button>
+            <button
+              type="button"
+              className={`drawer-metric${tab === "evidence" ? " is-active" : ""}`}
+              onClick={() => onTabChange("evidence")}
+              title="Open Evidence"
+            >
+              <span className="drawer-metric-value tabular">{evidence.length}</span>
+              <span className="drawer-metric-label">Evidence</span>
+            </button>
+            <button
+              type="button"
+              className={`drawer-metric${tab === "report" ? " is-active" : ""}`}
+              onClick={() => onTabChange("report")}
+              title="Open Report"
+            >
+              <span className="drawer-metric-value tabular">{findings.length}</span>
+              <span className="drawer-metric-label">Findings</span>
+            </button>
+            <div
+              className="drawer-metric is-static"
+              title={`Rate limit ${maxRpsValue} requests per second · ${allowedMethodCount} allowed HTTP methods`}
+            >
+              <span className="drawer-metric-value tabular">
+                {maxRpsValue}
+                <span className="drawer-metric-unit"> rps</span>
+              </span>
+              <span className="drawer-metric-label">{allowedMethodCount} methods</span>
+            </div>
+          </div>
         </header>
 
         <div className="workspace-drawer-tabs" role="tablist" aria-label="Workspace panels">
@@ -412,9 +484,6 @@ export function WorkspaceDrawer({
           >
             <Icon name="diff" size={13} />
             <span>Evidence</span>
-            {evidence.length > 0 && (
-              <span className="drawer-tab-count mono tabular">{evidence.length}</span>
-            )}
           </button>
           <button
             type="button"
@@ -425,9 +494,6 @@ export function WorkspaceDrawer({
           >
             <Icon name="fileText" size={13} />
             <span>Report</span>
-            {findings.length > 0 && (
-              <span className="drawer-tab-count mono tabular">{findings.length}</span>
-            )}
           </button>
         </div>
 
@@ -436,7 +502,7 @@ export function WorkspaceDrawer({
             <div className="drawer-section-stack">
               <section className="drawer-section">
                 <div className="drawer-section-head">
-                  <h3>Scope & ROE</h3>
+                  <h3>Engagement brief</h3>
                   <span className={`scope-state-label${isLocked ? " is-locked" : ""}`}>
                     {isLocked ? "Locked" : "Unlocked"}
                   </span>
@@ -500,7 +566,19 @@ export function WorkspaceDrawer({
                     />
                   </label>
                   <label className="field">
-                    <span className="field-sublabel">TLP Classification</span>
+                    <span className="field-sublabel">Program URL</span>
+                    <input
+                      value={programUrl}
+                      onChange={(event) => setProgramUrl(event.target.value)}
+                      placeholder="https://hackerone.com/program"
+                      spellCheck={false}
+                    />
+                  </label>
+                </div>
+
+                <div className="settings-grid-2">
+                  <label className="field">
+                    <span className="field-sublabel">TLP classification</span>
                     <select
                       aria-label="TLP classification"
                       value={tlpLabel}
@@ -511,10 +589,31 @@ export function WorkspaceDrawer({
                       <option value="TLP:GREEN">TLP:GREEN (Community)</option>
                     </select>
                   </label>
+                  <label className="field">
+                    <span className="field-sublabel">Engagement phase</span>
+                    <select
+                      aria-label="Engagement phase"
+                      value={phase}
+                      onChange={(event) => setPhase(event.target.value as HarnessPhase)}
+                    >
+                      {PHASE_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="drawer-subhead">
+                  <span>Scope boundaries</span>
+                  <span className="mono tabular">
+                    {inScopeCount} in · {outOfScopeCount} out
+                  </span>
                 </div>
 
                 <label className="field">
-                  <span className="field-sublabel">In-Scope Targets (one per line)</span>
+                  <span className="field-sublabel">In-scope targets (one per line)</span>
                   <textarea
                     className="settings-textarea mono"
                     rows={4}
@@ -526,7 +625,7 @@ export function WorkspaceDrawer({
                 </label>
 
                 <label className="field">
-                  <span className="field-sublabel">Out-of-Scope Exclusions (exclusion wins)</span>
+                  <span className="field-sublabel">Out-of-scope exclusions (exclusion wins)</span>
                   <textarea
                     className="settings-textarea mono"
                     rows={3}
@@ -536,9 +635,18 @@ export function WorkspaceDrawer({
                     spellCheck={false}
                   />
                 </label>
+              </section>
+
+              <section className="drawer-section">
+                <div className="drawer-section-head">
+                  <h3>Rules of engagement</h3>
+                  <span className="mono muted">
+                    {allowedMethodCount} methods · {maxRpsValue} RPS
+                  </span>
+                </div>
 
                 <div className="field">
-                  <span className="field-sublabel">Allowed HTTP Methods</span>
+                  <span className="field-sublabel">Allowed HTTP methods</span>
                   <div className="method-toggle-row" role="group" aria-label="Allowed HTTP methods">
                     {ALL_METHODS.map((method) => {
                       const active = allowedMethods.includes(method);
@@ -569,8 +677,19 @@ export function WorkspaceDrawer({
                   />
                 </label>
 
+                <label className="drawer-checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={allowNetworkWrite}
+                    onChange={(event) => setAllowNetworkWrite(event.target.checked)}
+                  />
+                  <span>
+                    Allow state-mutating HTTP requests (POST/PUT/PATCH/DELETE) inside locked scope
+                  </span>
+                </label>
+
                 <label className="field">
-                  <span className="field-sublabel">Rules of Engagement & Reporting Notes</span>
+                  <span className="field-sublabel">Rules of engagement & reporting notes</span>
                   <textarea
                     className="settings-textarea"
                     rows={3}
@@ -579,22 +698,14 @@ export function WorkspaceDrawer({
                     placeholder="Private disclosure requirements, test account guidance, rate limits…"
                   />
                 </label>
+              </section>
 
-                <label className="drawer-checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={allowNetworkWrite}
-                    onChange={(event) => setAllowNetworkWrite(event.target.checked)}
-                  />
-                  <span>Allow state-mutating HTTP requests (POST/PUT/PATCH/DELETE) inside locked scope</span>
-                </label>
-
+              <div className="drawer-save-bar">
                 {scopeFeedback && (
                   <span className={`form-status ${scopeFeedback.tone}`}>
                     {scopeFeedback.text}
                   </span>
                 )}
-
                 <div className="drawer-action-bar">
                   <button
                     type="button"
@@ -602,7 +713,7 @@ export function WorkspaceDrawer({
                     onClick={() => void handleSaveScope()}
                     disabled={savingScope || lockingScope}
                   >
-                    <span>{savingScope ? "Saving…" : "Save"}</span>
+                    <span>{savingScope ? "Saving…" : "Save draft"}</span>
                   </button>
                   <button
                     type="button"
@@ -620,7 +731,7 @@ export function WorkspaceDrawer({
                     </span>
                   </button>
                 </div>
-              </section>
+              </div>
             </div>
           )}
 

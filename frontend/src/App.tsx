@@ -3,9 +3,11 @@ import { useAppStore } from "./state/appStore";
 import { useUiStore } from "./state/uiStore";
 import { Icon } from "./components/Icon";
 import {
+  budgetStatus,
   evidenceDiffsList,
   evidenceList,
   findingsList,
+  modeSet,
   pendingApprovals,
   runtimeChat,
   runtimeChatSend,
@@ -20,6 +22,7 @@ import {
 } from "./lib/ipc";
 import type {
   ApprovalSummary,
+  BudgetStatus,
   EvidenceCapture,
   EvidenceDiff,
   FindingSummary,
@@ -30,6 +33,7 @@ import { applyRuntimeEvent, errorMessage, type RuntimeUiState } from "./lib/runt
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { Timeline } from "./features/timeline/Timeline";
 import { Composer } from "./features/composer/Composer";
+import { TurnStatus } from "./features/composer/TurnStatus";
 import { WorkspaceDrawer, type DrawerTab } from "./features/drawer/WorkspaceDrawer";
 import { SettingsDialog, type SettingsTab } from "./features/settings/SettingsDialog";
 import { FindingDetailDialog } from "./features/report/FindingDetailDialog";
@@ -43,9 +47,7 @@ export default function App() {
   const initialize = useAppStore((s) => s.initialize);
 
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
-  const viewMode = useUiStore((s) => s.viewMode);
   const toggleSidebar = useUiStore((s) => s.toggleSidebar);
-  const setViewMode = useUiStore((s) => s.setViewMode);
 
   useEffect(() => { void initialize(); }, [initialize]);
 
@@ -77,6 +79,8 @@ export default function App() {
   const [stopping, setStopping] = useState(false);
   const [stream, setStream] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
+  const [budget, setBudget] = useState<BudgetStatus | null>(null);
+  const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
 
   const openSettings = useCallback((tab: SettingsTab = "general") => {
     setSettingsTab(tab);
@@ -116,33 +120,50 @@ export default function App() {
   );
   const sessionApprovals = approvals.filter((approval) => approval.sessionId === activeSession);
   const isScopeLocked = profile?.scopeStatus === "locked";
+  const runningSessionId = runStatus.busy
+    ? (turnSessionRef.current ?? runStatus.activeSession)
+    : null;
+  const runningRecord = runningSessionId
+    ? (snapshot?.sessions.find((session) => session.id === runningSessionId) ?? null)
+    : null;
+  const runningElsewhereTitle =
+    runningSessionId && activeSession && runningSessionId !== activeSession
+      ? (runningRecord?.title ?? "another session")
+      : null;
+  const waitingApproval = runningSessionId
+    ? approvals.some((approval) => approval.sessionId === runningSessionId)
+    : sessionApprovals.length > 0;
+
 
   const refreshWorkspaceArtifacts = useCallback(
     async (sessionId: string) => {
-      const [nextProfile, nextEvidence, nextDiffs, nextFindings] = await Promise.all([
+      const [nextProfile, nextEvidence, nextDiffs, nextFindings, nextBudget] = await Promise.all([
         sessionProfileGet(sessionId).catch(() => null),
         evidenceList(sessionId, 50).catch(() => []),
         evidenceDiffsList(sessionId, 30).catch(() => []),
         findingsList(sessionId).catch(() => []),
+        budgetStatus(sessionId).catch(() => null),
       ]);
       if (activeSessionRef.current !== sessionId) return;
       if (nextProfile) setProfile(nextProfile);
       setEvidence(nextEvidence);
       setDiffs(nextDiffs);
       setFindings(nextFindings);
+      if (nextBudget) setBudget(nextBudget);
     },
     [],
   );
 
   const refreshSessionWorkspace = useCallback(
     async (sessionId: string) => {
-      const [nextProfile, nextEvidence, nextDiffs, nextFindings, nextHistory] =
+      const [nextProfile, nextEvidence, nextDiffs, nextFindings, nextHistory, nextBudget] =
         await Promise.all([
           sessionProfileGet(sessionId).catch(() => null),
           evidenceList(sessionId, 50).catch(() => []),
           evidenceDiffsList(sessionId, 30).catch(() => []),
           findingsList(sessionId).catch(() => []),
           sessionHistory(sessionId).catch(() => null),
+          budgetStatus(sessionId).catch(() => null),
         ]);
       if (activeSessionRef.current !== sessionId) return;
       setProfile(nextProfile);
@@ -150,6 +171,7 @@ export default function App() {
       setDiffs(nextDiffs);
       setFindings(nextFindings);
       if (nextHistory) setMessages(nextHistory);
+      if (nextBudget) setBudget(nextBudget);
       void initialize();
     },
     [initialize],
@@ -314,6 +336,19 @@ export default function App() {
     [],
   );
 
+  const changeApprovalMode = useCallback(
+    async (next: "ask" | "full_auto") => {
+      try {
+        await modeSet(next);
+        await initialize();
+      } catch (err) {
+        reportError(err, { preserveStatus: true });
+        throw err;
+      }
+    },
+    [initialize, reportError],
+  );
+
   // Single lightweight poll for runtime status and approvals.
   useEffect(() => {
     const poll = () => {
@@ -373,29 +408,42 @@ export default function App() {
       setProfile(null);
       setEvidence([]);
       setDiffs([]);
+      setBudget(null);
       return;
     }
     if (turnSessionRef.current !== activeSession) {
       setStream(null);
     }
+    setBudget(null);
     void Promise.all([
       sessionHistory(activeSession).catch(() => []),
       sessionProfileGet(activeSession).catch(() => null),
       evidenceList(activeSession, 50).catch(() => []),
       evidenceDiffsList(activeSession, 30).catch(() => []),
       findingsList(activeSession).catch(() => []),
-    ]).then(([hist, prof, caps, diffRows, fnds]) => {
+      budgetStatus(activeSession).catch(() => null),
+    ]).then(([hist, prof, caps, diffRows, fnds, bud]) => {
       if (!active) return;
       setMessages(hist);
       setProfile(prof);
       setEvidence(caps);
       setDiffs(diffRows);
       setFindings(fnds);
+      if (bud) setBudget(bud);
     });
     return () => {
       active = false;
     };
   }, [activeSession]);
+
+  // Start the banner timer as soon as a turn becomes busy; reset it when idle.
+  useEffect(() => {
+    if (!runStatus.busy) {
+      setRunStartedAt(null);
+      return;
+    }
+    setRunStartedAt((current) => current ?? Date.now());
+  }, [runStatus.busy]);
 
   const ensureSession = useCallback(async (): Promise<string> => {
     if (activeSessionRef.current) return activeSessionRef.current;
@@ -594,10 +642,10 @@ export default function App() {
         <Sidebar
           sessions={snapshot?.sessions ?? []}
           activeSession={activeSession}
+          runningSessionId={runningSessionId}
           approvals={approvals}
           pendingDelete={pendingDelete}
           creatingSession={creatingSession}
-          open={sidebarOpen}
           onSelect={(id) => {
             setPendingNew(false);
             setSelectedSession(id);
@@ -607,109 +655,72 @@ export default function App() {
           onDelete={(id) => void deleteSession(id)}
           onCancelDelete={() => setPendingDelete(null)}
           onSettings={() => openSettings("general")}
-          onToggleSidebar={handleToggleSidebar}
         />
       )}
 
       <main className="workspace">
-        <header className="session-header">
-          <div className="header-left">
-            {!sidebarOpen && (
-              <button
-                type="button"
-                className="icon-button ghost"
-                title="Show sidebar (Ctrl+B)"
-                aria-label="Show sidebar"
-                onClick={handleToggleSidebar}
-              >
-                <Icon name="sessions" size={16} />
-              </button>
-            )}
-            <div className="session-header-heading">
-              <span className="session-header-title" title={activeTitle}>
-                {activeTitle}
-              </span>
-              <span className="session-header-context" aria-label="Session scope and model">
-                <button
-                  type="button"
-                  className={`header-context-btn${isScopeLocked ? " is-locked" : ""}`}
-                  onClick={() => openDrawer("scope")}
-                  title="Configure Scope & ROE for this session (Ctrl+J)"
-                >
-                  {isScopeLocked ? "Scope locked" : "Scope unlocked"}
-                </button>
-                <span className="header-context-sep" aria-hidden="true">·</span>
-                <button
-                  type="button"
-                  className="header-context-btn mono"
-                  onClick={() => openSettings("provider")}
-                  title="Change provider or model in Settings"
-                >
-                  {activeModelLabel}
-                </button>
-              </span>
-            </div>
+        <header className="app-titlebar">
+          <div className="tb-left">
+            <button
+              type="button"
+              className="icon-button ghost tb-btn"
+              title={sidebarOpen ? "Hide sidebar (Ctrl+B)" : "Show sidebar (Ctrl+B)"}
+              aria-label={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+              onClick={handleToggleSidebar}
+            >
+              <Icon name="sessions" size={15} />
+            </button>
+            <span className="tb-title" title={activeTitle}>
+              {activeTitle}
+            </span>
           </div>
-
-          <div className="header-right">
+          <div className="tb-right">
             {connection !== "connected" && <ConnectionStatus connection={connection} />}
             {!sidebarOpen && (
-              <button
-                type="button"
-                className="icon-button ghost"
-                title="Open settings (Ctrl+,)"
-                aria-label="Open settings"
-                onClick={() => openSettings("general")}
-              >
-                <Icon name="settings" size={15} />
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="icon-button ghost tb-btn"
+                  title="New session (Ctrl+N)"
+                  aria-label="New session"
+                  onClick={() => void newSession()}
+                  disabled={creatingSession}
+                >
+                  <Icon name="plus" size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button ghost tb-btn"
+                  title="Open settings (Ctrl+,)"
+                  aria-label="Open settings"
+                  onClick={() => openSettings("general")}
+                >
+                  <Icon name="settings" size={15} />
+                </button>
+              </>
             )}
             <button
               type="button"
-              className={`button small header-drawer-btn${drawerOpen ? " is-active" : ""}`}
-              title="Open Workspace panel: Scope, Evidence & Report (Ctrl+J)"
+              className={`tb-workspace-btn${drawerOpen ? " is-active" : ""}${
+                isScopeLocked ? " is-locked" : ""
+              }`}
+              title={
+                isScopeLocked
+                  ? "Workspace: Scope & ROE locked — Evidence & Report (Ctrl+J)"
+                  : "Workspace: Scope & ROE unlocked — Evidence & Report (Ctrl+J)"
+              }
               aria-label="Open Workspace panel"
-              onClick={() => setDrawerOpen((v) => !v)}
+              aria-expanded={drawerOpen}
+              onClick={() => setDrawerOpen((value) => !value)}
             >
-              <Icon name="layers" size={13} />
+              <Icon name={isScopeLocked ? "lock" : "layers"} size={13} />
               <span>Workspace</span>
               {drawerBadgeCount > 0 && (
-                <span className="header-drawer-count mono tabular">· {drawerBadgeCount}</span>
+                <span className="tb-workspace-count tabular">{drawerBadgeCount}</span>
               )}
             </button>
           </div>
         </header>
-
-        {snapshot?.startupWarnings.map((warning, index) => (
-          <div className="notice notice-warning" role="alert" key={index}>
-            <Icon name="alert" size={14} />
-            <span>{warning}</span>
-          </div>
-        ))}
-
-        {latestError && (
-          <div className="notice notice-error" role="alert">
-            <Icon name="alert" size={14} />
-            <span>{summarizeError(latestError.text)}</span>
-            <button
-              type="button"
-              className="icon-button ghost"
-              title="Copy error details"
-              aria-label="Copy error details"
-              onClick={() => void navigator.clipboard.writeText(latestError.text)}
-            >
-              <Icon name="copy" size={14} />
-            </button>
-            <button
-              type="button"
-              className="icon-button ghost"
-              aria-label="Dismiss error"
-              onClick={dismissError}
-            >
-              <Icon name="close" size={14} />
-            </button>
-          </div>
-        )}
 
         {connection === "error" ? (
           <div className="timeline">
@@ -736,23 +747,74 @@ export default function App() {
             stream={isTurnInActiveSession ? stream : null}
             busy={isTurnInActiveSession}
             stopping={stopping}
-            viewMode={viewMode}
             approvals={sessionApprovals}
             decide={decide}
             onSelectStarter={handleSelectStarter}
           />
         )}
 
-        <Composer
-          busy={runStatus.busy}
-          stopping={stopping}
-          input={input}
-          setInput={setInput}
-          inputRef={composerInputRef}
-          onSubmit={submit}
-          onSteer={steer}
-          onStop={stopTurn}
-        />
+        <div className="dock">
+          <div className="dock-inner">
+            {snapshot?.startupWarnings.map((warning, index) => (
+              <div className="dock-notice tone-warn" role="alert" key={`startup-${index}`}>
+                <Icon name="alert" size={13} />
+                <span title={warning}>{warning}</span>
+              </div>
+            ))}
+
+            {latestError && (
+              <div className="dock-notice tone-err" role="alert">
+                <Icon name="alert" size={13} />
+                <span title={latestError.text}>{summarizeError(latestError.text)}</span>
+                <div className="dock-notice-actions">
+                  <button
+                    type="button"
+                    className="icon-button ghost"
+                    title="Copy error details"
+                    aria-label="Copy error details"
+                    onClick={() => void navigator.clipboard.writeText(latestError.text)}
+                  >
+                    <Icon name="copy" size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button ghost"
+                    title="Dismiss error"
+                    aria-label="Dismiss error"
+                    onClick={dismissError}
+                  >
+                    <Icon name="close" size={13} />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <TurnStatus
+              busy={runStatus.busy}
+              stopping={stopping}
+              streaming={Boolean(stream) && isTurnInActiveSession}
+              waitingApproval={waitingApproval}
+              elsewhereLabel={runningElsewhereTitle}
+              startedAt={runStartedAt}
+            />
+
+            <Composer
+              busy={runStatus.busy}
+              stopping={stopping}
+              input={input}
+              setInput={setInput}
+              inputRef={composerInputRef}
+              onSubmit={submit}
+              onSteer={steer}
+              onStop={stopTurn}
+              mode={snapshot?.settings.mode ?? "ask"}
+              onModeChange={changeApprovalMode}
+              modelLabel={activeModelLabel}
+              onOpenModel={() => openSettings("provider")}
+              budget={budget}
+            />
+          </div>
+        </div>
       </main>
 
       <WorkspaceDrawer
@@ -784,8 +846,6 @@ export default function App() {
       {settingsOpen && snapshot && (
         <SettingsDialog
           settings={snapshot.settings}
-          viewMode={viewMode}
-          onViewModeChange={setViewMode}
           initialTab={settingsTab}
           onClose={() => setSettingsOpen(false)}
         />

@@ -14,14 +14,11 @@ import { parseBudgetInput } from "../../lib/format";
 import { errorMessage } from "../../lib/runtimeEvents";
 import type { ExternalToolsSettings, ProviderView, SettingsSnapshot } from "../../lib/types";
 import { useAppStore } from "../../state/appStore";
-import type { ViewMode } from "../../state/uiStore";
 
 export type SettingsTab = "general" | "provider" | "policy" | "network" | "shortcuts";
 
 interface Props {
   settings: SettingsSnapshot;
-  viewMode: ViewMode;
-  onViewModeChange: (mode: ViewMode) => void;
   initialTab?: SettingsTab;
   onSaved?: () => void;
   onClose: () => void;
@@ -30,7 +27,7 @@ interface Props {
 type SaveState = "idle" | "saving" | "saved" | "error";
 
 const NAV_ITEMS: { id: SettingsTab; icon: IconName; label: string; subtitle: string }[] = [
-  { id: "general", icon: "sliders", label: "General", subtitle: "Tool activity, workspace path, and local storage." },
+  { id: "general", icon: "sliders", label: "General", subtitle: "Workspace path and local storage." },
   { id: "provider", icon: "key", label: "Provider & Model", subtitle: "LLM provider, API key, endpoint, and pinned model." },
   { id: "policy", icon: "shield", label: "Policy & Budgets", subtitle: "Approval guardrails, planning mode, and session limits." },
   { id: "network", icon: "globe", label: "Network & Tools", subtitle: "Proxy, network guardrails, and external adapters." },
@@ -68,8 +65,6 @@ function friendlyModelsError(message: string): string {
 
 export function SettingsDialog({
   settings,
-  viewMode,
-  onViewModeChange,
   initialTab = "general",
   onSaved,
   onClose,
@@ -453,27 +448,6 @@ export function SettingsDialog({
           <div className="settings-content-body">
             {tab === "general" && (
               <div className="settings-form">
-                <div className="field">
-                  <span className="field-label">Tool activity logs</span>
-                  <div className="segmented" role="group" aria-label="Tool activity logs">
-                    <button
-                      type="button"
-                      className={viewMode === "normal" ? "is-active" : ""}
-                      onClick={() => onViewModeChange("normal")}
-                    >
-                      <span>Hidden</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={viewMode === "verbose" ? "is-active" : ""}
-                      onClick={() => onViewModeChange("verbose")}
-                    >
-                      <Icon name="core" size={13} />
-                      <span>Visible</span>
-                    </button>
-                  </div>
-                </div>
-
                 <label className="field">
                   <span className="field-label">Workspace directory</span>
                   <input

@@ -40,17 +40,17 @@ export function ApprovalCard({ approval, decide, highlighted = false }: Props) {
       <div className="approval-top">
         <div className="approval-tool">
           <Icon name="alert" size={14} />
-          <span>Approval required</span>
+          <span>Approval</span>
           <span aria-hidden="true">·</span>
           <span className="mono">{approval.tool}</span>
         </div>
-        <span className="approval-risk">{approval.risk} risk</span>
+        <span className="approval-risk">{approval.risk}</span>
       </div>
       {approval.reason && <div className="approval-reason">{approval.reason}</div>}
 
       <div className="approval-payload-wrap">
         <div className="approval-payload-bar">
-          <span className="approval-payload-label">Request payload</span>
+          <span className="approval-payload-label">Payload</span>
           <div className="approval-payload-tools">
             <button
               type="button"

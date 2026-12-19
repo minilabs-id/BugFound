@@ -129,6 +129,7 @@ export function SettingsDialog({
   const [providerApiKey, setProviderApiKey] = useState("");
   const [showProviderKey, setShowProviderKey] = useState(false);
   const [editingProviderId, setEditingProviderId] = useState<string | null>(null);
+  const [providerFormOpen, setProviderFormOpen] = useState(false);
   const modelsRequestIdRef = useRef(0);
   const didMountModelsRef = useRef(false);
 
@@ -171,6 +172,7 @@ export function SettingsDialog({
   };
 
   const startEditProvider = (provider: ProviderView) => {
+    setProviderFormOpen(true);
     setEditingProviderId(provider.id);
     setProviderLabel(provider.label);
     setProviderBaseUrl(provider.baseUrl);
@@ -182,6 +184,7 @@ export function SettingsDialog({
   };
 
   const cancelProviderEdit = () => {
+    setProviderFormOpen(false);
     setEditingProviderId(null);
     setProviderLabel("");
     setProviderBaseUrl("");
@@ -270,6 +273,7 @@ export function SettingsDialog({
       apiKey: providerApiKey,
       activate: isEditing ? wasActive : true,
     });
+    setProviderFormOpen(false);
     setEditingProviderId(null);
     setProviderLabel("");
     setProviderBaseUrl("");
@@ -404,7 +408,6 @@ export function SettingsDialog({
     }
   };
 
-  const activeNav = NAV_ITEMS.find((item) => item.id === tab) ?? NAV_ITEMS[0];
   const handleNavKey = (event: KeyboardEvent<HTMLButtonElement>, current: number) => {
     const next = tabIndexForKey(event.key, current, NAV_ITEMS.length);
     if (next === null) return;
@@ -427,52 +430,46 @@ export function SettingsDialog({
 
   return (
     <Dialog title="Settings" onClose={onClose} className="settings-modal">
-      <div className="settings-shell">
-        <nav className="settings-sidebar" aria-label="Settings categories">
-          <div className="settings-sidebar-brand">
+      <div className="settings-simple">
+        <header className="settings-simple-head">
+          <div className="settings-simple-title">
             <Icon name="settings" size={15} />
-            <span>Settings</span>
+            <h2>Settings</h2>
           </div>
-          <div className="settings-nav-list" role="tablist" aria-orientation="vertical">
-            {NAV_ITEMS.map((item, index) => (
-              <button
-                key={item.id}
-                ref={(node) => { navTabRefs.current[index] = node; }}
-                id={`settings-tab-${item.id}`}
-                type="button"
-                role="tab"
-                aria-selected={tab === item.id}
-                aria-controls="settings-panel"
-                tabIndex={tab === item.id ? 0 : -1}
-                className={`settings-nav-item${tab === item.id ? " is-active" : ""}`}
-                onClick={() => setTab(item.id)}
-                onKeyDown={(event) => handleNavKey(event, index)}
-              >
-                <Icon name={item.icon} size={14} />
-                <span>{item.label}</span>
-              </button>
-            ))}
-          </div>
-        </nav>
+          <button type="button" className="icon-button ghost" aria-label="Close settings" onClick={onClose}>
+            <Icon name="close" size={16} />
+          </button>
+        </header>
 
-        <div className="settings-content">
-          <div className="settings-content-header">
-            <div className="settings-content-heading">
-              <h2>{activeNav.label}</h2>
-              {activeNav.subtitle && <p>{activeNav.subtitle}</p>}
-            </div>
-            <button type="button" className="icon-button ghost" aria-label="Close settings" onClick={onClose}>
-              <Icon name="close" size={16} />
+        <div className="settings-simple-tabs" role="tablist" aria-label="Settings categories">
+          {NAV_ITEMS.map((item, index) => (
+            <button
+              key={item.id}
+              ref={(node) => { navTabRefs.current[index] = node; }}
+              id={`settings-tab-${item.id}`}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.id}
+              aria-controls="settings-panel"
+              tabIndex={tab === item.id ? 0 : -1}
+              title={item.subtitle}
+              className={`settings-simple-tab${tab === item.id ? " is-active" : ""}`}
+              onClick={() => setTab(item.id)}
+              onKeyDown={(event) => handleNavKey(event, index)}
+            >
+              <Icon name={item.icon} size={14} />
+              <span>{item.label}</span>
             </button>
-          </div>
+          ))}
+        </div>
 
-          <div
-            className="settings-content-body"
-            id="settings-panel"
-            role="tabpanel"
-            aria-labelledby={`settings-tab-${tab}`}
-            tabIndex={0}
-          >
+        <div
+          className="settings-simple-body"
+          id="settings-panel"
+          role="tabpanel"
+          aria-labelledby={`settings-tab-${tab}`}
+          tabIndex={0}
+        >
             {tab === "general" && (
               <div className="settings-form">
                 <label className="field">
@@ -613,12 +610,19 @@ export function SettingsDialog({
                     <span className="field-label">
                       {editingProviderId ? "Edit provider" : "Add a provider"}
                     </span>
-                    {editingProviderId && (
-                      <button type="button" className="button small" onClick={cancelProviderEdit}>
-                        Cancel
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="button small"
+                      onClick={() => {
+                        if (editingProviderId) cancelProviderEdit();
+                        else setProviderFormOpen((value) => !value);
+                      }}
+                    >
+                      {editingProviderId ? "Cancel" : providerFormOpen ? "Hide" : "Add"}
+                    </button>
                   </div>
+                  {providerFormOpen && (
+                    <>
                   <div className="settings-grid-2">
                     <label className="field">
                       <span className="field-sublabel">Name</span>
@@ -687,6 +691,8 @@ export function SettingsDialog({
                   </span>
                   {providersError && providersState !== "error" && (
                     <span className="form-status err">{providersError}</span>
+                  )}
+                    </>
                   )}
                 </div>
 
@@ -1007,7 +1013,7 @@ export function SettingsDialog({
           </div>
 
           {tab !== "shortcuts" && (
-            <div className="settings-content-footer">
+            <div className="settings-simple-footer">
               <div className="settings-footer-status">
                 {saveState === "saved" && !dirty && !providerFormHasInput && (
                   <span className="form-status ok">
@@ -1028,7 +1034,6 @@ export function SettingsDialog({
                   )}
               </div>
               <div className="settings-footer-actions">
-                <button type="button" className="button" onClick={onClose}>Close</button>
                 <button
                   type="button"
                   className="button primary"
@@ -1051,7 +1056,6 @@ export function SettingsDialog({
               </div>
             </div>
           )}
-        </div>
       </div>
     </Dialog>
   );

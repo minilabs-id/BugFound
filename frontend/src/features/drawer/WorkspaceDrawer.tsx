@@ -612,49 +612,6 @@ export function WorkspaceDrawer({
               <span className="drawer-hero-badge mono">{outOfScopeCount} excluded</span>
             )}
           </div>
-
-          <div className="drawer-metrics" role="group" aria-label="Engagement summary">
-            <button
-              type="button"
-              className={`drawer-metric${tab === "scope" ? " is-active" : ""}`}
-              aria-current={tab === "scope" ? "page" : undefined}
-              onClick={() => onTabChange("scope")}
-              title="Open Scope & ROE"
-            >
-              <span className="drawer-metric-value tabular">{inScopeCount}</span>
-              <span className="drawer-metric-label">In-scope</span>
-            </button>
-            <button
-              type="button"
-              className={`drawer-metric${tab === "evidence" ? " is-active" : ""}`}
-              aria-current={tab === "evidence" ? "page" : undefined}
-              onClick={() => onTabChange("evidence")}
-              title="Open Evidence"
-            >
-              <span className="drawer-metric-value tabular">{evidence.length}</span>
-              <span className="drawer-metric-label">Evidence</span>
-            </button>
-            <button
-              type="button"
-              className={`drawer-metric${tab === "report" ? " is-active" : ""}`}
-              aria-current={tab === "report" ? "page" : undefined}
-              onClick={() => onTabChange("report")}
-              title="Open Report"
-            >
-              <span className="drawer-metric-value tabular">{findings.length}</span>
-              <span className="drawer-metric-label">Findings</span>
-            </button>
-            <div
-              className="drawer-metric is-static"
-              title={`Rate limit ${maxRpsValue} requests per second · ${allowedMethodCount} allowed HTTP methods`}
-            >
-              <span className="drawer-metric-value tabular">
-                {maxRpsValue}
-                <span className="drawer-metric-unit"> RPS</span>
-              </span>
-              <span className="drawer-metric-label">{allowedMethodCount} methods</span>
-            </div>
-          </div>
         </header>
 
         <div className="workspace-drawer-tabs" role="tablist" aria-label="Workspace panels">

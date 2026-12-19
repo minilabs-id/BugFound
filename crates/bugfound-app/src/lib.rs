@@ -230,18 +230,21 @@ async fn models_list(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| config.llm.base_url.clone());
-    let api_key_override = api_key;
-    let api_key = bugfound_desktop_core::config::resolve_api_key(&config.llm.api_key)
-        .map_err(|error| AppError::Config(error.to_string()))?;
+    // Resolve the explicit draft key when provided; only fall back to the
+    // persisted key when the renderer sent none (or left the field blank).
+    // Resolving the stored key unconditionally would make a draft provider
+    // unfetchable whenever the old stored key is missing or an unset env:VAR.
+    let api_key = match api_key {
+        Some(value) if !value.trim().is_empty() => {
+            bugfound_desktop_core::config::resolve_api_key(value.trim())
+                .map_err(|error| AppError::Config(error.to_string()))?
+        }
+        _ => bugfound_desktop_core::config::resolve_api_key(&config.llm.api_key)
+            .map_err(|error| AppError::Config(error.to_string()))?,
+    };
     let llm_config = bugfound_llm::LlmConfig {
         base_url,
-        api_key: match api_key_override {
-            Some(value) if !value.trim().is_empty() => {
-                bugfound_desktop_core::config::resolve_api_key(value.trim())
-                    .map_err(|error| AppError::Config(error.to_string()))?
-            }
-            _ => api_key,
-        },
+        api_key,
         default_model: config.llm.default_model.clone(),
         fallback_models: config.llm.fallback_models.clone(),
         timeout_ms: config.llm.timeout_ms,

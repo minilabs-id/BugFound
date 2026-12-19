@@ -2686,6 +2686,22 @@ strong {
   gap: var(--space-2);
 }
 
+.model-context {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.model-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
 .model-list {
   display: flex;
   flex-direction: column;
@@ -2717,9 +2733,13 @@ strong {
 }
 
 .model-empty {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
   padding: var(--space-2);
   color: var(--muted);
   font-size: var(--text-xs);
+  line-height: var(--leading);
 }
 
 .switch-row {

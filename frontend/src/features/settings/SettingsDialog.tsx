@@ -154,6 +154,11 @@ export function SettingsDialog({
     });
   }, [models, modelFilter, model]);
 
+  const providerFormHasInput = Boolean(
+    providerLabel.trim() || providerBaseUrl.trim() || providerApiKey.trim(),
+  );
+  const activeProvider = providers.find((provider) => provider.active) ?? null;
+
   const pinModel = (id: string) => {
     setModel(id);
     setModelFilter("");
@@ -257,31 +262,37 @@ export function SettingsDialog({
     void loadModels({ baseUrl: provider.baseUrl, apiKey: "" });
   };
 
-  const handleProviderSave = async () => {
+  const persistProviderForm = async (): Promise<ProviderView> => {
     if (!providerLabel.trim() || !providerBaseUrl.trim()) {
-      setProvidersError("Provider name and base URL are required.");
-      return;
+      throw new Error("Provider name and base URL are required.");
     }
+    const isEditing = editingProviderId !== null;
+    const wasActive = providers.find((p) => p.id === editingProviderId)?.active ?? false;
+    const saved = await providerSave({
+      id: editingProviderId,
+      label: providerLabel.trim(),
+      baseUrl: providerBaseUrl.trim(),
+      apiKey: providerApiKey,
+      activate: isEditing ? wasActive : true,
+    });
+    setEditingProviderId(null);
+    setProviderLabel("");
+    setProviderBaseUrl("");
+    setProviderApiKey("");
+    setShowProviderKey(false);
+    setPendingProviderDelete(null);
+    await loadProviders();
+    if (saved.active) {
+      applyActiveProvider(saved);
+    }
+    return saved;
+  };
+
+  const handleProviderSave = async () => {
     setProviderAction("saving");
     setProvidersError("");
     try {
-      const isEditing = editingProviderId !== null;
-      const wasActive = providers.find((p) => p.id === editingProviderId)?.active ?? false;
-      const saved = await providerSave({
-        id: editingProviderId,
-        label: providerLabel,
-        baseUrl: providerBaseUrl,
-        apiKey: providerApiKey,
-        activate: isEditing ? wasActive : true,
-      });
-      setEditingProviderId(null);
-      setProviderLabel("");
-      setProviderBaseUrl("");
-      setProviderApiKey("");
-      await loadProviders();
-      if (saved.active) {
-        applyActiveProvider(saved);
-      }
+      await persistProviderForm();
     } catch (error) {
       setProvidersError(errorMessage(error));
     } finally {
@@ -334,16 +345,31 @@ export function SettingsDialog({
   const save = async () => {
     setSaveState("saving");
     setSaveError("");
+    setProvidersError("");
     try {
-      const normalizedUrl = normalizeProviderBaseUrl(resolveBaseUrlForApiKey(baseUrl, apiKey));
+      // The Provider form has its own explicit save button, but operators also
+      // expect the dialog footer's "Save changes" to persist a filled provider
+      // form. Save it first so the model picker never stays on an old endpoint.
+      let effectiveBaseUrl = baseUrl;
+      let effectiveApiKey = apiKey;
+      if (providerFormHasInput) {
+        const saved = await persistProviderForm();
+        effectiveBaseUrl = saved.baseUrl;
+        effectiveApiKey = "";
+        setBaseUrl(saved.baseUrl);
+        setApiKey("");
+      }
+      const normalizedUrl = normalizeProviderBaseUrl(
+        resolveBaseUrlForApiKey(effectiveBaseUrl, effectiveApiKey),
+      );
       if (normalizedUrl && normalizedUrl !== baseUrl) {
         setBaseUrl(normalizedUrl);
       }
       await settingsSaveExtended({
         workspace,
         retentionDays: parseBudgetInput(retentionDays, 36500),
-        baseUrl: normalizedUrl || baseUrl,
-        apiKey,
+        baseUrl: normalizedUrl || effectiveBaseUrl,
+        apiKey: effectiveApiKey,
         defaultModel: model || null,
         timeoutMs: Math.max(1000, parseBudgetInput(timeoutMs)),
         mode,
@@ -371,7 +397,10 @@ export function SettingsDialog({
       await useAppStore.getState().initialize();
       onSaved?.();
       void loadProviders();
-      void loadModels({ baseUrl: normalizedUrl || baseUrl, apiKey });
+      void loadModels({
+        baseUrl: normalizedUrl || effectiveBaseUrl,
+        apiKey: effectiveApiKey,
+      });
       setDirty(false);
       setSaveState("saved");
     } catch (error) {
@@ -704,10 +733,35 @@ export function SettingsDialog({
                   </span>
                 </div>
 
+                <div className="model-context">
+                  {activeProvider ? (
+                    <span className="form-status">
+                      Active provider: {activeProvider.label}
+                      {" · "}
+                      <span className="mono">{activeProvider.baseUrl}</span>
+                    </span>
+                  ) : providersState === "loading" ? (
+                    <span className="form-status">Loading providers…</span>
+                  ) : (
+                    <span className="form-status warn">
+                      No active provider yet. Add one in Provider and save it.
+                    </span>
+                  )}
+                </div>
+
                 {modelsState === "error" && (
-                  <span className="form-status err">
-                    {modelsError || "Could not load models."}
-                  </span>
+                  <div className="model-error-row">
+                    <span className="form-status err">
+                      {modelsError || "Could not load models."}
+                    </span>
+                    <button
+                      type="button"
+                      className="button small"
+                      onClick={() => void loadModels({ baseUrl, apiKey })}
+                    >
+                      Retry
+                    </button>
+                  </div>
                 )}
 
                 {pinnedModel && (
@@ -726,9 +780,18 @@ export function SettingsDialog({
 
                 <div className="model-list" role="listbox" aria-label="Models">
                   {modelsState === "loading" && <div className="model-empty">Loading…</div>}
-                  {modelsState !== "loading" && searchResults.length === 0 && (
+                  {modelsState === "idle" && searchResults.length === 0 && (
                     <div className="model-empty">
-                      {models.length === 0 ? "No models available." : "No models match your search."}
+                      {models.length === 0 ? (
+                        <>
+                          <span>No models available.</span>
+                          <span>
+                            Check the active provider base URL and API key, then press refresh.
+                          </span>
+                        </>
+                      ) : (
+                        "No models match your search."
+                      )}
                     </div>
                   )}
                   {searchResults.map((id) => (
@@ -954,7 +1017,7 @@ export function SettingsDialog({
           {tab !== "shortcuts" && (
             <div className="settings-content-footer">
               <div className="settings-footer-status">
-                {saveState === "saved" && !dirty && (
+                {saveState === "saved" && !dirty && !providerFormHasInput && (
                   <span className="form-status ok">
                     <Icon name="check" size={13} /> Saved
                   </span>
@@ -964,9 +1027,13 @@ export function SettingsDialog({
                     <Icon name="alert" size={13} /> {saveError}
                   </span>
                 )}
-                {dirty && saveState !== "saving" && saveState !== "error" && (
-                  <span className="form-status warn">Unsaved changes</span>
-                )}
+                {(dirty || providerFormHasInput) &&
+                  saveState !== "saving" &&
+                  saveState !== "error" && (
+                    <span className="form-status warn">
+                      {providerFormHasInput ? "Unsaved provider" : "Unsaved changes"}
+                    </span>
+                  )}
               </div>
               <div className="settings-footer-actions">
                 <button type="button" className="button" onClick={onClose}>Close</button>
@@ -974,7 +1041,11 @@ export function SettingsDialog({
                   type="button"
                   className="button primary"
                   onClick={() => void save()}
-                  disabled={!dirty || saveState === "saving"}
+                  disabled={
+                    (!dirty && !providerFormHasInput) ||
+                    saveState === "saving" ||
+                    providerAction === "saving"
+                  }
                 >
                   <Icon name="check" size={14} />
                   <span>{saveState === "saving" ? "Saving…" : "Save changes"}</span>

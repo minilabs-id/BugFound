@@ -725,7 +725,7 @@ export function WorkspaceDrawer({
                 )}
 
                 <div className="drawer-action-bar">
-                  <span className="muted mono" style={{ fontSize: "11px" }}>
+                  <span className="muted mono" style={{ fontSize: "var(--text-xs)" }}>
                     {selectedCapture
                       ? `Diff baseline: ${selectedCapture.id}`
                       : "New baseline capture"}

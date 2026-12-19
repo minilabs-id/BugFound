@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { applyTheme, useAppStore } from "./state/appStore";
+import { useAppStore } from "./state/appStore";
 import { useUiStore } from "./state/uiStore";
 import { Icon } from "./components/Icon";
 import {
@@ -53,9 +53,7 @@ export default function App() {
   const connection = useAppStore((s) => s.connection);
   const snapshot = useAppStore((s) => s.snapshot);
   const error = useAppStore((s) => s.error);
-  const theme = useAppStore((s) => s.theme);
   const initialize = useAppStore((s) => s.initialize);
-  const setTheme = useAppStore((s) => s.setTheme);
 
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
   const viewMode = useUiStore((s) => s.viewMode);
@@ -63,14 +61,6 @@ export default function App() {
   const setViewMode = useUiStore((s) => s.setViewMode);
 
   useEffect(() => { void initialize(); }, [initialize]);
-
-  useEffect(() => {
-    applyTheme(theme);
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = () => applyTheme(theme);
-    media.addEventListener("change", onChange);
-    return () => media.removeEventListener("change", onChange);
-  }, [theme]);
 
   const workspace = snapshot?.settings.workspace ?? ".";
   const firstSession = snapshot?.sessions[0]?.id ?? null;
@@ -729,6 +719,7 @@ export default function App() {
           }}
           onNew={() => void newSession()}
           onDelete={(id) => void deleteSession(id)}
+          onCancelDelete={() => setPendingDelete(null)}
           onSettings={() => openSettings("general")}
           onToggleSidebar={handleToggleSidebar}
         />
@@ -999,8 +990,6 @@ export default function App() {
       {settingsOpen && snapshot && (
         <SettingsDialog
           settings={snapshot.settings}
-          theme={theme}
-          setTheme={setTheme}
           viewMode={viewMode}
           onViewModeChange={setViewMode}
           initialTab={settingsTab}

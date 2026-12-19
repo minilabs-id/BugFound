@@ -21,7 +21,7 @@ class AppErrorBoundary extends Component<
   render() {
     if (this.state.error) {
       return (
-        <div style={{ padding: 24, fontFamily: "system-ui", color: "#b91c1c" }}>
+        <div style={{ padding: 24, fontFamily: "var(--font-sans)", color: "var(--err)", background: "var(--bg)", minHeight: "100vh" }}>
           <h2>UI error</h2>
           <pre style={{ whiteSpace: "pre-wrap" }}>{this.state.error}</pre>
         </div>

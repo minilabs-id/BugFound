@@ -160,7 +160,8 @@ export function Timeline({
     if (!node) return;
     nearBottomRef.current = true;
     setShowJumpLatest(false);
-    node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    node.scrollTo({ top: node.scrollHeight, behavior: reduceMotion ? "auto" : "smooth" });
   }, []);
 
   useEffect(() => {
@@ -246,7 +247,7 @@ export function Timeline({
                 const { item, isToolFailure } = block;
                 if (isToolFailure) {
                   return (
-                    <div key={item.id} className="message-tool">
+                    <div key={item.id} className="message-tool is-failure">
                       <MessageText text={item.text} />
                     </div>
                   );

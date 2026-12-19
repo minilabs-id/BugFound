@@ -12,6 +12,7 @@ interface Props {
   onSelect: (id: string) => void;
   onNew: () => void;
   onDelete: (id: string) => void;
+  onCancelDelete: () => void;
   onSettings: () => void;
   onToggleSidebar: () => void;
 }
@@ -40,6 +41,7 @@ export function Sidebar({
   onSelect,
   onNew,
   onDelete,
+  onCancelDelete,
   onSettings,
   onToggleSidebar,
 }: Props) {
@@ -144,23 +146,45 @@ export function Sidebar({
                         </span>
                       )}
                     </button>
-                    <button
-                      type="button"
-                      className={
-                        pendingDelete === session.id
-                          ? "session-delete-confirm"
-                          : "icon-button ghost session-delete"
-                      }
-                      title={pendingDelete === session.id ? "Click again to confirm deletion" : "Delete session"}
-                      aria-label={pendingDelete === session.id ? `Confirm delete ${session.title}` : `Delete ${session.title}`}
-                      onClick={() => onDelete(session.id)}
-                    >
-                      {pendingDelete === session.id ? (
-                        <span>Delete?</span>
-                      ) : (
+                    {pendingDelete === session.id ? (
+                      <span
+                        className="session-confirm"
+                        role="group"
+                        aria-label={`Confirm deleting ${session.title}`}
+                        onKeyDown={(event) => {
+                          if (event.key === "Escape") {
+                            event.stopPropagation();
+                            onCancelDelete();
+                          }
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="button small"
+                          autoFocus
+                          onClick={onCancelDelete}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="button small danger"
+                          onClick={() => onDelete(session.id)}
+                        >
+                          Delete
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="icon-button ghost session-delete"
+                        title="Delete session"
+                        aria-label={`Delete ${session.title}`}
+                        onClick={() => onDelete(session.id)}
+                      >
                         <Icon name="trash" size={13} />
-                      )}
-                    </button>
+                      </button>
+                    )}
                   </li>
                 );
               })}

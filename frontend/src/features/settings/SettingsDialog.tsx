@@ -13,7 +13,7 @@ import { normalizeProviderBaseUrl, resolveBaseUrlForApiKey, sanitizeDiscoveryErr
 import { parseBudgetInput } from "../../lib/format";
 import { errorMessage } from "../../lib/runtimeEvents";
 import type { ExternalToolsSettings, ProviderView, SettingsSnapshot } from "../../lib/types";
-import { useAppStore, type Theme } from "../../state/appStore";
+import { useAppStore } from "../../state/appStore";
 import type { ViewMode } from "../../state/uiStore";
 
 export type SettingsTab =
@@ -27,8 +27,6 @@ export type SettingsTab =
 
 interface Props {
   settings: SettingsSnapshot;
-  theme: Theme;
-  setTheme: (theme: Theme) => void;
   viewMode: ViewMode;
   onViewModeChange: (mode: ViewMode) => void;
   initialTab?: SettingsTab;
@@ -39,19 +37,13 @@ interface Props {
 type SaveState = "idle" | "saving" | "saved" | "error";
 
 const NAV_ITEMS: { id: SettingsTab; icon: IconName; label: string; subtitle: string }[] = [
-  { id: "general", icon: "sliders", label: "General", subtitle: "Appearance, workspace path, and local storage." },
+  { id: "general", icon: "sliders", label: "General", subtitle: "Tool activity, workspace path, and local storage." },
   { id: "provider", icon: "key", label: "Provider", subtitle: "Manage LLM providers: endpoint, credentials, and which one is active." },
   { id: "model", icon: "model", label: "Model", subtitle: "" },
   { id: "policy", icon: "shield", label: "Policy & Budgets", subtitle: "Approval guardrails, planning mode, and session limits." },
   { id: "scope", icon: "globe", label: "Network & Proxy", subtitle: "Local proxy routing, write guardrails, and network defaults." },
   { id: "tools", icon: "terminal", label: "Tools & Adapters", subtitle: "External scanners and browser automation adapters." },
   { id: "shortcuts", icon: "keyboard", label: "Shortcuts", subtitle: "Keyboard navigation across sessions and dialogs." },
-];
-
-const THEMES: { value: Theme; icon: IconName; label: string }[] = [
-  { value: "system", icon: "monitor", label: "System" },
-  { value: "light", icon: "sun", label: "Light" },
-  { value: "dark", icon: "moon", label: "Dark" },
 ];
 
 const BROWSER_ADAPTERS: { value: ExternalToolsSettings["browserAdapter"]; label: string }[] = [
@@ -85,8 +77,6 @@ function friendlyModelsError(message: string): string {
 
 export function SettingsDialog({
   settings,
-  theme,
-  setTheme,
   viewMode,
   onViewModeChange,
   initialTab = "general",
@@ -138,6 +128,7 @@ export function SettingsDialog({
   const [providersState, setProvidersState] = useState<"loading" | "idle" | "error">("idle");
   const [providersError, setProvidersError] = useState("");
   const [providerAction, setProviderAction] = useState("");
+  const [pendingProviderDelete, setPendingProviderDelete] = useState<string | null>(null);
   const [providerLabel, setProviderLabel] = useState("");
   const [providerBaseUrl, setProviderBaseUrl] = useState("");
   const [providerApiKey, setProviderApiKey] = useState("");
@@ -313,6 +304,7 @@ export function SettingsDialog({
   };
 
   const handleProviderDelete = async (id: string) => {
+    setPendingProviderDelete(null);
     setProviderAction(id);
     setProvidersError("");
     try {
@@ -442,26 +434,8 @@ export function SettingsDialog({
             {tab === "general" && (
               <div className="settings-form">
                 <div className="field">
-                  <span className="field-label">Appearance</span>
-                  <div className="segmented theme-segmented" role="group" aria-label="Theme">
-                    {THEMES.map((option) => (
-                      <button
-                        key={option.value}
-                        type="button"
-                        className={theme === option.value ? "is-active" : ""}
-                        aria-label={`Theme ${option.label}`}
-                        onClick={() => setTheme(option.value)}
-                      >
-                        <Icon name={option.icon} size={14} />
-                        <span>{option.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="field">
                   <span className="field-label">Tool activity logs</span>
-                  <div className="segmented theme-segmented" role="group" aria-label="Tool activity logs">
+                  <div className="segmented" role="group" aria-label="Tool activity logs">
                     <button
                       type="button"
                       className={viewMode === "normal" ? "is-active" : ""}
@@ -568,15 +542,46 @@ export function SettingsDialog({
                         >
                           <Icon name="edit" size={14} />
                         </button>
-                        <button
-                          type="button"
-                          className="icon-button ghost danger"
-                          aria-label={`Delete provider ${provider.label}`}
-                          onClick={() => void handleProviderDelete(provider.id)}
-                          disabled={providerAction !== ""}
-                        >
-                          <Icon name="trash" size={14} />
-                        </button>
+                        {pendingProviderDelete === provider.id ? (
+                          <span
+                            className="provider-confirm"
+                            role="group"
+                            aria-label={`Confirm deleting provider ${provider.label}`}
+                            onKeyDown={(event) => {
+                              if (event.key === "Escape") {
+                                event.stopPropagation();
+                                setPendingProviderDelete(null);
+                              }
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className="button small"
+                              autoFocus
+                              onClick={() => setPendingProviderDelete(null)}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="button small danger"
+                              disabled={providerAction !== ""}
+                              onClick={() => void handleProviderDelete(provider.id)}
+                            >
+                              Delete
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="icon-button ghost danger"
+                            aria-label={`Delete provider ${provider.label}`}
+                            onClick={() => setPendingProviderDelete(provider.id)}
+                            disabled={providerAction !== ""}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -756,7 +761,7 @@ export function SettingsDialog({
                 )}
                 <div className="field">
                   <span className="field-label">Approval policy</span>
-                  <div className="segmented theme-segmented" role="group" aria-label="Approval policy">
+                  <div className="segmented" role="group" aria-label="Approval policy">
                     <button
                       type="button"
                       className={mode === "ask" ? "is-active" : ""}
@@ -915,7 +920,7 @@ export function SettingsDialog({
 
                 <div className="field">
                   <span className="field-label">Browser automation adapter</span>
-                  <div className="segmented theme-segmented" role="group" aria-label="Browser automation adapter">
+                  <div className="segmented" role="group" aria-label="Browser automation adapter">
                     {BROWSER_ADAPTERS.map((option) => (
                       <button
                         key={option.value}

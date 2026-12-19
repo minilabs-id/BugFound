@@ -55,9 +55,10 @@ export function Composer({
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [modeSaving, setModeSaving] = useState(false);
+  const [confirmingAuto, setConfirmingAuto] = useState(false);
 
   const approvalMode: ApprovalMode = mode === "full_auto" ? "full_auto" : "ask";
-  const modeLabel = approvalMode === "full_auto" ? "Auto-approve" : "Ask";
+  const modeLabel = approvalMode === "full_auto" ? "Full auto" : "Ask";
 
   useLayoutEffect(() => {
     const el = resolvedRef.current;
@@ -116,28 +117,24 @@ export function Composer({
       /* The parent surfaces the error in the composer status slot. */
     } finally {
       setModeSaving(false);
+      setConfirmingAuto(false);
       setModeMenuOpen(false);
     }
   };
 
-  const hasText = input.trim().length > 0;
-  const action: "send" | "steer" | "stop" = busy ? (hasText ? "steer" : "stop") : "send";
-  const actionDisabled =
-    action === "send" ? !hasText : action === "steer" ? !hasText : stopping;
-  const actionTitle =
-    action === "send"
-      ? "Send message (Enter)"
-      : action === "steer"
-        ? "Steer running turn (Enter)"
-        : stopping
-          ? "Stopping…"
-          : "Stop turn (Esc)";
-  const actionIcon = action === "stop" ? "stop" : action === "steer" ? "steer" : "send";
-  const handleAction = () => {
-    if (action === "stop") onStop();
-    else if (action === "steer") onSteer();
-    else onSubmit();
+  const requestMode = (next: ApprovalMode) => {
+    if (next === approvalMode) {
+      setModeMenuOpen(false);
+      return;
+    }
+    if (next === "full_auto") {
+      setConfirmingAuto(true);
+      return;
+    }
+    void chooseMode(next);
   };
+
+  const hasText = input.trim().length > 0;
 
   const budgetLabel = budget
     ? `${formatCompactCount(budget.tokensUsed)}${
@@ -173,56 +170,87 @@ export function Composer({
             <button
               type="button"
               className={`f-btn f-permmode${approvalMode === "full_auto" ? " is-auto" : ""}`}
-              title="Approval policy — click to switch between Ask and Auto-approve"
+              title="Approval policy — switch between Ask and Full auto"
               aria-label={`Approval policy: ${modeLabel}`}
-              aria-haspopup="menu"
               aria-expanded={modeMenuOpen}
+              aria-controls="approval-policy-menu"
               disabled={modeSaving}
-              onClick={() => setModeMenuOpen((open) => !open)}
+              onClick={() => {
+                setConfirmingAuto(false);
+                setModeMenuOpen((open) => !open);
+              }}
             >
               <Icon name={approvalMode === "full_auto" ? "core" : "shield"} size={13} />
               <span>{modeLabel}</span>
             </button>
             {modeMenuOpen && (
-              <div className="f-menu" role="menu" aria-label="Approval policy">
-                <button
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={approvalMode === "ask"}
-                  className="f-menu-item"
-                  disabled={modeSaving}
-                  onClick={() => void chooseMode("ask")}
-                >
-                  <span className="f-menu-item-title">
-                    <span>Ask</span>
-                    {approvalMode === "ask" && (
-                      <Icon name="check" size={12} className="f-menu-check" />
-                    )}
-                  </span>
-                  <span className="f-menu-item-desc">
-                    Approve tools that need consent, such as scope lock and state-changing
-                    requests.
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={approvalMode === "full_auto"}
-                  className="f-menu-item"
-                  disabled={modeSaving}
-                  onClick={() => void chooseMode("full_auto")}
-                >
-                  <span className="f-menu-item-title">
-                    <span>Auto-approve</span>
-                    {approvalMode === "full_auto" && (
-                      <Icon name="check" size={12} className="f-menu-check" />
-                    )}
-                  </span>
-                  <span className="f-menu-item-desc">
-                    Run within policy without prompts. Scope, method, and budget limits still
-                    apply.
-                  </span>
-                </button>
+              <div id="approval-policy-menu" className="f-menu" role="group" aria-label="Approval policy">
+                {confirmingAuto ? (
+                  <div className="f-menu-confirm" role="group" aria-label="Confirm Full auto">
+                    <span className="f-menu-item-title">Switch to Full auto?</span>
+                    <span className="f-menu-item-desc">
+                      Tools can run without asking for approval. Scope, HTTP methods, rate limit,
+                      and budgets still apply.
+                    </span>
+                    <div className="f-menu-confirm-actions">
+                      <button
+                        type="button"
+                        className="button small"
+                        onClick={() => setConfirmingAuto(false)}
+                        disabled={modeSaving}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="button small primary"
+                        onClick={() => void chooseMode("full_auto")}
+                        disabled={modeSaving}
+                      >
+                        {modeSaving ? "Switching…" : "Switch to Full auto"}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      aria-pressed={approvalMode === "ask"}
+                      className="f-menu-item"
+                      disabled={modeSaving}
+                      onClick={() => requestMode("ask")}
+                    >
+                      <span className="f-menu-item-title">
+                        <span>Ask</span>
+                        {approvalMode === "ask" && (
+                          <Icon name="check" size={12} className="f-menu-check" />
+                        )}
+                      </span>
+                      <span className="f-menu-item-desc">
+                        Approve tools that need consent, such as scope lock and state-changing
+                        requests.
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={approvalMode === "full_auto"}
+                      className="f-menu-item"
+                      disabled={modeSaving}
+                      onClick={() => requestMode("full_auto")}
+                    >
+                      <span className="f-menu-item-title">
+                        <span>Full auto</span>
+                        {approvalMode === "full_auto" && (
+                          <Icon name="check" size={12} className="f-menu-check" />
+                        )}
+                      </span>
+                      <span className="f-menu-item-desc">
+                        Run within policy without prompts. Scope, method, and budget limits still
+                        apply.
+                      </span>
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -243,16 +271,40 @@ export function Composer({
               {budgetLabel}
             </span>
           )}
-          <button
-            type="button"
-            className={`send-btn ${action}`}
-            title={actionTitle}
-            aria-label={actionTitle}
-            onClick={handleAction}
-            disabled={actionDisabled}
-          >
-            <Icon name={actionIcon} size={action === "stop" ? 13 : 16} />
-          </button>
+          {busy && hasText && (
+            <button
+              type="button"
+              className="send-btn steer"
+              title="Steer running turn (Enter)"
+              aria-label="Steer running turn"
+              onClick={onSteer}
+            >
+              <Icon name="steer" size={15} />
+            </button>
+          )}
+          {busy ? (
+            <button
+              type="button"
+              className="send-btn stop"
+              title={stopping ? "Stopping…" : "Stop turn (Esc)"}
+              aria-label={stopping ? "Stopping turn" : "Stop turn"}
+              onClick={onStop}
+              disabled={stopping}
+            >
+              <Icon name="stop" size={13} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="send-btn send"
+              title="Send message (Enter)"
+              aria-label="Send message"
+              onClick={onSubmit}
+              disabled={!hasText}
+            >
+              <Icon name="send" size={16} />
+            </button>
+          )}
         </div>
       </div>
     </div>

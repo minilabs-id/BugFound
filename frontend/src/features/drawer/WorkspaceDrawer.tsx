@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { Icon } from "../../components/Icon";
+import { tabIndexForKey } from "../../lib/tabs";
+import { useFocusTrap } from "../../lib/useFocusTrap";
 import {
   auditEvents,
   evidenceBindFinding,
@@ -38,6 +47,7 @@ interface Props {
 }
 
 const ALL_METHODS = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
+const DRAWER_TABS: DrawerTab[] = ["scope", "evidence", "report"];
 
 const PHASE_OPTIONS: { value: HarnessPhase; label: string }[] = [
   { value: "intake", label: "Intake — reading brief" },
@@ -53,6 +63,101 @@ function parseLines(raw: string): string[] {
     .split(/[\n,]/)
     .map((line) => line.trim())
     .filter(Boolean);
+}
+
+interface ScopeDraft {
+  programName: string;
+  programUrl: string;
+  tlpLabel: string;
+  inScopeText: string;
+  outOfScopeText: string;
+  allowedMethods: string[];
+  maxRps: string;
+  allowNetworkWrite: boolean;
+  roeNotes: string;
+  phase: HarnessPhase;
+}
+
+const SCOPE_DRAFT_PREFIX = "bugfound.scopeDraft.";
+
+function scopeDraftKey(sessionId: string): string {
+  return `${SCOPE_DRAFT_PREFIX}${sessionId}`;
+}
+
+function draftFromProfile(profile: SessionProfile | null): ScopeDraft {
+  return {
+    programName: profile?.programName ?? "",
+    programUrl: profile?.programUrl ?? "",
+    tlpLabel: profile?.tlpLabel ?? "TLP:RED",
+    inScopeText: (profile?.inScope ?? []).join("\n"),
+    outOfScopeText: (profile?.outOfScope ?? []).join("\n"),
+    allowedMethods: profile?.allowedMethods?.length
+      ? profile.allowedMethods
+      : ["GET", "HEAD", "OPTIONS"],
+    maxRps: String(profile?.maxRps ?? 5),
+    allowNetworkWrite: Boolean(profile?.allowNetworkWrite),
+    roeNotes: profile?.roeNotes ?? "",
+    phase: profile?.phase ?? "intake",
+  };
+}
+
+function draftSignature(draft: ScopeDraft): string {
+  const rps = Math.max(1, Math.min(30, Number(draft.maxRps) || 5));
+  return JSON.stringify({
+    programName: draft.programName.trim(),
+    programUrl: draft.programUrl.trim(),
+    tlpLabel: draft.tlpLabel,
+    inScope: parseLines(draft.inScopeText),
+    outOfScope: parseLines(draft.outOfScopeText),
+    allowedMethods: [...draft.allowedMethods].sort(),
+    maxRps: rps,
+    allowNetworkWrite: draft.allowNetworkWrite,
+    roeNotes: draft.roeNotes.trim(),
+    phase: draft.phase,
+  });
+}
+
+function readScopeDraft(sessionId: string): ScopeDraft | null {
+  try {
+    const raw = window.sessionStorage.getItem(scopeDraftKey(sessionId));
+    if (!raw) return null;
+    const value = JSON.parse(raw) as Partial<ScopeDraft>;
+    const phase = PHASE_OPTIONS.some((option) => option.value === value.phase)
+      ? (value.phase as HarnessPhase)
+      : "intake";
+    return {
+      programName: typeof value.programName === "string" ? value.programName : "",
+      programUrl: typeof value.programUrl === "string" ? value.programUrl : "",
+      tlpLabel: typeof value.tlpLabel === "string" ? value.tlpLabel : "TLP:RED",
+      inScopeText: typeof value.inScopeText === "string" ? value.inScopeText : "",
+      outOfScopeText: typeof value.outOfScopeText === "string" ? value.outOfScopeText : "",
+      allowedMethods: Array.isArray(value.allowedMethods)
+        ? value.allowedMethods.filter((method): method is string => typeof method === "string")
+        : ["GET", "HEAD", "OPTIONS"],
+      maxRps: typeof value.maxRps === "string" ? value.maxRps : "5",
+      allowNetworkWrite: Boolean(value.allowNetworkWrite),
+      roeNotes: typeof value.roeNotes === "string" ? value.roeNotes : "",
+      phase,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeScopeDraft(sessionId: string, draft: ScopeDraft) {
+  try {
+    window.sessionStorage.setItem(scopeDraftKey(sessionId), JSON.stringify(draft));
+  } catch {
+    // Storage can be unavailable; the in-memory form still works.
+  }
+}
+
+function clearScopeDraft(sessionId: string) {
+  try {
+    window.sessionStorage.removeItem(scopeDraftKey(sessionId));
+  } catch {
+    // Ignore unavailable storage.
+  }
 }
 
 function parseHeadersText(raw: string): Record<string, string> {
@@ -96,6 +201,17 @@ export function WorkspaceDrawer({
   onRefreshSession,
   onSelectFinding,
 }: Props) {
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useFocusTrap({
+    enabled: open,
+    containerRef: drawerRef,
+    onClose,
+    initialFocusSelector: 'button[aria-label="Close drawer"]',
+    inertExcludeSelector: ".workspace-drawer-backdrop",
+  });
+
   // Scope & ROE state
   const [importUrl, setImportUrl] = useState("");
   const [importText, setImportText] = useState("");
@@ -137,23 +253,89 @@ export function WorkspaceDrawer({
   const [auditList, setAuditList] = useState<AuditEventView[]>([]);
   const [showAudit, setShowAudit] = useState(false);
 
-  // Sync scope form with session profile
+  const currentDraft = useMemo<ScopeDraft>(
+    () => ({
+      programName,
+      programUrl,
+      tlpLabel,
+      inScopeText,
+      outOfScopeText,
+      allowedMethods,
+      maxRps,
+      allowNetworkWrite,
+      roeNotes,
+      phase,
+    }),
+    [
+      programName,
+      programUrl,
+      tlpLabel,
+      inScopeText,
+      outOfScopeText,
+      allowedMethods,
+      maxRps,
+      allowNetworkWrite,
+      roeNotes,
+      phase,
+    ],
+  );
+  const isScopeDirty = useMemo(
+    () => draftSignature(currentDraft) !== draftSignature(draftFromProfile(profile)),
+    [currentDraft, profile],
+  );
+  const currentDraftRef = useRef(currentDraft);
+  currentDraftRef.current = currentDraft;
+  const isScopeDirtyRef = useRef(isScopeDirty);
+  isScopeDirtyRef.current = isScopeDirty;
+  const sessionIdRef = useRef(sessionId);
+  const lastProfileSignatureRef = useRef("");
+
+  const applyScopeDraft = useCallback((draft: ScopeDraft) => {
+    setProgramName(draft.programName);
+    setProgramUrl(draft.programUrl);
+    setTlpLabel(draft.tlpLabel);
+    setInScopeText(draft.inScopeText);
+    setOutOfScopeText(draft.outOfScopeText);
+    setAllowedMethods(draft.allowedMethods);
+    setMaxRps(draft.maxRps);
+    setAllowNetworkWrite(draft.allowNetworkWrite);
+    setRoeNotes(draft.roeNotes);
+    setPhase(draft.phase);
+  }, []);
+
+  // Sync scope form with the session profile, preserving unsaved drafts across
+  // session switches instead of silently overwriting them.
   useEffect(() => {
-    setProgramName(profile?.programName ?? "");
-    setProgramUrl(profile?.programUrl ?? "");
-    setTlpLabel(profile?.tlpLabel ?? "TLP:RED");
-    setInScopeText((profile?.inScope ?? []).join("\n"));
-    setOutOfScopeText((profile?.outOfScope ?? []).join("\n"));
-    setAllowedMethods(
-      profile?.allowedMethods?.length ? profile.allowedMethods : ["GET", "HEAD", "OPTIONS"],
+    const previous = sessionIdRef.current;
+    const nextId = profile?.sessionId ?? sessionId ?? null;
+    const profileDraft = draftFromProfile(profile);
+    const profileSignature = draftSignature(profileDraft);
+    if (previous === nextId && profileSignature === lastProfileSignatureRef.current) return;
+
+    if (isScopeDirtyRef.current && previous) {
+      writeScopeDraft(previous, currentDraftRef.current);
+    }
+    sessionIdRef.current = nextId;
+    lastProfileSignatureRef.current = profileSignature;
+    const restored = nextId ? readScopeDraft(nextId) : null;
+    applyScopeDraft(restored ?? profileDraft);
+    setScopeFeedback(
+      restored
+        ? { tone: "ok", text: "Restored unsaved Scope & ROE draft for this session." }
+        : null,
     );
-    setMaxRps(String(profile?.maxRps ?? 5));
-    setAllowNetworkWrite(Boolean(profile?.allowNetworkWrite));
-    setRoeNotes(profile?.roeNotes ?? "");
-    setPhase(profile?.phase ?? "intake");
-    setScopeFeedback(null);
     setImportStatus(null);
-  }, [profile]);
+  }, [applyScopeDraft, profile, sessionId]);
+
+  useEffect(() => {
+    if (!isScopeDirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [isScopeDirty]);
 
   // Keep selected capture valid & prefill replay form
   const selectedCapture = useMemo(
@@ -212,17 +394,13 @@ export function WorkspaceDrawer({
     }
   }, [open, tab, loadReportData, evidence.length, findings.length, profile?.scopeStatus]);
 
-  // Escape closes drawer
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const handleTabKey = (event: KeyboardEvent<HTMLButtonElement>, current: number) => {
+    const next = tabIndexForKey(event.key, current, DRAWER_TABS.length);
+    if (next === null) return;
+    event.preventDefault();
+    onTabChange(DRAWER_TABS[next]);
+    tabRefs.current[next]?.focus();
+  };
 
   const toggleMethod = (method: string) => {
     setAllowedMethods((current) => {
@@ -281,6 +459,7 @@ export function WorkspaceDrawer({
     try {
       const targetSessionId = await saveDraftProfile();
       await onRefreshSession(targetSessionId);
+      clearScopeDraft(targetSessionId);
       setScopeFeedback({ tone: "ok", text: "Session Scope & ROE saved." });
     } catch (err) {
       setScopeFeedback({ tone: "err", text: errorMessage(err) });
@@ -297,6 +476,7 @@ export function WorkspaceDrawer({
       const willLock = profile?.scopeStatus !== "locked";
       await sessionScopeLock(targetSessionId, willLock);
       await onRefreshSession(targetSessionId);
+      clearScopeDraft(targetSessionId);
       setScopeFeedback({
         tone: "ok",
         text: willLock
@@ -308,6 +488,12 @@ export function WorkspaceDrawer({
     } finally {
       setLockingScope(false);
     }
+  };
+
+  const handleDiscardDraft = () => {
+    if (sessionIdRef.current) clearScopeDraft(sessionIdRef.current);
+    applyScopeDraft(draftFromProfile(profile));
+    setScopeFeedback({ tone: "ok", text: "Unsaved draft discarded." });
   };
 
   const handleRunReplay = async () => {
@@ -388,14 +574,18 @@ export function WorkspaceDrawer({
         onClick={onClose}
       />
       <aside
+        ref={drawerRef}
         className="workspace-drawer"
-        aria-label="Bug bounty workspace drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="workspace-drawer-title"
+        tabIndex={-1}
       >
         <header className="workspace-drawer-hero">
           <div className="drawer-hero-top">
             <div className="drawer-hero-heading">
               <span className="drawer-hero-eyebrow">Engagement workspace</span>
-              <h2>{displayName}</h2>
+              <h2 id="workspace-drawer-title">{displayName}</h2>
               <span className="drawer-hero-target mono" title={displayTarget}>
                 {displayTarget}
               </span>
@@ -427,6 +617,7 @@ export function WorkspaceDrawer({
             <button
               type="button"
               className={`drawer-metric${tab === "scope" ? " is-active" : ""}`}
+              aria-current={tab === "scope" ? "page" : undefined}
               onClick={() => onTabChange("scope")}
               title="Open Scope & ROE"
             >
@@ -436,6 +627,7 @@ export function WorkspaceDrawer({
             <button
               type="button"
               className={`drawer-metric${tab === "evidence" ? " is-active" : ""}`}
+              aria-current={tab === "evidence" ? "page" : undefined}
               onClick={() => onTabChange("evidence")}
               title="Open Evidence"
             >
@@ -445,6 +637,7 @@ export function WorkspaceDrawer({
             <button
               type="button"
               className={`drawer-metric${tab === "report" ? " is-active" : ""}`}
+              aria-current={tab === "report" ? "page" : undefined}
               onClick={() => onTabChange("report")}
               title="Open Report"
             >
@@ -457,7 +650,7 @@ export function WorkspaceDrawer({
             >
               <span className="drawer-metric-value tabular">
                 {maxRpsValue}
-                <span className="drawer-metric-unit"> rps</span>
+                <span className="drawer-metric-unit"> RPS</span>
               </span>
               <span className="drawer-metric-label">{allowedMethodCount} methods</span>
             </div>
@@ -466,38 +659,59 @@ export function WorkspaceDrawer({
 
         <div className="workspace-drawer-tabs" role="tablist" aria-label="Workspace panels">
           <button
+            ref={(node) => { tabRefs.current[0] = node; }}
+            id="drawer-tab-scope"
             type="button"
             role="tab"
             aria-selected={tab === "scope"}
+            aria-controls="drawer-panel"
+            tabIndex={tab === "scope" ? 0 : -1}
             className={`drawer-tab-btn${tab === "scope" ? " is-active" : ""}`}
             onClick={() => onTabChange("scope")}
+            onKeyDown={(event) => handleTabKey(event, 0)}
           >
             <Icon name={isLocked ? "lock" : "unlock"} size={13} />
             <span>Scope & ROE</span>
           </button>
           <button
+            ref={(node) => { tabRefs.current[1] = node; }}
+            id="drawer-tab-evidence"
             type="button"
             role="tab"
             aria-selected={tab === "evidence"}
+            aria-controls="drawer-panel"
+            tabIndex={tab === "evidence" ? 0 : -1}
             className={`drawer-tab-btn${tab === "evidence" ? " is-active" : ""}`}
             onClick={() => onTabChange("evidence")}
+            onKeyDown={(event) => handleTabKey(event, 1)}
           >
             <Icon name="diff" size={13} />
             <span>Evidence</span>
           </button>
           <button
+            ref={(node) => { tabRefs.current[2] = node; }}
+            id="drawer-tab-report"
             type="button"
             role="tab"
             aria-selected={tab === "report"}
+            aria-controls="drawer-panel"
+            tabIndex={tab === "report" ? 0 : -1}
             className={`drawer-tab-btn${tab === "report" ? " is-active" : ""}`}
             onClick={() => onTabChange("report")}
+            onKeyDown={(event) => handleTabKey(event, 2)}
           >
             <Icon name="fileText" size={13} />
             <span>Report</span>
           </button>
         </div>
 
-        <div className="workspace-drawer-body">
+        <div
+          className="workspace-drawer-body"
+          id="drawer-panel"
+          role="tabpanel"
+          aria-labelledby={`drawer-tab-${tab}`}
+          tabIndex={0}
+        >
           {tab === "scope" && (
             <div className="drawer-section-stack">
               <section className="drawer-section">
@@ -701,17 +915,27 @@ export function WorkspaceDrawer({
               </section>
 
               <div className="drawer-save-bar">
+                {isScopeDirty && (
+                  <span className="form-status warn">
+                    Unsaved draft — kept per session until saved or discarded.
+                  </span>
+                )}
                 {scopeFeedback && (
                   <span className={`form-status ${scopeFeedback.tone}`}>
                     {scopeFeedback.text}
                   </span>
                 )}
                 <div className="drawer-action-bar">
+                  {isScopeDirty && (
+                    <button type="button" className="button small" onClick={handleDiscardDraft}>
+                      <span>Discard</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="button small"
                     onClick={() => void handleSaveScope()}
-                    disabled={savingScope || lockingScope}
+                    disabled={savingScope || lockingScope || !isScopeDirty}
                   >
                     <span>{savingScope ? "Saving…" : "Save draft"}</span>
                   </button>
@@ -810,7 +1034,8 @@ export function WorkspaceDrawer({
                     type="button"
                     className="button small primary"
                     onClick={() => void handleRunReplay()}
-                    disabled={replaying || !sessionId || !replayUrl.trim()}
+                    disabled={replaying || !sessionId || !replayUrl.trim() || !isLocked}
+                    title={isLocked ? undefined : "Lock Scope & ROE before replaying"}
                   >
                     <Icon name="play" size={13} />
                     <span>{replaying ? "Replaying…" : "Run Scoped Replay"}</span>

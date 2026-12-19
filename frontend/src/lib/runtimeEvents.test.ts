@@ -5,6 +5,7 @@ import type { RuntimeUiState } from "./runtimeEvents";
 const state = (activeSession: string | null = null, busy = false): RuntimeUiState => ({
   status: { activeSession, busy },
   events: [],
+  activity: null,
 });
 
 describe("applyRuntimeEvent", () => {
@@ -13,6 +14,18 @@ describe("applyRuntimeEvent", () => {
     expect(started.status).toEqual({ activeSession: "a", busy: true });
     const delta = applyRuntimeEvent(started, { kind: "delta", sessionId: "a", text: "x" });
     expect(delta.status).toEqual({ activeSession: "a", busy: true });
+  });
+
+  it("tracks live activity and clears it at the turn boundary", () => {
+    const started = applyRuntimeEvent(state(), { kind: "started", sessionId: "a" });
+    const running = applyRuntimeEvent(started, { kind: "activity", label: "running http_request" });
+    expect(running.activity).toBe("running http_request");
+    const finished = applyRuntimeEvent(running, {
+      kind: "finished",
+      sessionId: "a",
+      text: "done",
+    });
+    expect(finished.activity).toBeNull();
   });
 
   it("clears on a matching finished event", () => {

@@ -44,6 +44,10 @@ pub enum RuntimeEvent {
     Status {
         state: String,
     },
+    /// Short, already-redacted live activity label for the turn status slot.
+    Activity {
+        label: String,
+    },
     /// One supervised tool call in an engagement, for the timeline step rows.
     /// `detail` is already redacted by the caller.
     ToolAction {
@@ -176,6 +180,7 @@ impl RuntimeHandle {
                             worker_busy.clone(),
                         );
                         let forwarder = forward_deltas(delta_rx, &events, String::new());
+                        let activity_events = events.clone();
                         // NOTE: `runtime.block_on` must stay in this scope but no
                         // guard of `active`/`busy` may be held across it, and no
                         // re-lock of `active` may happen inside it: the watcher
@@ -183,7 +188,11 @@ impl RuntimeHandle {
                         // the session after the turn therefore happens after the
                         // join, never inside the blocking section.
                         let outcome = runtime.block_on(async {
-                            let runner = build_runner(&store, &config, None)?;
+                            let runner = build_runner(&store, &config, None)?.with_activity_sink(
+                                move |label| {
+                                    let _ = activity_events.send(RuntimeEvent::Activity { label });
+                                },
+                            );
                             let text = runner
                                 .run_goal_stream_reported(&text, Some(delta_tx), Some(session_tx))
                                 .await?;
@@ -215,8 +224,12 @@ impl RuntimeHandle {
                         );
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
                         let forwarder = forward_deltas(delta_rx, &events, session.clone());
+                        let activity_events = events.clone();
                         let outcome = runtime.block_on(async {
-                            let runner = build_runner(&store, &config, Some(&session))?;
+                            let runner = build_runner(&store, &config, Some(&session))?
+                                .with_activity_sink(move |label| {
+                                    let _ = activity_events.send(RuntimeEvent::Activity { label });
+                                });
                             let text = runner.chat_turn(&session, &text, Some(delta_tx)).await?;
                             Ok((session.clone(), text))
                         });
@@ -245,8 +258,12 @@ impl RuntimeHandle {
                         );
                         let (delta_tx, delta_rx) = tokio::sync::mpsc::unbounded_channel();
                         let forwarder = forward_deltas(delta_rx, &events, session.clone());
+                        let activity_events = events.clone();
                         let outcome = runtime.block_on(async {
-                            let runner = build_runner(&store, &config, Some(&session))?;
+                            let runner = build_runner(&store, &config, Some(&session))?
+                                .with_activity_sink(move |label| {
+                                    let _ = activity_events.send(RuntimeEvent::Activity { label });
+                                });
                             let text = runner
                                 .resume_session_for_approval(
                                     &session,

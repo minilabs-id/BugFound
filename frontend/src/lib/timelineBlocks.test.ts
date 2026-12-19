@@ -24,20 +24,21 @@ describe("timelineBlocks helpers", () => {
     expect(group.type).toBe("activity-group");
     if (group.type === "activity-group") {
       expect(group.items).toHaveLength(2);
-      expect(group.channels).toEqual(["scope", "tool"]);
       expect(group.timeRange).toBeTruthy();
     }
   });
 
-  it("omits internal system messages", () => {
+  it("omits the leading system prompt but keeps later system notices", () => {
     const withSystem: TimelineItem[] = [
       { id: "sys1", kind: "system", role: "system", text: "Internal system prompt", ts: null, meta: null },
       ...SAMPLE_ITEMS,
+      { id: "sys2", kind: "system", role: "system", text: "Context compacted", ts: null, meta: null },
     ];
     expect(groupTimelineItems(withSystem).map((b) => b.id)).toEqual([
       "m1",
       "act-group-a1",
       "m2",
+      "sys2",
     ]);
   });
 
@@ -55,9 +56,16 @@ describe("timelineBlocks helpers", () => {
     expect(turns[1]?.blocks.map((b) => b.id)).toEqual(["m4"]);
   });
 
-  it("computes a turn duration from its first to last timestamped item", () => {
+  it("computes a turn duration and marks missing timestamps as approximate", () => {
     const turns = buildTimelineTurns(groupTimelineItems(SAMPLE_ITEMS));
-    expect(turnDurationMs(turns[0]!)).toBe(8 * 60 * 1000 + 6 * 1000);
+    expect(turnDurationMs(turns[0]!)).toEqual({ ms: 8 * 60 * 1000 + 6 * 1000, approximate: false });
+    const withMissing = buildTimelineTurns(
+      groupTimelineItems([
+        ...SAMPLE_ITEMS,
+        { id: "m3", kind: "assistant", role: "assistant", text: "No timestamp", ts: null, meta: null },
+      ]),
+    );
+    expect(turnDurationMs(withMissing[0]!)?.approximate).toBe(true);
     expect(
       turnDurationMs({
         id: "turn-empty",

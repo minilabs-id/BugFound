@@ -4,17 +4,24 @@ import type { RuntimeEvent, RuntimeStatus } from "./types";
 export interface RuntimeUiState {
   status: RuntimeStatus;
   events: RuntimeEvent[];
+  /** Latest live activity label from the runner, cleared at turn boundaries. */
+  activity: string | null;
 }
 
 const HISTORY_LIMIT = 40;
 
 export function applyRuntimeEvent(state: RuntimeUiState, event: RuntimeEvent): RuntimeUiState {
   let status = state.status;
+  let activity = state.activity;
 
   switch (event.kind) {
     case "started":
     case "delta":
       status = { activeSession: event.sessionId, busy: true };
+      if (event.kind === "started") activity = null;
+      break;
+    case "activity":
+      activity = event.label;
       break;
     case "finished":
       // An empty session id means an unscoped terminal event (e.g. an
@@ -22,6 +29,7 @@ export function applyRuntimeEvent(state: RuntimeUiState, event: RuntimeEvent): R
       // not clear a newly started session's busy state.
       if (!event.sessionId || event.sessionId === status.activeSession) {
         status = { activeSession: null, busy: false };
+        activity = null;
       }
       break;
     case "error":
@@ -29,6 +37,7 @@ export function applyRuntimeEvent(state: RuntimeUiState, event: RuntimeEvent): R
       // session; an unattributed error is treated as a terminal command error.
       if (!event.sessionId || event.sessionId === status.activeSession) {
         status = { activeSession: null, busy: false };
+        activity = null;
       }
       break;
     case "status":
@@ -42,6 +51,7 @@ export function applyRuntimeEvent(state: RuntimeUiState, event: RuntimeEvent): R
 
   return {
     status,
+    activity,
     events: repeatedError ? state.events : [...state.events.slice(-HISTORY_LIMIT), event],
   };
 }
@@ -77,6 +87,8 @@ export function describeEvent(event: RuntimeEvent): string {
       return `error · ${event.text}`;
     case "status":
       return `status · ${event.state}`;
+    case "activity":
+      return `activity · ${event.label}`;
     default:
       return `event · ${String((event as { kind?: string }).kind ?? "unknown")}`;
   }

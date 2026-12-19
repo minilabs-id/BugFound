@@ -823,6 +823,8 @@ pub struct Runner {
     budget_inheritance: Option<BudgetInheritance>,
     /// Per-runner heartbeat override (used by tests).
     lease_heartbeat_override: Option<Duration>,
+    /// Optional live activity labels (tool/step) for the desktop status slot.
+    activity_sink: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl Runner {
@@ -845,6 +847,19 @@ impl Runner {
             cooldowns: Mutex::new(HashMap::new()),
             budget_inheritance: None,
             lease_heartbeat_override: None,
+            activity_sink: None,
+        }
+    }
+
+    /// Forward short, already-safe activity labels to a UI bridge.
+    pub fn with_activity_sink(mut self, sink: impl Fn(String) + Send + Sync + 'static) -> Self {
+        self.activity_sink = Some(Arc::new(sink));
+        self
+    }
+
+    fn emit_activity(&self, label: impl Into<String>) {
+        if let Some(sink) = &self.activity_sink {
+            sink(label.into());
         }
     }
 
@@ -2821,6 +2836,7 @@ impl Runner {
             let _ = self.renew_claim(session_id);
             info!(step, session=%session_id, "runner step");
             self.log_event(session_id, "debug", "step.start", &format!("step={step}"));
+            self.emit_activity(format!("step {step}"));
 
             let history = self.store.list_messages(session_id)?;
             let history_len = history.len();
@@ -3023,6 +3039,7 @@ impl Runner {
                                     self.tools.host_risk(&spec.name)
                                 ),
                             );
+                            self.emit_activity(format!("running {}", spec.name));
                             let result = self
                                 .run_tool_recorded(
                                     session_id,
@@ -3064,6 +3081,7 @@ impl Runner {
                                         "tool.result",
                                         &format!("tool={} ok={}", spec.name, r.ok),
                                     );
+                                    self.emit_activity("thinking");
                                 }
                                 Err(e) => {
                                     let text = format!("ok=false error={e}");
@@ -3081,6 +3099,7 @@ impl Runner {
                                         "tool.error",
                                         &format!("tool={} error={e}", spec.name),
                                     );
+                                    self.emit_activity("thinking");
                                     if is_lease_failure(&e) {
                                         return Err(e);
                                     }
@@ -3100,6 +3119,7 @@ impl Runner {
                             // `create_approval` is kept for compatibility but
                             // would double-insert here, so it is not used.
                             let now_ts = Timestamp::now();
+                            self.emit_activity(format!("waiting approval for {}", spec.name));
                             let approval = Approval {
                                 id: Uuid::new_v4().to_string(),
                                 session_id: session_id.to_string(),

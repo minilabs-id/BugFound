@@ -4,6 +4,7 @@ import {
   buildTimelineTurns,
   formatMessageTime,
   groupTimelineItems,
+  humanizeActivityChannel,
   isNearBottom,
   turnDurationMs,
   type ActivityGroupBlock,
@@ -30,19 +31,20 @@ interface Props {
 
 const STARTERS = [
   {
-    title: "Baca policy & kunci scope",
-    desc: "Tempel URL policy; agent merangkum Scope & ROE.",
-    value: "Saya mau ikut program bug bounty ini. Baca policy di [tempel URL policy] lalu ringkas scope & ROE-nya.",
+    title: "Read policy & lock scope",
+    desc: "Paste a policy URL; the agent summarizes Scope & ROE.",
+    value:
+      "I want to join this bug bounty program. Read the policy at [paste policy URL], then summarize Scope & ROE.",
   },
   {
-    title: "Mulai recon",
-    desc: "Petakan aset dan uji sesuai ROE setelah scope terkunci.",
-    value: "Setelah scope dikunci, mulai recon awal dan susun rencana pengujian.",
+    title: "Start recon",
+    desc: "Map assets and test within ROE once scope is locked.",
+    value: "Once scope is locked, start initial recon and outline the test plan.",
   },
   {
-    title: "Validasi & laporan",
-    desc: "Simpan bukti, validasi finding, lalu render laporan Markdown.",
-    value: "Bantu validasi temuan yang ada, simpan bukti, dan siapkan laporan Markdown.",
+    title: "Validate & report",
+    desc: "Save evidence, validate findings, then render the Markdown report.",
+    value: "Help validate the existing finding, save evidence, and prepare the Markdown report.",
   },
 ];
 
@@ -56,17 +58,21 @@ function extractChannel(meta: string | null): string | null {
 }
 
 function ActivityGroup({ block }: { block: ActivityGroupBlock }) {
+  const [failuresOnly, setFailuresOnly] = useState(false);
   const count = block.items.length;
   const failures = block.items.filter((entry) => isToolFailureText(entry.text)).length;
   const counts = new Map<string, number>();
   for (const entry of block.items) {
-    const channel = extractChannel(entry.meta) ?? "event";
+    const channel = humanizeActivityChannel(extractChannel(entry.meta));
     counts.set(channel, (counts.get(channel) ?? 0) + 1);
   }
   const parts = [...counts.entries()].slice(0, 5);
   const hidden = counts.size - parts.length;
   const recap = parts.map(([channel, n]) => `${n} ${channel}`).join(" · ");
   const summary = hidden > 0 ? `${recap} · +${hidden}` : recap;
+  const visible = failuresOnly
+    ? block.items.filter((entry) => isToolFailureText(entry.text))
+    : block.items;
   return (
     <details className={`turn-act${failures > 0 ? " has-failure" : ""}`}>
       <summary
@@ -80,11 +86,29 @@ function ActivityGroup({ block }: { block: ActivityGroupBlock }) {
         {failures > 0 && <span className="act-chip-fail">{failures} failed</span>}
       </summary>
       <div className="turn-act-panel">
+        <div className="turn-act-panel-head">
+          <span className="mono tabular">
+            {count} {count === 1 ? "event" : "events"}
+            {block.timeRange ? ` · ${block.timeRange}` : ""}
+          </span>
+          {failures > 0 && (
+            <button
+              type="button"
+              className="turn-act-filter"
+              aria-pressed={failuresOnly}
+              onClick={() => setFailuresOnly((value) => !value)}
+            >
+              {failuresOnly ? `Show all (${count})` : `Only failures (${failures})`}
+            </button>
+          )}
+        </div>
         <div className="turn-act-list">
-          {block.items.map((entry) => {
+          {visible.map((entry) => {
             const time = formatMessageTime(entry.ts);
             const channel = extractChannel(entry.meta);
-            const meta = [time, channel].filter(Boolean).join(" · ");
+            const meta = [time, channel ? humanizeActivityChannel(channel) : null]
+              .filter(Boolean)
+              .join(" · ");
             const failure = isToolFailureText(entry.text);
             return (
               <div className={`turn-act-row${failure ? " is-failure" : ""}`} key={entry.id}>
@@ -103,7 +127,10 @@ function turnReplyText(turn: TimelineTurn): string {
   return turn.blocks
     .filter(
       (block): block is MessageBlock =>
-        block.type === "message" && !block.isToolFailure && block.item.kind !== "user",
+        block.type === "message" &&
+        !block.isToolFailure &&
+        block.item.kind !== "user" &&
+        block.item.kind !== "system",
     )
     .map((block) => block.item.text)
     .join("\n\n");
@@ -130,6 +157,19 @@ export function Timeline({
   const blocks = useMemo(() => groupTimelineItems(messages), [messages]);
   const turns = useMemo(() => buildTimelineTurns(blocks), [blocks]);
   const hasContent = turns.length > 0 || Boolean(stream) || busy || approvals.length > 0;
+  const approvalBlock =
+    approvals.length > 0 ? (
+      <div className="inline-approvals">
+        {approvals.map((approval) => (
+          <ApprovalCard
+            key={approval.id}
+            approval={approval}
+            decide={decide}
+            highlighted={highlightedApprovalId === approval.id}
+          />
+        ))}
+      </div>
+    ) : null;
 
   useEffect(() => {
     return () => {
@@ -294,6 +334,16 @@ export function Timeline({
                           </div>
                         );
                       }
+                      if (block.item.kind === "system" || block.item.role === "system") {
+                        return (
+                          <details className="turn-notice" key={block.id}>
+                            <summary>System notice</summary>
+                            <div className="turn-notice-body">
+                              <MessageText text={block.item.text} />
+                            </div>
+                          </details>
+                        );
+                      }
                       return (
                         <div className="assistant-md" key={block.id}>
                           <MessageText text={block.item.text} />
@@ -307,6 +357,8 @@ export function Timeline({
                         <span className="stream-caret" aria-hidden="true" />
                       </div>
                     )}
+
+                    {isLast && approvalBlock}
 
                     {showFooter && (
                       <div className="turn-footer">
@@ -322,9 +374,17 @@ export function Timeline({
                           </button>
                         )}
                         {duration !== null && (
-                          <span className="turn-footer-meta tabular">
+                          <span
+                            className="turn-footer-meta tabular"
+                            title={
+                              duration.approximate
+                                ? "Lower bound: some items in this turn have no timestamp."
+                                : "Turn duration"
+                            }
+                          >
                             {replyText.trim().length > 0 ? "· " : ""}
-                            {formatElapsed(duration)}
+                            {duration.approximate ? "~" : ""}
+                            {formatElapsed(duration.ms)}
                           </span>
                         )}
                       </div>
@@ -340,18 +400,7 @@ export function Timeline({
                 </div>
               )}
 
-              {approvals.length > 0 && (
-                <div className="inline-approvals">
-                  {approvals.map((approval) => (
-                    <ApprovalCard
-                      key={approval.id}
-                      approval={approval}
-                      decide={decide}
-                      highlighted={highlightedApprovalId === approval.id}
-                    />
-                  ))}
-                </div>
-              )}
+              {turns.length === 0 && approvalBlock}
 
             </div>
           )}

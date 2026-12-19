@@ -3,10 +3,6 @@ import { useAppStore } from "./state/appStore";
 import { useUiStore } from "./state/uiStore";
 import { Icon } from "./components/Icon";
 import {
-  budgetStatus,
-  evidenceDiffsList,
-  evidenceList,
-  findingsList,
   modeSet,
   pendingApprovals,
   runtimeChat,
@@ -20,15 +16,7 @@ import {
   sessionHistory,
   sessionProfileGet,
 } from "./lib/ipc";
-import type {
-  ApprovalSummary,
-  BudgetStatus,
-  EvidenceCapture,
-  EvidenceDiff,
-  FindingSummary,
-  RuntimeEvent,
-  SessionProfile,
-} from "./lib/types";
+import type { ApprovalSummary, FindingSummary, RuntimeEvent } from "./lib/types";
 import { applyRuntimeEvent, errorMessage, type RuntimeUiState } from "./lib/runtimeEvents";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { Timeline } from "./features/timeline/Timeline";
@@ -37,6 +25,8 @@ import { TurnStatus } from "./features/composer/TurnStatus";
 import { WorkspaceDrawer, type DrawerTab } from "./features/drawer/WorkspaceDrawer";
 import { SettingsDialog, type SettingsTab } from "./features/settings/SettingsDialog";
 import { FindingDetailDialog } from "./features/report/FindingDetailDialog";
+import { useGlobalShortcuts } from "./state/useGlobalShortcuts";
+import { useSessionWorkspace } from "./state/useSessionWorkspace";
 import "./styles/tokens.css";
 import "./styles/global.css";
 
@@ -54,16 +44,13 @@ export default function App() {
   const workspace = snapshot?.settings.workspace ?? ".";
   const firstSession = snapshot?.sessions[0]?.id ?? null;
 
-  const [findings, setFindings] = useState<FindingSummary[]>([]);
-  const [profile, setProfile] = useState<SessionProfile | null>(null);
-  const [evidence, setEvidence] = useState<EvidenceCapture[]>([]);
-  const [diffs, setDiffs] = useState<EvidenceDiff[]>([]);
   const [input, setInput] = useState("");
   const [selectedSession, setSelectedSession] = useState<string | null>(null);
   const [pendingNew, setPendingNew] = useState(false);
   const [runtime, setRuntime] = useState<RuntimeUiState>({
     status: { activeSession: null, busy: false },
     events: [],
+    activity: null,
   });
   const [approvals, setApprovals] = useState<ApprovalSummary[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -71,15 +58,11 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("scope");
   const [selectedFinding, setSelectedFinding] = useState<FindingSummary | null>(null);
-  const [messages, setMessages] = useState<
-    { id: string; kind: string; role: string; text: string; ts: string | null; meta: string | null }[]
-  >([]);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [creatingSession, setCreatingSession] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stream, setStream] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
-  const [budget, setBudget] = useState<BudgetStatus | null>(null);
   const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
 
   const openSettings = useCallback((tab: SettingsTab = "general") => {
@@ -96,20 +79,29 @@ export default function App() {
   const turnSessionRef = useRef<string | null>(null);
   const activeSessionRef = useRef<string | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const actionsRef = useRef({
-    newSession: async () => {},
-    stopTurn: () => {},
-    toggleSidebar: () => {},
-    toggleDrawer: () => {},
-  });
   const autoRetryRef = useRef({ count: 0, last: 0 });
   const lastArtifactPollRef = useRef(0);
 
-  const { status: runStatus, events } = runtime;
+  const { status: runStatus, events, activity } = runtime;
   const activeSession = pendingNew
     ? null
     : (selectedSession ?? runStatus.activeSession ?? firstSession);
   activeSessionRef.current = activeSession;
+  const {
+    findings,
+    setFindings,
+    profile,
+    setProfile,
+    evidence,
+    setEvidence,
+    diffs,
+    setDiffs,
+    messages,
+    setMessages,
+    budget,
+    refreshWorkspaceArtifacts,
+    refreshSessionWorkspace,
+  } = useSessionWorkspace(activeSession, initialize);
   const activeRecord = snapshot?.sessions.find((s) => s.id === activeSession) ?? null;
   const activeTitle = profile?.programName || activeRecord?.title || "New session";
   const activeModelLabel = snapshot?.settings.defaultModel || activeRecord?.model || "Auto model";
@@ -133,49 +125,6 @@ export default function App() {
   const waitingApproval = runningSessionId
     ? approvals.some((approval) => approval.sessionId === runningSessionId)
     : sessionApprovals.length > 0;
-
-
-  const refreshWorkspaceArtifacts = useCallback(
-    async (sessionId: string) => {
-      const [nextProfile, nextEvidence, nextDiffs, nextFindings, nextBudget] = await Promise.all([
-        sessionProfileGet(sessionId).catch(() => null),
-        evidenceList(sessionId, 50).catch(() => []),
-        evidenceDiffsList(sessionId, 30).catch(() => []),
-        findingsList(sessionId).catch(() => []),
-        budgetStatus(sessionId).catch(() => null),
-      ]);
-      if (activeSessionRef.current !== sessionId) return;
-      if (nextProfile) setProfile(nextProfile);
-      setEvidence(nextEvidence);
-      setDiffs(nextDiffs);
-      setFindings(nextFindings);
-      if (nextBudget) setBudget(nextBudget);
-    },
-    [],
-  );
-
-  const refreshSessionWorkspace = useCallback(
-    async (sessionId: string) => {
-      const [nextProfile, nextEvidence, nextDiffs, nextFindings, nextHistory, nextBudget] =
-        await Promise.all([
-          sessionProfileGet(sessionId).catch(() => null),
-          evidenceList(sessionId, 50).catch(() => []),
-          evidenceDiffsList(sessionId, 30).catch(() => []),
-          findingsList(sessionId).catch(() => []),
-          sessionHistory(sessionId).catch(() => null),
-          budgetStatus(sessionId).catch(() => null),
-        ]);
-      if (activeSessionRef.current !== sessionId) return;
-      setProfile(nextProfile);
-      setEvidence(nextEvidence);
-      setDiffs(nextDiffs);
-      setFindings(nextFindings);
-      if (nextHistory) setMessages(nextHistory);
-      if (nextBudget) setBudget(nextBudget);
-      void initialize();
-    },
-    [initialize],
-  );
 
   // Reset modal finding selection when switching sessions.
   useEffect(() => {
@@ -399,41 +348,9 @@ export default function App() {
     };
   }, [activeSession, connection, initialize, refreshWorkspaceArtifacts, reportError, runStatus.busy]);
 
-  // Load full per-session workspace state whenever activeSession changes.
+  // A stream belongs to one session; drop it when the operator switches away.
   useEffect(() => {
-    let active = true;
-    if (!activeSession) {
-      setMessages([]);
-      setFindings([]);
-      setProfile(null);
-      setEvidence([]);
-      setDiffs([]);
-      setBudget(null);
-      return;
-    }
-    if (turnSessionRef.current !== activeSession) {
-      setStream(null);
-    }
-    setBudget(null);
-    void Promise.all([
-      sessionHistory(activeSession).catch(() => []),
-      sessionProfileGet(activeSession).catch(() => null),
-      evidenceList(activeSession, 50).catch(() => []),
-      evidenceDiffsList(activeSession, 30).catch(() => []),
-      findingsList(activeSession).catch(() => []),
-      budgetStatus(activeSession).catch(() => null),
-    ]).then(([hist, prof, caps, diffRows, fnds, bud]) => {
-      if (!active) return;
-      setMessages(hist);
-      setProfile(prof);
-      setEvidence(caps);
-      setDiffs(diffRows);
-      setFindings(fnds);
-      if (bud) setBudget(bud);
-    });
-    return () => {
-      active = false;
-    };
+    if (turnSessionRef.current !== activeSession) setStream(null);
   }, [activeSession]);
 
   // Start the banner timer as soon as a turn becomes busy; reset it when idle.
@@ -589,41 +506,14 @@ export default function App() {
     });
   };
 
-  actionsRef.current = {
-    newSession,
-    stopTurn,
-    toggleSidebar: handleToggleSidebar,
-    toggleDrawer: handleToggleDrawer,
-  };
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      const mod = event.ctrlKey || event.metaKey;
-      const key = event.key.toLowerCase();
-      if (mod && key === "n") {
-        event.preventDefault();
-        void actionsRef.current.newSession();
-      }
-      if (mod && event.key === "/") {
-        event.preventDefault();
-        openSettings("shortcuts");
-      }
-      if (mod && event.key === ",") {
-        event.preventDefault();
-        openSettings("general");
-      }
-      if (mod && key === "b") {
-        event.preventDefault();
-        actionsRef.current.toggleSidebar();
-      }
-      if (mod && key === "j") {
-        event.preventDefault();
-        actionsRef.current.toggleDrawer();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [openSettings]);
+  useGlobalShortcuts(
+    {
+      newSession: () => void newSession(),
+      toggleSidebar: handleToggleSidebar,
+      toggleDrawer: handleToggleDrawer,
+    },
+    openSettings,
+  );
 
   const drawerBadgeCount = findings.length + evidence.length;
 
@@ -795,6 +685,7 @@ export default function App() {
               streaming={Boolean(stream) && isTurnInActiveSession}
               waitingApproval={waitingApproval}
               elsewhereLabel={runningElsewhereTitle}
+              activity={isTurnInActiveSession ? activity : null}
               startedAt={runStartedAt}
             />
 

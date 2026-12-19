@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { Dialog } from "../../components/Dialog";
 import { Icon, type IconName } from "../../components/Icon";
 import {
@@ -11,6 +18,7 @@ import {
 } from "../../lib/ipc";
 import { normalizeProviderBaseUrl, resolveBaseUrlForApiKey, sanitizeDiscoveryError, shouldAutoFetchModels } from "../../lib/providerDiscovery";
 import { parseBudgetInput } from "../../lib/format";
+import { tabIndexForKey } from "../../lib/tabs";
 import { errorMessage } from "../../lib/runtimeEvents";
 import type { ExternalToolsSettings, ProviderView, SettingsSnapshot } from "../../lib/types";
 import { useAppStore } from "../../state/appStore";
@@ -70,6 +78,7 @@ export function SettingsDialog({
   onClose,
 }: Props) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const navTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   // General
   const [workspace, setWorkspace] = useState(settings.workspace || "./engagement");
@@ -396,6 +405,13 @@ export function SettingsDialog({
   };
 
   const activeNav = NAV_ITEMS.find((item) => item.id === tab) ?? NAV_ITEMS[0];
+  const handleNavKey = (event: KeyboardEvent<HTMLButtonElement>, current: number) => {
+    const next = tabIndexForKey(event.key, current, NAV_ITEMS.length);
+    if (next === null) return;
+    event.preventDefault();
+    setTab(NAV_ITEMS[next].id);
+    navTabRefs.current[next]?.focus();
+  };
   const unboundedBudgets = useMemo(() => {
     const entries: [string, string][] = [
       [maxSteps, "max steps"],
@@ -418,14 +434,19 @@ export function SettingsDialog({
             <span>Settings</span>
           </div>
           <div className="settings-nav-list" role="tablist" aria-orientation="vertical">
-            {NAV_ITEMS.map((item) => (
+            {NAV_ITEMS.map((item, index) => (
               <button
                 key={item.id}
+                ref={(node) => { navTabRefs.current[index] = node; }}
+                id={`settings-tab-${item.id}`}
                 type="button"
                 role="tab"
                 aria-selected={tab === item.id}
+                aria-controls="settings-panel"
+                tabIndex={tab === item.id ? 0 : -1}
                 className={`settings-nav-item${tab === item.id ? " is-active" : ""}`}
                 onClick={() => setTab(item.id)}
+                onKeyDown={(event) => handleNavKey(event, index)}
               >
                 <Icon name={item.icon} size={14} />
                 <span>{item.label}</span>
@@ -445,7 +466,13 @@ export function SettingsDialog({
             </button>
           </div>
 
-          <div className="settings-content-body">
+          <div
+            className="settings-content-body"
+            id="settings-panel"
+            role="tabpanel"
+            aria-labelledby={`settings-tab-${tab}`}
+            tabIndex={0}
+          >
             {tab === "general" && (
               <div className="settings-form">
                 <label className="field">
@@ -654,6 +681,10 @@ export function SettingsDialog({
                           : "Save provider"}
                     </span>
                   </button>
+                  <span className="form-status">
+                    Saving here stores the provider only. The dialog footer also saves this
+                    provider form together with the remaining settings.
+                  </span>
                   {providersError && providersState !== "error" && (
                     <span className="form-status err">{providersError}</span>
                   )}
@@ -732,8 +763,10 @@ export function SettingsDialog({
                 )}
 
                 {pinnedModel && (
-                  <div className="model-row is-pinned">
-                    <span className="model-row-name mono">{pinnedModel}</span>
+                  <div className="model-row is-pinned" aria-current="true">
+                    <span className="model-row-name mono">
+                      <Icon name="check" size={13} /> {pinnedModel}
+                    </span>
                     <button
                       type="button"
                       className="icon-button ghost"
@@ -1007,7 +1040,13 @@ export function SettingsDialog({
                   }
                 >
                   <Icon name="check" size={14} />
-                  <span>{saveState === "saving" ? "Saving…" : "Save changes"}</span>
+                  <span>
+                    {saveState === "saving"
+                      ? "Saving…"
+                      : providerFormHasInput
+                        ? "Save provider & changes"
+                        : "Save changes"}
+                  </span>
                 </button>
               </div>
             </div>

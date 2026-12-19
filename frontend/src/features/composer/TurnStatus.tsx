@@ -1,6 +1,14 @@
 import { useEffect, useState } from "react";
 import { formatElapsed } from "../../lib/format";
 
+function formatActivity(raw: string): string {
+  if (raw === "thinking") return "Thinking…";
+  const step = raw.match(/^step (\d+)$/);
+  if (step) return `Step ${step[1]}`;
+  if (raw.startsWith("running ")) return `Running ${raw.slice("running ".length)}…`;
+  return raw.endsWith("…") ? raw : `${raw}…`;
+}
+
 interface Props {
   busy: boolean;
   stopping: boolean;
@@ -8,6 +16,8 @@ interface Props {
   waitingApproval: boolean;
   /** Title of the session that owns the running turn when it is not the one on screen. */
   elsewhereLabel?: string | null;
+  /** Latest supervised action reported by the backend, if any. */
+  activity?: string | null;
   startedAt: number | null;
 }
 
@@ -22,6 +32,7 @@ export function TurnStatus({
   streaming,
   waitingApproval,
   elsewhereLabel = null,
+  activity = null,
   startedAt,
 }: Props) {
   const [now, setNow] = useState(() => Date.now());
@@ -35,13 +46,15 @@ export function TurnStatus({
 
   if (!busy) return null;
 
-  let label = "Working…";
+  let label = "Thinking…";
   if (stopping) {
     label = "Stopping turn…";
   } else if (elsewhereLabel) {
     label = `Running · ${elsewhereLabel}`;
   } else if (waitingApproval) {
     label = "Waiting for approval…";
+  } else if (activity) {
+    label = formatActivity(activity);
   } else if (streaming) {
     label = "Writing response…";
   }

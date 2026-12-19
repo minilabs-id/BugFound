@@ -180,7 +180,8 @@ export type RuntimeEvent =
   | { kind: "finished"; sessionId: string; text: string }
   /** `sessionId` is optional because backend errors are not always scoped. */
   | { kind: "error"; text: string; sessionId?: string }
-  | { kind: "status"; state: string };
+  | { kind: "status"; state: string }
+  | { kind: "activity"; label: string };
 
 export interface RuntimeStatus {
   activeSession: string | null;

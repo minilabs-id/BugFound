@@ -5,7 +5,6 @@ export interface ActivityGroupBlock {
   type: "activity-group";
   id: string;
   items: TimelineItem[];
-  channels: string[];
   timeRange: string | null;
 }
 
@@ -45,14 +44,55 @@ export function formatMessageTime(ts: string | null | undefined): string | null 
   return `${hours}:${minutes}`;
 }
 
-function extractActivityChannel(meta: string | null): string | null {
-  if (!meta) return null;
-  const parts = meta
-    .split("·")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  if (parts.length === 0) return null;
-  return parts[parts.length - 1];
+/** Friendly noun for a raw activity channel/tool name. */
+export function humanizeActivityChannel(raw: string | null): string {
+  if (!raw) return "Event";
+  const key = raw.toLowerCase().replace(/[\s-]+/g, "_");
+  const exact: Record<string, string> = {
+    http_request: "HTTP",
+    http_probe: "HTTP",
+    http_fuzz: "HTTP fuzz",
+    http_diff: "HTTP diff",
+    browser: "Browser",
+    chrome_mcp: "Browser",
+    shell_exec: "Shell",
+    dns: "DNS",
+    dns_lookup: "DNS",
+    dns_resolve: "DNS",
+    port_scan: "Port scan",
+    subdomain_enum: "Subdomain enum",
+    content_discovery: "Content discovery",
+    active_scan: "Active scan",
+    vuln_scan: "Vulnerability scan",
+    fs_read: "File read",
+    read_file: "File read",
+    fs_write: "File write",
+    write_file: "File write",
+    validate_finding: "Validation",
+    validate_poc: "Validation",
+    save_finding: "Finding",
+    save_artifact: "Artifact",
+    report_writer: "Report",
+    program_brief: "Program brief",
+    session_scope: "Scope",
+    knowledge_lookup: "Knowledge",
+    decode: "Decode",
+    hash_util: "Hash",
+    jwt_decode: "JWT decode",
+    payload_forge: "Payload forge",
+    sequencer: "Sequencer",
+    collaborator: "OOB collaborator",
+    event: "Event",
+    step: "Step",
+    tool: "Tool",
+    scope: "Scope",
+  };
+  if (exact[key]) return exact[key];
+  return key
+    .split("_")
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
 }
 
 function formatTimeRange(items: TimelineItem[]): string | null {
@@ -66,7 +106,8 @@ function formatTimeRange(items: TimelineItem[]): string | null {
 /**
  * Transforms raw TimelineItem[] into conversation blocks. Consecutive activity
  * items collapse into one compact strip chip (Minicode-style) that expands on
- * demand; internal system messages are always omitted.
+ * demand; the leading agent system prompt is omitted, later system notices
+ * are kept so the transcript does not lose operational context.
  */
 export function groupTimelineItems(items: TimelineItem[]): TimelineBlock[] {
   const blocks: TimelineBlock[] = [];
@@ -74,23 +115,26 @@ export function groupTimelineItems(items: TimelineItem[]): TimelineBlock[] {
 
   const flushActivities = () => {
     if (activityBuffer.length === 0) return;
-    const channelSet = new Set<string>();
-    for (const entry of activityBuffer) {
-      const ch = extractActivityChannel(entry.meta);
-      if (ch) channelSet.add(ch);
-    }
     blocks.push({
       type: "activity-group",
       id: `act-group-${activityBuffer[0].id}`,
       items: activityBuffer,
-      channels: [...channelSet],
       timeRange: formatTimeRange(activityBuffer),
     });
     activityBuffer = [];
   };
 
+  let skippedSystemPrompt = false;
   for (const item of items) {
     if (item.kind === "system" || item.role === "system") {
+      // The first system row is the agent's own prompt, not conversation.
+      // Later system rows (compaction summaries, runtime notices) stay visible.
+      if (!skippedSystemPrompt) {
+        skippedSystemPrompt = true;
+        continue;
+      }
+      flushActivities();
+      blocks.push({ type: "message", id: item.id, item, isToolFailure: false });
       continue;
     }
     if (item.kind === "activity") {
@@ -136,24 +180,37 @@ export function buildTimelineTurns(blocks: TimelineBlock[]): TimelineTurn[] {
   return turns;
 }
 
+export interface TurnDuration {
+  ms: number;
+  /** True when some turn items have no timestamp, so the span is a lower bound. */
+  approximate: boolean;
+}
+
 /** Wall-clock duration of one turn, from its first to its last timestamped item. */
-export function turnDurationMs(turn: TimelineTurn): number | null {
-  const stamps: string[] = [];
-  if (turn.prompt?.item.ts) stamps.push(turn.prompt.item.ts);
+export function turnDurationMs(turn: TimelineTurn): TurnDuration | null {
+  const times: number[] = [];
+  let missingTimestamp = false;
+  const add = (stamp: string | null | undefined) => {
+    if (!stamp) {
+      missingTimestamp = true;
+      return;
+    }
+    const parsed = Date.parse(stamp);
+    if (Number.isFinite(parsed)) times.push(parsed);
+    else missingTimestamp = true;
+  };
+  add(turn.prompt?.item.ts);
   for (const block of turn.blocks) {
     if (block.type === "message") {
-      if (block.item.ts) stamps.push(block.item.ts);
+      add(block.item.ts);
     } else {
-      for (const item of block.items) {
-        if (item.ts) stamps.push(item.ts);
-      }
+      for (const item of block.items) add(item.ts);
     }
   }
-  const times = stamps.map((stamp) => Date.parse(stamp)).filter(Number.isFinite);
   if (times.length < 2) return null;
   const first = times[0];
   const last = times[times.length - 1];
-  return last >= first ? last - first : null;
+  return last >= first ? { ms: last - first, approximate: missingTimestamp } : null;
 }
 
 /**
